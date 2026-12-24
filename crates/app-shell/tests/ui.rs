@@ -508,3 +508,24 @@ fn tools_and_the_eraser_have_panels() {
     s.shot("eraser-panel");
     assert_eq!(s.ui.find("tip"), None, "that is for the shelf");
 }
+
+#[test]
+fn smearing_and_symmetry_have_settings() {
+    use app_shell::SymmetryKind;
+    let mut s = Screen::new();
+    s.click("tools");
+    s.click("tool smudge");
+    assert_eq!(s.app.mode(), ToolMode::Smudge);
+    s.run();
+    s.shot("smudge");
+    s.click("tools");
+    s.click("symmetry around");
+    assert_eq!(s.app.symmetry.kind, SymmetryKind::Around);
+    s.run();
+    s.run();
+    let marks = s.app.marks();
+    assert!(!marks.is_empty(), "the lines can be seen");
+    let gpu = &s.renderer.gpu;
+    s.renderer.canvas.set_marks(gpu, &marks, 1.0);
+    s.shot("symmetry");
+}

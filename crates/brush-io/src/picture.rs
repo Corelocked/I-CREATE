@@ -47,7 +47,31 @@ pub fn has_transparency(png: &[u8]) -> bool {
 /// the shape is whatever stands out from the colour along the border, so black on white works
 /// as well as white on black. Empty space around the shape is cut off.
 pub fn tip_from_png(bytes: &[u8]) -> Result<TipImage, Error> {
-    let picture = decode(bytes)?;
+    shape(&decode(bytes)?)
+}
+
+/// The same from RGBA, or from shades of grey if there is only one byte for each pixel.
+pub fn tip_from_pixels(width: usize, height: usize, samples: Vec<u8>) -> Result<TipImage, Error> {
+    if width.max(height) > TipImage::MAX_SOURCE_SIDE as usize {
+        return Err(Error::TooLarge);
+    }
+    let channels = if samples.len() == width * height {
+        1
+    } else {
+        4
+    };
+    if width * height == 0 || samples.len() != width * height * channels {
+        return Err(Error::Blank);
+    }
+    shape(&Pixels {
+        width,
+        height,
+        channels,
+        samples,
+    })
+}
+
+fn shape(picture: &Pixels) -> Result<TipImage, Error> {
     let (width, height) = (picture.width, picture.height);
     let pixels = || picture.samples.chunks_exact(picture.channels);
     let alpha = |p: &[u8]| {

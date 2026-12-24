@@ -1,6 +1,7 @@
 //! What the tools besides brush and eraser do, apart from the pixels.
 
-use brush_engine::{Brush, Dab, Stroke, StrokePoint};
+use crate::OwnBrush;
+use brush_engine::{Brush, Dab, SmearKind, Stroke, StrokePoint};
 use core_engine::ViewTransform;
 use glam::{Affine2, Vec2, vec2};
 use gpu_renderer::Mark;
@@ -21,6 +22,9 @@ pub enum ToolMode {
     #[default]
     Paint,
     Erase,
+    /// Drag paint along.
+    Smudge,
+    Blur,
     Pick,
     /// Draw around something to select it.
     Lasso,
@@ -38,6 +42,24 @@ pub enum ToolMode {
 }
 
 impl ToolMode {
+    /// All others paint with the brush that is chosen.
+    pub fn own_brush(self) -> Option<OwnBrush> {
+        match self {
+            Self::Erase => Some(OwnBrush::Eraser),
+            Self::Smudge => Some(OwnBrush::Smudge),
+            Self::Blur => Some(OwnBrush::Blur),
+            _ => None,
+        }
+    }
+
+    pub fn smears(self) -> Option<SmearKind> {
+        match self {
+            Self::Smudge => Some(SmearKind::Smudge),
+            Self::Blur => Some(SmearKind::Blur),
+            _ => None,
+        }
+    }
+
     pub fn selects(self) -> bool {
         matches!(self, Self::Lasso | Self::Box | Self::Wand)
     }
@@ -283,6 +305,7 @@ pub(crate) fn shape_dabs(
                 tilt: 0.0,
                 azimuth: 0.0,
                 time,
+                speed: 0.0,
             };
             stroke.push(point, &mut dabs);
         }

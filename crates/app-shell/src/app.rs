@@ -1,6 +1,7 @@
 use crate::tools::{Grip, shape_dabs, striped};
-use crate::{FileRequest, Placement, SelectionOp, Shelf, ToolMode};
-use brush_engine::{Brush, Dab, Paint, Stroke, StrokePoint, predict};
+use crate::{FileRequest, Placement, SelectionOp, Shelf, Symmetry, ToolMode};
+use brush_engine::{Brush, Dab, Paint, Smear, Stroke, StrokePoint, predict};
+use brush_io::BrushId;
 use core_engine::{
     Background, CanvasSize, Combine, Hsv, InputSample, Layer, LayerId, Phase, PointerButton, Tool,
     ViewTransform,
@@ -25,6 +26,8 @@ const LASSO_STEP: f32 = 2.0;
 const LEAST_SELECTION: f32 = 5.0;
 /// Width of the lines around selections, in points.
 const OUTLINE: f32 = 1.5;
+/// Colour of the lines that show the symmetry.
+const GUIDE: [f32; 4] = [0.94, 0.45, 0.25, 0.7];
 
 #[derive(Clone, Copy, Debug)]
 pub enum InputEvent {
@@ -100,6 +103,8 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CanvasOp {
     Begin(Paint),
+    /// A stroke that changes the paint it goes over.
+    BeginSmear(Smear),
     Dabs(Vec<Dab>),
     End,
     Cancel,
@@ -203,6 +208,8 @@ struct Drawing {
     work: Work,
     /// Recent samples, for prediction.
     recent: Vec<StrokePoint>,
+    /// Works on paint that is there already, which cannot be taken back in part.
+    smears: bool,
 }
 
 /// What a pointer on the canvas is doing. Positions are on the canvas.
@@ -220,6 +227,8 @@ enum Work {
         from: Vec2,
         to: Vec2,
     },
+    /// Choosing the middle of the symmetry.
+    Center,
     /// Filling, or selecting a colour, once it is up again.
     Tap(ToolMode, Vec2),
     Move {
@@ -252,6 +261,13 @@ pub struct App {
     pub tolerance: f32,
     /// Whether anything is selected.
     pub has_selection: bool,
+    pub symmetry: Symmetry,
+    /// The next press puts the middle of the symmetry there.
+    pub placing_center: bool,
+    /// The brush maker is in front of the canvas.
+    pub in_maker: bool,
+    /// If that is for a new brush, the one that was chosen before.
+    chosen_before: Option<BrushId>,
     /// Never `Pick`.
     tool: ToolMode,
     /// Paint that was picked up.
@@ -297,6 +313,10 @@ impl App {
             combine: Combine::Replace,
             tolerance: 0.1,
             has_selection: false,
+            symmetry: Symmetry::new(canvas),
+            placing_center: false,
+            in_maker: false,
+            chosen_before: None,
             tool: ToolMode::Paint,
             moving: None,
             color: Hsv {
@@ -323,7 +343,32 @@ impl App {
     }
 
     pub fn ui_shown(&self) -> bool {
-        self.show_ui || self.in_gallery
+        self.show_ui || self.in_gallery || self.in_maker
+    }
+
+    /// Change the chosen brush, or make a new one.
+    pub fn open_maker(&mut self, new: bool) {
+        self.place();
+        self.chosen_before = new.then(|| self.shelf.id());
+        if new {
+            self.shelf.add_new();
+        }
+        self.set_mode(ToolMode::Paint);
+        self.in_maker = true;
+    }
+
+    /// A new brush that is still `unchanged` is not kept.
+    pub(crate) fn close_maker(&mut self, unchanged: bool) {
+        self.in_maker = false;
+        if let Some(before) = self.chosen_before.take()
+            && unchanged
+        {
+            self.shelf.remove();
+            let brushes = self.shelf.brushes();
+            if let Some(index) = brushes.iter().position(|(id, _)| *id == before) {
+                self.shelf.choose(index);
+            }
+        }
     }
 
     pub fn viewport(&self) -> Vec2 {
@@ -362,18 +407,16 @@ impl App {
     }
 
     pub fn active_brush(&self) -> &Brush {
-        if self.tool == ToolMode::Erase {
-            &self.shelf.eraser
-        } else {
-            self.shelf.brush()
+        match self.tool.own_brush() {
+            Some(tool) => self.shelf.own(tool),
+            None => self.shelf.brush(),
         }
     }
 
     pub fn active_brush_mut(&mut self) -> &mut Brush {
-        if self.tool == ToolMode::Erase {
-            &mut self.shelf.eraser
-        } else {
-            self.shelf.brush_mut()
+        match self.tool.own_brush() {
+            Some(tool) => self.shelf.own_mut(tool),
+            None => self.shelf.brush_mut(),
         }
     }
 
@@ -464,7 +507,16 @@ impl App {
     /// What the tools show on top of the canvas.
     pub fn marks(&self) -> Vec<Mark> {
         let width = self.outline_width();
-        match self.drawing.as_ref().map(|d| &d.work) {
+        let mut marks = Vec::new();
+        for [from, to] in self.symmetry.guides(self.canvas) {
+            marks.push(Mark {
+                from,
+                to,
+                width,
+                color: Some(GUIDE),
+            });
+        }
+        marks.extend(match self.drawing.as_ref().map(|d| &d.work) {
             Some(Work::Lasso(points)) => {
                 let mut points = points.clone();
                 points.push(points[0]);
@@ -477,7 +529,8 @@ impl App {
             _ => self.moving.as_ref().map_or_else(Vec::new, |moving| {
                 moving.marks(&self.view, self.pixels_per_point)
             }),
-        }
+        });
+        marks
     }
 
     /// sRGB-encoded.
@@ -514,6 +567,8 @@ impl App {
         self.ops.clear();
         self.put_down();
         self.canvas = size;
+        self.symmetry.center = crate::symmetry::middle(size);
+        self.placing_center = false;
         self.act(Action::FitView);
     }
 
@@ -556,7 +611,7 @@ impl App {
     /// where the pen should be `ahead` from its last sample.
     pub fn tail(&self, ahead: Duration) -> Vec<Dab> {
         let mut dabs = Vec::new();
-        if let Some(drawing) = &self.drawing {
+        if let Some(drawing) = self.drawing.as_ref().filter(|d| !d.smears) {
             match &drawing.work {
                 Work::Stroke(stroke) => {
                     let mut stroke = stroke.clone();
@@ -575,7 +630,7 @@ impl App {
                 _ => {}
             }
         }
-        dabs
+        self.symmetry.repeat(dabs)
     }
 
     /// Forget held pointers, for when their "up" events will never arrive. Keeps what was
@@ -624,6 +679,9 @@ impl App {
     }
 
     pub fn act(&mut self, action: Action) {
+        if self.in_maker {
+            return;
+        }
         if self.in_gallery && !matches!(action, Action::ToggleStats | Action::OpenFile) {
             // Meant for a canvas that cannot be seen.
             return;
@@ -698,6 +756,8 @@ impl App {
             opacity: self.shelf.brush().opacity,
             erase: false,
             tip: None,
+            grain: None,
+            sheet: None,
         }
     }
 
@@ -934,6 +994,7 @@ impl App {
             tilt: s.tilt,
             azimuth: self.view.canvas_angle(s.azimuth),
             time: s.timestamp.as_secs_f64(),
+            speed: 0.0,
         };
         if s.phase == Phase::Down {
             if self.drawing.is_some() {
@@ -946,6 +1007,18 @@ impl App {
             } else {
                 self.tool
             };
+            if self.placing_center {
+                self.drawing = Some(Drawing {
+                    pointer_id: s.pointer_id,
+                    tool: s.tool,
+                    started: s.timestamp,
+                    work: Work::Center,
+                    recent: Vec::new(),
+                    smears: false,
+                });
+                self.extend_stroke(point);
+                return true;
+            }
             if !self.layer_visible && !tool.selects() {
                 self.notice = Some("This layer is hidden");
                 return true;
@@ -966,7 +1039,7 @@ impl App {
                     Work::Move { grip, from, start }
                 }
                 ToolMode::Line | ToolMode::Rectangle | ToolMode::Ellipse => {
-                    let brush = self.begin(false);
+                    let brush = self.begin(tool, seed);
                     Work::Shape {
                         tool,
                         brush,
@@ -975,9 +1048,14 @@ impl App {
                         to,
                     }
                 }
-                ToolMode::Paint | ToolMode::Erase | ToolMode::Pick => {
-                    let brush = self.begin(tool == ToolMode::Erase);
-                    Work::Stroke(Stroke::new(brush, seed))
+                ToolMode::Paint
+                | ToolMode::Erase
+                | ToolMode::Smudge
+                | ToolMode::Blur
+                | ToolMode::Pick => {
+                    let brush = self.begin(tool, seed);
+                    let scale = self.view.zoom / self.pixels_per_point;
+                    Work::Stroke(Stroke::new(brush, seed).at_scale(scale))
                 }
             };
             if s.tool != Tool::Finger {
@@ -989,6 +1067,7 @@ impl App {
                 started: s.timestamp,
                 work,
                 recent: Vec::new(),
+                smears: tool.smears().is_some(),
             });
             self.extend_stroke(point);
             return true;
@@ -1019,23 +1098,38 @@ impl App {
         true
     }
 
+    pub(crate) fn varied_color(&self, brush: &Brush, seed: u64) -> [f32; 3] {
+        let [h, s, v] = brush.color_shift(seed);
+        let varied = Hsv {
+            h: self.color.h + h,
+            s: (self.color.s + s).clamp(0.0, 1.0),
+            v: (self.color.v + v).clamp(0.0, 1.0),
+        };
+        varied.to_rgb()
+    }
+
     /// Start a stroke or a shape on the canvas. Returns the brush for it.
-    fn begin(&mut self, erase: bool) -> Brush {
-        let mut brush = if erase {
-            self.shelf.eraser.clone()
-        } else {
-            self.shelf.brush().clone()
+    fn begin(&mut self, tool: ToolMode, seed: u64) -> Brush {
+        let mut brush = match tool.own_brush() {
+            Some(own) => self.shelf.own(own).clone(),
+            None => self.shelf.brush().clone(),
         };
         brush.stabilizer = brush.stabilizer.max(self.stabilizer);
+        if let Some(kind) = tool.smears() {
+            self.ops.push(CanvasOp::BeginSmear(Smear {
+                kind,
+                strength: brush.opacity,
+                tip: brush.tip.clone(),
+                grain: brush.grain_image.clone(),
+            }));
+            return brush.for_smearing();
+        }
+        let erase = tool == ToolMode::Erase;
         if !erase {
             self.remember_color();
         }
-        self.ops.push(CanvasOp::Begin(Paint {
-            color: self.color(),
-            opacity: brush.opacity,
-            erase,
-            tip: brush.tip.clone(),
-        }));
+        let color = self.varied_color(&brush, seed);
+        self.ops.push(CanvasOp::Begin(brush.paint(color, erase)));
         brush
     }
 
@@ -1089,8 +1183,12 @@ impl App {
                 let mut dabs = Vec::new();
                 stroke.push(point, &mut dabs);
                 if !dabs.is_empty() {
-                    self.ops.push(CanvasOp::Dabs(dabs));
+                    self.ops.push(CanvasOp::Dabs(self.symmetry.repeat(dabs)));
                 }
+            }
+            Work::Center => {
+                let size = Vec2::new(self.canvas.width as f32, self.canvas.height as f32);
+                self.symmetry.center = point.pos.clamp(Vec2::ZERO, size);
             }
             Work::Lasso(points) => {
                 let last = points.last().expect("it starts with one");
@@ -1107,6 +1205,10 @@ impl App {
 
     fn end_stroke(&mut self) {
         if let Some(drawing) = self.drawing.take() {
+            if matches!(drawing.work, Work::Center) {
+                self.placing_center = false;
+                return;
+            }
             self.painted = true;
             let mut dabs = Vec::new();
             match drawing.work {
@@ -1127,10 +1229,10 @@ impl App {
                     let (a, b) = (Vec2::new(to.x, from.y), Vec2::new(from.x, to.y));
                     return self.select(vec![from, a, to, b]);
                 }
-                Work::Tap(..) | Work::Move { .. } => return,
+                Work::Tap(..) | Work::Move { .. } | Work::Center => return,
             }
             if !dabs.is_empty() {
-                self.ops.push(CanvasOp::Dabs(dabs));
+                self.ops.push(CanvasOp::Dabs(self.symmetry.repeat(dabs)));
             }
             self.ops.push(CanvasOp::End);
         }
@@ -1186,6 +1288,7 @@ mod tests {
             .filter_map(|op| match op {
                 CanvasOp::Begin(p) if p.erase => Some("begin erasing"),
                 CanvasOp::Begin(_) => Some("begin"),
+                CanvasOp::BeginSmear(_) => Some("begin smearing"),
                 CanvasOp::Dabs(_) => None,
                 CanvasOp::End => Some("end"),
                 CanvasOp::Cancel => Some("cancel"),
@@ -1618,5 +1721,55 @@ mod tests {
         fresh.handle(touch(1, Phase::Up, 300.0, 500.0, 20));
         assert!(ops(&mut fresh).is_empty());
         assert!(!fresh.take_painted());
+    }
+
+    #[test]
+    fn smudging_uses_a_brush_of_its_own_and_shows_nothing_provisional() {
+        let mut app = app();
+        app.act(Action::UseTool(ToolMode::Smudge));
+        assert_eq!(app.active_brush().name, "Smudge");
+        app.active_brush_mut().size = 300.0;
+        app.handle(sample(Tool::Pen, 1, Phase::Down, 500.0, 400.0, 0));
+        app.handle(sample(Tool::Pen, 1, Phase::Move, 600.0, 400.0, 10));
+        app.handle(sample(Tool::Pen, 1, Phase::Move, 700.0, 400.0, 20));
+        assert!(app.tail(Duration::from_millis(10)).is_empty());
+        app.handle(sample(Tool::Pen, 1, Phase::Up, 700.0, 400.0, 30));
+        assert_eq!(ops(&mut app), ["begin smearing", "end"]);
+        assert!(app.recent_colors().is_empty());
+        app.act(Action::UseTool(ToolMode::Blur));
+        assert_ne!(app.active_brush().size, 300.0);
+    }
+
+    #[test]
+    fn symmetry_repeats_strokes_and_its_centre_can_be_moved() {
+        let mut app = app();
+        app.symmetry.kind = crate::SymmetryKind::LeftRight;
+        app.symmetry.center = Vec2::new(2000.0, 0.0);
+        app.handle(sample(Tool::Mouse, 1, Phase::Down, 500.0, 400.0, 0));
+        app.handle(sample(Tool::Mouse, 1, Phase::Move, 560.0, 400.0, 10));
+        let tail = app.tail(Duration::ZERO);
+        app.handle(sample(Tool::Mouse, 1, Phase::Up, 560.0, 400.0, 20));
+        let mut dabs = tail;
+        for op in app.take_ops() {
+            if let CanvasOp::Dabs(more) = op {
+                dabs.extend(more);
+            }
+        }
+        assert!(dabs.len() > 8);
+        for pair in dabs.chunks(2) {
+            assert!((pair[0].pos.x + pair[1].pos.x - 4000.0).abs() < 0.1);
+            assert_eq!(pair[0].pos.y, pair[1].pos.y);
+        }
+
+        app.placing_center = true;
+        app.handle(sample(Tool::Mouse, 1, Phase::Down, 500.0, 400.0, 30));
+        app.handle(sample(Tool::Mouse, 1, Phase::Move, 700.0, 300.0, 40));
+        app.handle(sample(Tool::Mouse, 1, Phase::Up, 700.0, 300.0, 50));
+        let center = app.view.to_screen(app.symmetry.center);
+        assert!(center.distance(Vec2::new(700.0, 300.0)) < 0.5, "{center}");
+        assert!(!app.placing_center && ops(&mut app).is_empty());
+        assert_eq!(app.marks().len(), 2);
+        app.set_canvas(CanvasSize::new(100, 200));
+        assert_eq!(app.symmetry.center, Vec2::new(50.0, 100.0));
     }
 }

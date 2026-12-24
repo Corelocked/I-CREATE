@@ -279,7 +279,7 @@ impl TilePool {
         [mapped[0], mapped[1], mapped[2], mapped[3]]
     }
 
-    fn level_0(&self, slot: TileSlot) -> TexelCopyTextureInfo<'_> {
+    pub fn level_0(&self, slot: TileSlot) -> TexelCopyTextureInfo<'_> {
         TexelCopyTextureInfo {
             texture: &self.slabs[slot.slab()].texture,
             mip_level: 0,

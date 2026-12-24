@@ -11,10 +11,19 @@ const BACKDROP: Color = Color {
     a: 1.0,
 };
 
+/// A small canvas in front of the interface, at its actual size.
+pub struct Inset {
+    pub canvas: GpuCanvas,
+    /// Left, top, width and height in pixels.
+    pub rect: [u32; 4],
+}
+
 /// Draws the canvas and the UI into any texture view; knows nothing about windows.
 pub struct Renderer {
     pub gpu: GpuContext,
     pub canvas: GpuCanvas,
+    /// Only shown together with the interface.
+    pub inset: Option<Inset>,
     ui: UiLayer,
 }
 
@@ -22,6 +31,7 @@ impl Renderer {
     pub fn new(gpu: GpuContext, size: CanvasSize, budget: TileBudget) -> Self {
         Self {
             canvas: GpuCanvas::new(&gpu, size, budget),
+            inset: None,
             ui: UiLayer::new(&gpu.device),
             gpu,
         }
@@ -45,6 +55,18 @@ impl Renderer {
         self.canvas
             .prepare(&self.gpu, &mut encoder, format, view, viewport);
         self.ui.prepare(&self.gpu.device, format);
+        let inset = self.inset.as_mut().filter(|_| show_ui);
+        let inset = inset.and_then(|Inset { canvas, rect }| {
+            let [left, top, width, height] = *rect;
+            let mut view = ViewTransform::fit(canvas.size(), viewport);
+            view.zoom = 1.0;
+            view.pan = Vec2::new(left as f32, top as f32);
+            canvas.prepare(&self.gpu, &mut encoder, format, &view, viewport);
+            // Windows can shrink before the interface has noticed.
+            let width = width.min(size.0.saturating_sub(left));
+            let height = height.min(size.1.saturating_sub(top));
+            (width > 0 && height > 0).then_some((&*canvas, [left, top, width, height]))
+        });
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("frame"),
@@ -62,6 +84,10 @@ impl Renderer {
             self.canvas.draw(&mut pass);
             if show_ui {
                 self.ui.draw(&mut pass, size);
+            }
+            if let Some((canvas, [left, top, width, height])) = inset {
+                pass.set_scissor_rect(left, top, width, height);
+                canvas.draw(&mut pass);
             }
         }
         self.gpu.queue.submit([encoder.finish()]);

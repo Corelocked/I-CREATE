@@ -1,4 +1,4 @@
-use brush_engine::{Brush, Paint, Stroke, StrokePoint};
+use brush_engine::{Brush, Stroke, StrokePoint};
 use core_engine::CanvasSize;
 use document_io::Picture;
 use glam::Vec2;
@@ -16,11 +16,18 @@ pub fn for_preview(brush: &Brush) -> Brush {
     let size = brush.size.clamp(Brush::MIN_SIZE, Brush::MAX_SIZE);
     // Thin ones look thinner, but all of them can be seen.
     let shown = 7.0 + 53.0 * (size.ln() / Brush::MAX_SIZE.ln());
+    // Whole numbers, or it would be drawn again for every little change.
+    let shown = (shown / (1.0 + brush.scatter * 0.8)).round().max(3.0);
+    let mut grain_scale = brush.grain_scale;
+    if brush.grain_image.is_some() && shown < size {
+        // As fine compared to the tip as it really is, but not a blur.
+        grain_scale = (grain_scale * shown / size).max(grain_scale.min(64.0));
+    }
     Brush {
         name: String::new(),
         missing_tip: None,
-        // Whole numbers, or it would be drawn again for every little change.
-        size: (shown / (1.0 + brush.scatter * 0.8)).round().max(3.0),
+        size: shown,
+        grain_scale,
         stabilizer: 0.0,
         ..brush.clone()
     }
@@ -47,15 +54,7 @@ impl BrushPreviews {
 
     /// `brush` comes from [`for_preview`].
     pub fn draw(&mut self, gpu: &GpuContext, brush: &Brush) -> Option<Picture> {
-        self.canvas.begin_stroke(
-            gpu,
-            Paint {
-                color: COLOR,
-                opacity: brush.opacity,
-                erase: false,
-                tip: brush.tip.clone(),
-            },
-        );
+        self.canvas.begin_stroke(gpu, brush.paint(COLOR, false));
         let (width, height) = STROKE_SIZE;
         let size = Vec2::new(width as f32, height as f32);
         // Always the same, or it would flicker while settings change.
@@ -72,6 +71,7 @@ impl BrushPreviews {
                     tilt: 0.3,
                     azimuth: -0.8,
                     time: i as f64 * 0.008,
+                    speed: 0.0,
                 },
                 &mut dabs,
             );

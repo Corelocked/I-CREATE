@@ -43,6 +43,7 @@ fn tap(size: f32, angle: f32, tip: &Arc<TipImage>) -> Vec<u8> {
         tilt: 0.0,
         azimuth: 0.0,
         time: 0.0,
+        speed: 0.0,
     };
     stroke.push(point, &mut dabs);
     stroke.finish(&mut dabs);
@@ -51,6 +52,8 @@ fn tap(size: f32, angle: f32, tip: &Arc<TipImage>) -> Vec<u8> {
         opacity: 1.0,
         erase: false,
         tip: Some(tip.clone()),
+        grain: None,
+        sheet: None,
     };
     r.canvas.begin_stroke(&r.gpu, paint);
     r.canvas.add_dabs(&dabs);

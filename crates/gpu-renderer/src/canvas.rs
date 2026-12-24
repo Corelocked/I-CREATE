@@ -4,11 +4,13 @@ use crate::history::{Before, History, mapped_tiles, read_out};
 use crate::layer_tiles::LayerTiles;
 use crate::marks::{Mark, MarkPass};
 use crate::masks::Masks;
+use crate::smear::SmearPass;
 use crate::snapshot::Snapshot;
 use crate::stroke::StrokePass;
 use crate::tile_pool::{MIP_LEVELS, PoolFull, TILE_BYTES, TilePool, TileSlot};
+use crate::tips::Tips;
 use crate::transform::{LiftError, TransformPass, flip_sources};
-use brush_engine::{Dab, Paint};
+use brush_engine::{Dab, Paint, Smear};
 use bytemuck::{Pod, Zeroable};
 use core_engine::{
     CanvasSize, Coverage, LayerId, LayerStack, Selection, TILE_SIZE, TileCoord, TileId,
@@ -72,6 +74,8 @@ pub struct GpuCanvas {
     /// The tiles in view when the last frame was drawn.
     visible: Vec<TileCoord>,
     stroke: StrokePass,
+    smear: SmearPass,
+    tips: Tips,
     /// Only this can be painted on.
     selection: Option<Arc<Selection>>,
     /// The one whose edge is on the GPU, and how wide it is drawn.
@@ -119,6 +123,8 @@ const ERASER: Paint = Paint {
     opacity: 1.0,
     erase: true,
     tip: None,
+    grain: None,
+    sheet: None,
 };
 
 impl GpuCanvas {
@@ -159,10 +165,13 @@ impl GpuCanvas {
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let tips = Tips::new(gpu);
         Self {
             size,
             pool: TilePool::new(device, budget.gpu_tiles),
-            stroke: StrokePass::new(gpu),
+            stroke: StrokePass::new(gpu, &tips),
+            smear: SmearPass::new(gpu, &tips),
+            tips,
             selection: None,
             outlined: None,
             outline_width: 1.5,
@@ -542,13 +551,24 @@ impl GpuCanvas {
     pub fn begin_stroke(&mut self, gpu: &GpuContext, paint: Paint) {
         self.settle(gpu);
         let selection = self.selection.clone();
+        let layer = self.layers.active();
         self.stroke
-            .begin(gpu, paint, self.layers.active(), selection);
+            .begin(gpu, &paint, &mut self.tips, layer, selection);
+    }
+
+    /// The same for a stroke that changes the paint it goes over.
+    pub fn begin_smear(&mut self, gpu: &GpuContext, smear: Smear) {
+        self.settle(gpu);
+        let selection = self.selection.clone();
+        let layer = self.layers.active();
+        self.smear
+            .begin(gpu, &smear, &mut self.tips, layer, selection);
     }
 
     /// Queue dabs for the next [`flush_stroke`](Self::flush_stroke).
     pub fn add_dabs(&mut self, dabs: &[Dab]) {
         self.stroke.add(dabs);
+        self.smear.add(dabs);
     }
 
     /// Replace the provisional end of the stroke. It is shown exactly as if it were real, but
@@ -559,7 +579,8 @@ impl GpuCanvas {
 
     /// Bring the visible canvas up to date with the stroke. Call once per frame.
     pub fn flush_stroke(&mut self, gpu: &GpuContext) {
-        let needed = self.stroke.new_tiles_needed(self.size);
+        let needed =
+            self.stroke.new_tiles_needed(self.size) + self.smear.new_tiles_needed(self.size);
         if self.pool.available() < needed {
             self.compositor
                 .release_hidden(&self.visible, &mut self.pool);
@@ -572,13 +593,21 @@ impl GpuCanvas {
             &mut self.pool,
             &mut self.tiles,
         );
+        self.smear.flush(
+            gpu,
+            self.size,
+            &mut self.masks,
+            &mut self.pool,
+            &mut self.tiles,
+        );
     }
 
     /// Make the stroke permanent and undoable.
     pub fn end_stroke(&mut self, gpu: &GpuContext) {
         self.stroke.set_tail(Vec::new());
         self.flush_stroke(gpu);
-        let replaced = self.stroke.finish(true, &mut self.pool, &mut self.tiles);
+        let mut replaced = self.stroke.finish(true, &mut self.pool, &mut self.tiles);
+        replaced.extend(self.smear.finish(true, &mut self.pool, &mut self.tiles));
         if !replaced.is_empty() {
             self.record(replaced, None);
         }
@@ -586,6 +615,7 @@ impl GpuCanvas {
 
     pub fn cancel_stroke(&mut self) {
         self.stroke.finish(false, &mut self.pool, &mut self.tiles);
+        self.smear.finish(false, &mut self.pool, &mut self.tiles);
     }
 
     pub fn selection(&self) -> Option<&Arc<Selection>> {
@@ -1025,7 +1055,7 @@ impl GpuCanvas {
             gpu,
             encoder,
             &self.layers,
-            self.stroke.is_active() || self.transform.is_moving(),
+            self.stroke.is_active() || self.smear.is_active() || self.transform.is_moving(),
             &mut self.tiles,
             &mut self.pool,
             &mut self.history,

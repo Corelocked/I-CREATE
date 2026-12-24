@@ -7,7 +7,9 @@ mod random;
 mod stroke;
 mod tip;
 
-pub use brush::{Brush, Follow, Paint};
+pub use brush::{
+    Brush, Follow, Paint, Sheet, Smear, SmearKind, plain_grain, sample_grains, sample_tips,
+};
 pub use predict::predict;
 pub use stroke::{Dab, Stroke, StrokePoint};
 pub use tip::TipImage;

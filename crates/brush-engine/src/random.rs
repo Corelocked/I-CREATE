@@ -6,6 +6,12 @@ pub enum Channel {
     Angle,
     ScatterX,
     ScatterY,
+    FlipX,
+    FlipY,
+    Count,
+    Hue,
+    Saturation,
+    Value,
 }
 
 /// 0..1, and always the same for the same arguments. That way the provisional end of a stroke

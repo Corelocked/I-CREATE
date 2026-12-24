@@ -17,6 +17,8 @@ const INK: Paint = Paint {
     opacity: 0.7,
     erase: false,
     tip: None,
+    grain: None,
+    sheet: None,
 };
 
 struct Random(u32);
@@ -188,6 +190,7 @@ fn line(from: Vec2, to: Vec2) -> Vec<Dab> {
             tilt: 0.0,
             azimuth: 0.0,
             time: i as f64 * 0.01,
+            speed: 0.0,
         };
         stroke.push(point, &mut dabs);
     }

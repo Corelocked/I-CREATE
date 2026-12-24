@@ -1,9 +1,9 @@
-use brush_engine::{Brush, Follow};
+use brush_engine::{Brush, Follow, TipImage};
 use brush_io::Palette;
 use std::path::Path;
 use std::sync::Arc;
-use switch_io::ibis;
 use switch_io::qr::Codes;
+use switch_io::{Found, ibis, photoshop, procreate};
 
 const MAX_BYTES: u64 = 256 << 20;
 
@@ -14,6 +14,10 @@ pub struct Imported {
     pub palettes: Vec<Palette>,
     /// QR codes that are damaged or too blurry.
     pub unreadable: usize,
+    /// Brushes that do more in the app they are from.
+    pub simplified: usize,
+    /// Brushes that are damaged, or of an unknown kind.
+    pub damaged: usize,
 }
 
 /// Goes by what is in the file, as names often get lost on the way.
@@ -41,6 +45,15 @@ pub fn import(path: &Path) -> Result<Imported, String> {
     if switch_io::qr::is_jpeg(&bytes) {
         return Err("there is no QR code in it. Tips have to be PNG pictures".into());
     }
+    if let Some(found) = from_others(&bytes, &name) {
+        let found = found.map_err(|e| e.to_string())?;
+        return Ok(Imported {
+            brushes: found.brushes,
+            simplified: found.simplified,
+            damaged: found.unreadable,
+            ..Imported::default()
+        });
+    }
     let brushes = if is_png(&bytes) {
         let tip = brush_io::tip_from_png(&bytes).map_err(|e| e.to_string())?;
         vec![Brush {
@@ -57,6 +70,21 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         brushes,
         ..Imported::default()
     })
+}
+
+/// `None` if it is from neither Photoshop nor Procreate.
+fn from_others(bytes: &[u8], name: &str) -> Option<Result<Found, switch_io::Error>> {
+    if photoshop::is_brushes(bytes) {
+        return Some(photoshop::read_brushes(bytes));
+    }
+    if !bytes.starts_with(b"PK") {
+        return None;
+    }
+    match procreate::read_brushes(bytes, name) {
+        // Our own are zip archives as well.
+        Err(switch_io::Error::WrongKind) => None,
+        found => Some(found),
+    }
 }
 
 /// What the QR codes in a picture hold.
@@ -112,6 +140,22 @@ pub fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
+/// The tip in a picture.
+pub fn tip(bytes: &[u8]) -> Result<TipImage, String> {
+    if switch_io::qr::is_jpeg(bytes) {
+        let (width, height, gray) = switch_io::brightness(bytes).map_err(|e| e.to_string())?;
+        return brush_io::tip_from_pixels(width, height, gray).map_err(|e| e.to_string());
+    }
+    brush_io::tip_from_png(bytes).map_err(|e| e.to_string())
+}
+
+/// A picture as paper, which takes the most paint where it is bright.
+pub fn paper(bytes: &[u8]) -> Result<TipImage, String> {
+    let (width, height, gray) = switch_io::brightness(bytes).map_err(|e| e.to_string())?;
+    let paper = TipImage::tile(width as u32, height as u32, &gray);
+    paper.ok_or_else(|| "there is nothing in it that would take paint".into())
+}
+
 fn is_picture(bytes: &[u8]) -> bool {
     is_png(bytes) || switch_io::qr::is_jpeg(bytes)
 }
@@ -157,13 +201,72 @@ fn from_ibis(backup: switch_io::ibis::Backup) -> Imported {
     Imported {
         brushes: brushes.collect(),
         palettes: palettes.filter(|p| !p.colors.is_empty()).collect(),
-        unreadable: 0,
+        ..Imported::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draws all brushes of the files in the folder `BRUSHES` onto one sheet, `SHEET`:
+    /// `cargo test -p app-shell a_sheet_of_real -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs real files"]
+    fn a_sheet_of_real_brushes() {
+        use crate::brush_preview::{BrushPreviews, STROKE_SIZE, for_preview};
+        let list = std::env::var("BRUSHES").expect("BRUSHES names a list of files");
+        let list = std::fs::read_to_string(list).unwrap();
+        let mut brushes = Vec::new();
+        for path in list.lines() {
+            match import(Path::new(path)) {
+                Ok(imported) => brushes.extend(imported.brushes),
+                Err(e) => println!("{path}: {e}"),
+            }
+        }
+        const COLUMNS: usize = 6;
+        use gpu_renderer::wgpu;
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let gpu = gpu_renderer::GpuContext::new(instance, None).unwrap();
+        let mut previews = BrushPreviews::new(&gpu);
+        let (w, h) = (STROKE_SIZE.0 as usize, STROKE_SIZE.1 as usize);
+        let rows = brushes.len().div_ceil(COLUMNS);
+        let mut sheet = vec![30; COLUMNS * w * rows * h * 3];
+        for (i, brush) in brushes.iter().enumerate() {
+            println!("{} {} {}: {brush:?}", i / COLUMNS, i % COLUMNS, brush.name);
+            let picture = previews.draw(&gpu, &for_preview(brush)).unwrap();
+            for (p, rgba) in picture.rgba.as_chunks::<4>().0.iter().enumerate() {
+                let x = i % COLUMNS * w + p % w;
+                let y = i / COLUMNS * h + p / w;
+                let to = (y * COLUMNS * w + x) * 3;
+                for c in 0..3 {
+                    let v = rgba[c] as usize * rgba[3] as usize + 30 * (255 - rgba[3] as usize);
+                    sheet[to + c] = (v / 255) as u8;
+                }
+            }
+        }
+        let file = std::env::var("SHEET").expect("SHEET names the picture to write");
+        let file = std::fs::File::create(file).unwrap();
+        let mut encoder = png::Encoder::new(file, (COLUMNS * w) as u32, (rows * h) as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&sheet).unwrap();
+    }
+
+    #[test]
+    fn brushes_of_other_apps_are_told_apart_from_ours() {
+        // One round tip, from very long ago.
+        let photoshop = [
+            vec![0, 1, 0, 1, 0, 1, 0, 0, 0, 14, 0, 0, 0, 0, 0, 25],
+            vec![0, 40, 0, 100, 0, 0, 0, 100],
+        ];
+        let found = from_others(&photoshop.concat(), "old").unwrap().unwrap();
+        assert_eq!(found.brushes[0].size, 40.0);
+        let ours = brush_io::write_brushes([&Brush::default()]).unwrap();
+        assert!(from_others(&ours, "ours").is_none());
+        assert!(from_others(b"nonsense", "").is_none());
+    }
 
     /// `IBIS_CODE=picture.png cargo test -p app-shell a_real_code -- --ignored --nocapture`
     #[test]

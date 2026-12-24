@@ -2,12 +2,14 @@ use crate::files::{self, Document, Done, Saver, Stamp, Target};
 use crate::gallery::{Gallery, GalleryOp, PictureKey, file_name};
 use crate::gallery_view::GalleryInfo;
 use crate::import::{self, Imported, import};
+use crate::pad::Pad;
 use crate::shelf::ShelfKeeper;
 use crate::{
     App, AppUi, BrushPreviews, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent,
     Interface, LayerOp, Leave, SelectionOp, ShellRequest, StatsInfo, Summary, ToolMode, UiInfo,
     fill_test_layers,
 };
+use brush_engine::TipImage;
 use brush_io::BrushId;
 use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Selection, Tool};
 use document_io::Picture;
@@ -201,6 +203,13 @@ impl Drop for EngineHandle {
     }
 }
 
+/// A picture that belongs to a brush.
+#[derive(Clone, Copy)]
+enum Part {
+    Tip,
+    Paper,
+}
+
 struct Active {
     surface: WindowSurface,
     info: SurfaceInfo,
@@ -249,7 +258,9 @@ struct Engine {
     saver: Saver,
     shelf_keeper: Option<ShelfKeeper>,
     /// Waiting for the user to choose a picture.
-    tip_for: Option<BrushId>,
+    tip_for: Option<(BrushId, Part)>,
+    /// To try brushes on in the brush maker.
+    pad: Pad,
     /// Where the platform was told that something can be typed.
     typing: Option<[f32; 4]>,
     /// The canvas revision in the session file.
@@ -311,6 +322,7 @@ impl Engine {
             saver: Saver::default(),
             shelf_keeper: None,
             tip_for: None,
+            pad: Pad::default(),
             typing: None,
             session_revision: 0,
             last_autosave: Instant::now(),
@@ -428,10 +440,12 @@ impl Engine {
             Message::ReleasePointers => {
                 self.app.release_pointers();
                 self.ui.release_pointers();
+                self.pad.release();
                 self.too_early = None;
                 self.dirty = true;
             }
             Message::Pause => {
+                self.pad.release();
                 self.app.release_pointers();
                 self.app.place();
                 self.update_canvas(Duration::ZERO);
@@ -459,6 +473,14 @@ impl Engine {
         {
             self.last_pen_at = Some(self.last_input);
         }
+        if let InputEvent::Pointer(sample) = &event
+            && self.app.in_maker
+            && !self.ui.is_holding()
+            && self.pad.input(&mut self.app, sample)
+        {
+            self.dirty = true;
+            return;
+        }
         // Even once hidden, the interface has to see the end of what started on it.
         let taken = (self.app.ui_shown() || self.ui.is_holding())
             && match &event {
@@ -482,7 +504,8 @@ impl Engine {
             self.app.pen.last_seen = Some(sample.timestamp);
         }
         let action = matches!(event, InputEvent::Action(_) | InputEvent::Key(_));
-        if !taken && (action || !self.app.in_gallery) && !self.is_too_early(&event) {
+        let covered = self.app.in_gallery || self.app.in_maker;
+        if !taken && (action || !covered) && !self.is_too_early(&event) {
             self.dirty |= self.app.handle(event);
         }
         self.dirty |= self.app.ui_shown() && self.ui.needs_run();
@@ -527,6 +550,7 @@ impl Engine {
 
     fn destroy_surface(&mut self) -> u64 {
         let frames = self.active.take().map_or(0, |active| active.frames);
+        self.pad.release();
         self.app.release_pointers();
         self.app.place();
         self.update_canvas(Duration::ZERO);
@@ -605,6 +629,7 @@ impl Engine {
         let moving = self.app.is_drawing() && self.last_input.elapsed() < refresh * 2;
         self.predicting = moving;
         self.run_ui();
+        self.update_pad();
         self.update_canvas(if moving {
             // When this frame will be seen.
             refresh * self.config.frame_latency
@@ -642,6 +667,15 @@ impl Engine {
         }
     }
 
+    fn update_pad(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            let shown = self.app.in_maker.then(|| self.ui.pad()).flatten();
+            self.pad.place(shown);
+            let clear = self.ui.maker.take_clear();
+            self.pad.update(&self.app, renderer, clear);
+        }
+    }
+
     /// Bring the canvas up to date with the app, predicting the stroke `ahead`.
     fn update_canvas(&mut self, ahead: Duration) {
         let ops = self.app.take_ops();
@@ -665,6 +699,7 @@ impl Engine {
         for op in ops {
             match op {
                 CanvasOp::Begin(paint) => canvas.begin_stroke(gpu, paint),
+                CanvasOp::BeginSmear(smear) => canvas.begin_smear(gpu, smear),
                 CanvasOp::Dabs(dabs) => canvas.add_dabs(&dabs),
                 CanvasOp::End => canvas.end_stroke(gpu),
                 CanvasOp::Cancel => canvas.cancel_stroke(),
@@ -774,9 +809,10 @@ impl Engine {
             }),
         };
         let pixels_per_point = active.info.pixels_per_point;
-        let was_in_gallery = self.app.in_gallery;
+        let covered = |app: &App| app.in_gallery || app.in_maker;
+        let was_covered = covered(&self.app);
         let frame = self.ui.run(&mut self.app, &info, pixels_per_point);
-        if was_in_gallery && !self.app.in_gallery {
+        if was_covered && !covered(&self.app) {
             self.arrived = Some(Instant::now());
         }
         renderer.update_ui(active.surface.size(), frame);
@@ -943,9 +979,20 @@ impl Engine {
                 (self.config.on_request)(ShellRequest::ChooseFileToExportBrush(name));
             }
             FileRequest::ChooseTip => {
-                self.tip_for = Some(self.app.shelf.id());
+                self.tip_for = Some((self.app.shelf.id(), Part::Tip));
                 (self.config.on_request)(ShellRequest::ChooseTip);
             }
+            FileRequest::ChoosePaper => {
+                self.tip_for = Some((self.app.shelf.id(), Part::Paper));
+                (self.config.on_request)(ShellRequest::ChooseTip);
+            }
+            FileRequest::TipFromCanvas => match self.tip_from_canvas() {
+                Ok(tip) => {
+                    self.app.shelf.set_tip(self.app.shelf.id(), Arc::new(tip));
+                    self.ui.notify("This is what the tip looks like now");
+                }
+                Err(e) => self.warn(e),
+            },
         }
         self.dirty = true;
     }
@@ -1104,11 +1151,13 @@ impl Engine {
 
     fn import(&mut self, paths: &[PathBuf], read: fn(&Path) -> Result<Imported, String>) {
         let (mut brushes, mut palettes, mut failed) = (Vec::new(), Vec::new(), None);
-        let mut unreadable = 0;
+        let (mut unreadable, mut damaged, mut simplified) = (0, 0, 0);
         for path in paths {
             match read(path) {
                 Ok(imported) => {
                     unreadable += imported.unreadable;
+                    damaged += imported.damaged;
+                    simplified += imported.simplified;
                     brushes.extend(imported.brushes);
                     palettes.extend(imported.palettes);
                 }
@@ -1145,7 +1194,24 @@ impl Engine {
             parts.push("You have all of this already".into());
         }
         if missing > 0 && brushes > 0 {
-            parts.push("The picture of the tip is not included, so you have to add it".into());
+            parts.push(match missing {
+                1 => "The picture of the tip is not included, so you have to add it".into(),
+                _ => format!("{missing} come without the picture of their tip, so add it to them"),
+            });
+        }
+        if simplified > 0 && brushes > 0 {
+            parts.push(match simplified {
+                1 => "1 uses effects that iCreate does not have, so it looks simpler".into(),
+                _ => format!(
+                    "{simplified} use effects that iCreate does not have, so they look simpler"
+                ),
+            });
+        }
+        if damaged > 0 {
+            parts.push(format!(
+                "{} could not be read",
+                count(damaged, "brush", "brushes")
+            ));
         }
         if unreadable > 0 {
             parts.push(format!(
@@ -1158,20 +1224,52 @@ impl Engine {
     }
 
     fn set_tip(&mut self, path: &Path) {
-        let Some(id) = self.tip_for.take() else {
+        let Some((id, part)) = self.tip_for.take() else {
             return;
         };
-        let tip = import::read(path)
-            .and_then(|bytes| brush_io::tip_from_png(&bytes).map_err(|e| e.to_string()));
-        match tip {
-            Ok(tip) => {
+        let picture = import::read(path).and_then(|bytes| match part {
+            Part::Tip => import::tip(&bytes),
+            Part::Paper => import::paper(&bytes),
+        });
+        match (picture, part) {
+            (Ok(tip), Part::Tip) => {
                 let count = self.app.shelf.set_tip(id, Arc::new(tip));
                 if count > 1 {
                     self.ui.notify(format!("{count} brushes use this tip"));
                 }
             }
-            Err(e) => self.warn(format!("Could not use {}: {e}", path.display())),
+            (Ok(paper), Part::Paper) => self.app.shelf.set_paper(id, Arc::new(paper)),
+            (Err(e), _) => self.warn(format!("Could not use {}: {e}", path.display())),
         }
+    }
+
+    /// From what is selected, or from everything.
+    fn tip_from_canvas(&mut self) -> Result<TipImage, String> {
+        let renderer = self.renderer.as_mut().ok_or("There is no canvas yet")?;
+        let canvas = &mut renderer.canvas;
+        let pixels = canvas.flat_pixels(&renderer.gpu);
+        let mut pixels = pixels.map_err(|_| "Out of graphics memory")?;
+        let (width, height) = (canvas.size().width, canvas.size().height);
+        if let Some(selection) = canvas.selection() {
+            let background = canvas.layers().background;
+            let mut empty = [0; 4];
+            if background.visible {
+                let [r, g, b] = background.color.map(|v| (v * 255.0).round() as u8);
+                empty = [r, g, b, 255];
+            }
+            let places = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+            for ((x, y), pixel) in places.zip(pixels.as_chunks_mut::<4>().0) {
+                let inside = selection.at(x, y) as u32;
+                for (v, e) in pixel.iter_mut().zip(empty) {
+                    *v = ((*v as u32 * inside + e as u32 * (255 - inside)) / 255) as u8;
+                }
+            }
+        }
+        brush_io::tip_from_pixels(width as usize, height as usize, pixels).map_err(|e| match e {
+            brush_io::Error::Blank => "Paint the shape of the tip on the canvas first".into(),
+            brush_io::Error::TooLarge => "The canvas is too large for that".into(),
+            e => e.to_string(),
+        })
     }
 
     fn is_unsaved(&self) -> bool {
@@ -2187,7 +2285,7 @@ mod tests {
         e.drag(&[(150.0, 50.0), (260.0, 50.0), (260.0, 150.0), (150.0, 150.0)]);
         assert!(e.app.has_selection);
         e.act(Action::UseEraser);
-        e.app.shelf.eraser.size = 100.0;
+        e.app.shelf.own_mut(crate::OwnBrush::Eraser).size = 100.0;
         e.drag(&[(100.0, 100.0), (200.0, 100.0)]);
         let half = e.paint();
         assert!(
@@ -2473,5 +2571,48 @@ mod tests {
         // From gallery, Back quits.
         e.file_command(FileCommand::Back);
         assert_eq!(asked.try_recv(), Ok(ShellRequest::Quit));
+    }
+
+    #[test]
+    fn a_tip_can_be_drawn_on_the_canvas() {
+        use crate::{SelectionOp, ToolMode};
+        let folder = folder("tip");
+        let mut e = engine(&folder, true);
+        e.ask(FileRequest::Leave(Leave::New(small("White", true))));
+        let round = e.app.shelf.brush().clone();
+        e.file_request(FileRequest::TipFromCanvas);
+        assert!(e.app.shelf.brush().tip.is_none(), "there is nothing yet");
+        e.app.shelf.brush_mut().size = 10.0;
+        // A flat line above a tall one.
+        e.drag(&[(110.0, 40.0), (190.0, 40.0)]);
+        e.drag(&[(150.0, 80.0), (150.0, 160.0)]);
+        e.file_request(FileRequest::TipFromCanvas);
+        let whole = e.app.shelf.brush().tip.clone().unwrap();
+        e.app.act(Action::UseTool(ToolMode::Box));
+        e.drag(&[(100.0, 60.0), (200.0, 180.0)]);
+        assert!(e.app.has_selection);
+        e.file_request(FileRequest::TipFromCanvas);
+        let part = e.app.shelf.brush().tip.clone().unwrap();
+        let paints = |tip: &TipImage, x: f32, y: f32| {
+            let [x, y] = [x, y].map(|v| (v * tip.side() as f32) as usize);
+            tip.levels()[0][y * tip.side() as usize + x] > 127
+        };
+        assert!(paints(&whole, 0.5, 0.9) && paints(&whole, 0.3, 0.04));
+        assert!(paints(&part, 0.5, 0.9) && !paints(&part, 0.3, 0.04));
+        e.act(Action::Selection(SelectionOp::Nothing));
+        assert_ne!(*e.app.shelf.brush(), round);
+
+        // The same file as a paper.
+        let path = folder.0.join("paper.png");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(file, 2, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0, 255]).unwrap();
+        writer.finish().unwrap();
+        e.file_request(FileRequest::ChoosePaper);
+        e.file_command(FileCommand::SetTip(path));
+        let brush = e.app.shelf.brush();
+        assert!(brush.grain > 0.0 && brush.grain_image.is_some() && brush.tip.is_some());
     }
 }

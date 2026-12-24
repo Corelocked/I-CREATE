@@ -6,9 +6,9 @@ use crate::tool_view::{tool_bar, tools, tools_face};
 use crate::ui::{
     ACCENT, AppUi, Panel, RAISED, SURFACE, TEXT, brush_settings, choose_brush, color32, colors,
     files, icon_button, labelled_icon, layer_actions, layer_list, layer_settings, list, look,
-    percent, surface, surface_frame, tip_settings, toggle_button,
+    maker_buttons, percent, surface, surface_frame, tip_settings, toggle_button,
 };
-use crate::{Action, App, FileRequest, FingerPaint, LayerOp, ToolMode, UiInfo};
+use crate::{Action, App, FileRequest, FingerPaint, LayerOp, OwnBrush, ToolMode, UiInfo};
 use brush_engine::Brush;
 use egui::{
     Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -163,6 +163,14 @@ impl Default for Tablet {
 impl Tablet {
     pub fn hand(&self) -> Hand {
         self.settings.hand.unwrap_or(Hand::Right)
+    }
+
+    pub fn leave_canvas(&mut self) {
+        self.on_canvas = false;
+        self.tag = Rect::NOTHING;
+        self.strip = Rect::NOTHING;
+        self.scrub = None;
+        self.pinned = false;
     }
 
     pub fn set_hand(&mut self, hand: Hand) {
@@ -325,10 +333,7 @@ impl AppUi {
         self.tablet.on_canvas = on_canvas;
 
         if !on_canvas {
-            self.tablet.tag = Rect::NOTHING;
-            self.tablet.strip = Rect::NOTHING;
-            self.tablet.scrub = None;
-            self.tablet.pinned = false;
+            self.tablet.leave_canvas();
             app.set_fit_inset([0.0; 4]);
             return;
         }
@@ -373,7 +378,10 @@ impl AppUi {
         self.tablet_panel(ctx, app, info, places.panel);
         // Beside an open panel, not under it.
         let center = places.free_x.center() - screen.center().x;
-        tool_bar(ctx, app, center, places.free_x.span(), &mut self.rects);
+        if tool_bar(ctx, app, center, places.free_x.span(), &mut self.rects) {
+            self.open = Some(Panel::Brushes);
+            self.tablet.adjust = false;
+        }
 
         if self.tablet.settings.hand.is_none() {
             self.hand_card(ctx, screen);
@@ -868,7 +876,9 @@ impl AppUi {
 
                     match panel {
                         Panel::Tools => {
-                            menu_done = tools(ui, app, inside_w, &mut self.rects);
+                            list(ui, "tablet tools body", room, |ui| {
+                                menu_done = tools(ui, app, inside_w, &mut self.rects);
+                            });
                         }
                         Panel::Stroke => {
                             self.stroke_panel(ui, app, inside_w);
@@ -909,8 +919,13 @@ impl AppUi {
     fn stroke_panel(&mut self, ui: &mut Ui, app: &mut App, width: f32) {
         let slider_w = (width - 2.0 * 48.0 - 16.0).max(80.0);
 
-        if app.mode() == ToolMode::Erase {
-            let text = format!("Erases like: {}", app.shelf.eraser.name);
+        if let Some(tool) = app.mode().own_brush() {
+            let does = match tool {
+                OwnBrush::Eraser => "Erases",
+                OwnBrush::Smudge => "Smudges",
+                OwnBrush::Blur => "Blurs",
+            };
+            let text = format!("{does} like: {}", app.active_brush().name);
             let r = ui.add(egui::Button::new(text).min_size(vec2(width, 48.0)));
             self.rects.insert("eraser brush", r.rect);
             if r.clicked() {
@@ -1027,14 +1042,17 @@ impl AppUi {
         room: f32,
     ) {
         let tab_w = ((width - 8.0) * 0.5).max(48.0);
-        let erasing = app.mode() == ToolMode::Erase;
+        let current = app.mode();
+        let own = current.own_brush();
+        let other = match own {
+            Some(OwnBrush::Smudge) => (current, "smudge tab", "To smudge"),
+            Some(OwnBrush::Blur) => (current, "blur tab", "To blur"),
+            _ => (ToolMode::Erase, "erase tab", "To erase"),
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            for (mode, name, text) in [
-                (ToolMode::Paint, "paint tab", "To paint"),
-                (ToolMode::Erase, "erase tab", "To erase"),
-            ] {
-                let on = erasing == (mode == ToolMode::Erase);
+            for (mode, name, text) in [(ToolMode::Paint, "paint tab", "To paint"), other] {
+                let on = own.is_some() == mode.own_brush().is_some();
                 let r = toggle_button(ui, on, text, vec2(tab_w, 48.0));
                 self.rects.insert(name, r.rect);
                 if r.clicked() {
@@ -1059,6 +1077,11 @@ impl AppUi {
 
         let left_h = (room - 48.0 - 8.0).max(64.0);
         if !self.tablet.adjust {
+            let mut left_h = left_h;
+            if own.is_none() {
+                maker_buttons(ui, app, width, 48.0, &mut self.rects);
+                left_h -= 56.0;
+            }
             let list_h = (left_h - 48.0 - 8.0).max(64.0);
             let mut strokes = std::mem::take(&mut self.gallery.brushes.strokes);
             egui::ScrollArea::vertical()
@@ -1089,7 +1112,7 @@ impl AppUi {
             }
         } else {
             list(ui, "tablet brush settings", left_h, |ui| {
-                if !erasing {
+                if own.is_none() {
                     tip_settings(ui, app, &mut self.rects);
                 }
                 brush_settings(ui, app.active_brush_mut(), &mut self.rects);

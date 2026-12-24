@@ -2,8 +2,8 @@
 //! the size.
 
 use crate::icons::Icon;
-use crate::ui::{labelled_icon, look, percent, surface, toggle_button, tray_slider};
-use crate::{Action, App, LayerOp, SelectionOp, ToolMode};
+use crate::ui::{labelled_icon, look, percent, setting, surface, toggle_button, tray_slider};
+use crate::{Action, App, LayerOp, SelectionOp, Symmetry, SymmetryKind, ToolMode};
 use core_engine::Combine;
 use egui::{Align2, Rect, RichText, Ui, vec2};
 use std::collections::HashMap;
@@ -16,7 +16,9 @@ const SELECT: [ToolMode; 4] = [
     ToolMode::Wand,
     ToolMode::Move,
 ];
-const PAINT: [ToolMode; 4] = [
+const PAINT: [ToolMode; 6] = [
+    ToolMode::Smudge,
+    ToolMode::Blur,
     ToolMode::Fill,
     ToolMode::Line,
     ToolMode::Rectangle,
@@ -30,6 +32,8 @@ fn face(tool: ToolMode) -> (Icon, &'static str, &'static str) {
     match tool {
         ToolMode::Paint => (Icon::Brush, "Brush", "tool brush"),
         ToolMode::Erase => (Icon::Eraser, "Eraser", "tool eraser"),
+        ToolMode::Smudge => (Icon::Smudge, "Smudge", "tool smudge"),
+        ToolMode::Blur => (Icon::Blur, "Blur", "tool blur"),
         ToolMode::Pick => (Icon::Picker, "Pick", "tool pick"),
         ToolMode::Lasso => (Icon::Lasso, "Lasso", "tool lasso"),
         ToolMode::Box => (Icon::Box, "Box", "tool box"),
@@ -77,6 +81,8 @@ pub(crate) fn tools(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) -
         }
     }
     ui.separator();
+    symmetry(ui, app, width, rects);
+    ui.separator();
     ui.label(RichText::new("Whole canvas").strong());
     let height = look(ui).touch.max(36.0);
     let half = vec2(((width - GAP) * 0.5).floor(), height);
@@ -102,24 +108,92 @@ pub(crate) fn tools(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) -
     chosen
 }
 
+fn symmetry(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) {
+    let height = look(ui).touch.max(32.0);
+    ui.label(RichText::new("Symmetry").strong());
+    let third = ((width - GAP * 2.0) / 3.0).floor();
+    let kinds = [
+        (SymmetryKind::Off, "symmetry off", "Off"),
+        (SymmetryKind::LeftRight, "symmetry left", "Left-right"),
+        (SymmetryKind::UpDown, "symmetry up", "Up-down"),
+        (SymmetryKind::Four, "symmetry four", "Four"),
+        (SymmetryKind::Around, "symmetry around", "Around"),
+    ];
+    for row in kinds.chunks(3) {
+        ui.horizontal(|ui| {
+            // The names just fit.
+            ui.spacing_mut().button_padding.x = 4.0;
+            for &(kind, name, text) in row {
+                let on = app.symmetry.kind == kind;
+                let response = toggle_button(ui, on, text, vec2(third, height));
+                rects.insert(name, response.rect);
+                if response.clicked() {
+                    app.symmetry.kind = kind;
+                    app.placing_center = false;
+                }
+            }
+        });
+    }
+    if app.symmetry.kind == SymmetryKind::Around {
+        let mut count = app.symmetry.count as f32;
+        let (least, most) = (*Symmetry::COUNTS.start(), *Symmetry::COUNTS.end());
+        let range = least as f32..=most as f32;
+        let response = setting(ui, "Copies", &mut count, range, |v| format!("{v:.0}"));
+        rects.insert("symmetry count", response.rect);
+        app.symmetry.count = count.round() as u32;
+        let text = "Mirror every copy";
+        let response = toggle_button(ui, app.symmetry.mirrored, text, vec2(width, height));
+        rects.insert("symmetry mirrored", response.rect);
+        if response.clicked() {
+            app.symmetry.mirrored = !app.symmetry.mirrored;
+        }
+    }
+    if app.symmetry.is_on() {
+        let half = vec2(((width - GAP) * 0.5).floor(), height);
+        ui.horizontal(|ui| {
+            let text = if app.placing_center {
+                "Tap the canvas"
+            } else {
+                "Move the centre"
+            };
+            let response = toggle_button(ui, app.placing_center, text, half);
+            rects.insert("symmetry centre", response.rect);
+            if response.clicked() {
+                app.placing_center = !app.placing_center;
+            }
+            let response = ui.add(egui::Button::new("To the middle").min_size(half));
+            rects.insert("symmetry middle", response.rect);
+            if response.clicked() {
+                app.symmetry.center = Symmetry::new(app.canvas).center;
+                app.placing_center = false;
+            }
+        });
+    }
+}
+
 /// Whether there is anything to show in the bar.
 pub(crate) fn has_tool_bar(app: &App) -> bool {
     let mode = app.mode();
-    app.has_selection || mode.selects() || matches!(mode, ToolMode::Move | ToolMode::Fill)
+    app.has_selection
+        || mode.selects()
+        || mode.smears().is_some()
+        || matches!(mode, ToolMode::Move | ToolMode::Fill)
 }
 
 /// What can be done with the tool and the selection, at the bottom of the screen. `center` is
-/// where its middle should be, counted from that of the screen.
+/// where its middle should be, counted from that of the screen. Returns whether the user wants
+/// to choose what the tool looks like.
 pub(crate) fn tool_bar(
     ctx: &egui::Context,
     app: &mut App,
     center: f32,
     width: f32,
     rects: &mut Rects,
-) {
+) -> bool {
     if !has_tool_bar(app) {
-        return;
+        return false;
     }
+    let mut choose = false;
     let mode = app.mode();
     // Different contents have different sizes, which egui remembers by id.
     let kind = (mode, app.has_selection);
@@ -138,6 +212,14 @@ pub(crate) fn tool_bar(
                 ui.vertical_centered(|ui| {
                     if mode.selects() {
                         ui.horizontal(|ui| combining(ui, app, mode, rects));
+                    } else if mode.smears().is_some() {
+                        let (_, word, _) = face(mode);
+                        let text = format!("{word} like: {}", app.active_brush().name);
+                        let height = look(ui).touch.max(32.0);
+                        let button = egui::Button::new(text).truncate();
+                        let response = ui.add(button.min_size(vec2(180.0, height)));
+                        rects.insert("smear brush", response.rect);
+                        choose = response.clicked();
                     } else if mode == ToolMode::Fill {
                         ui.horizontal(|ui| tolerance(ui, app, rects));
                     }
@@ -147,6 +229,7 @@ pub(crate) fn tool_bar(
                 });
             });
         });
+    choose
 }
 
 fn cell(room: f32, count: f32) -> egui::Vec2 {

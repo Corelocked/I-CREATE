@@ -38,6 +38,9 @@ struct FileBrush {
     tip: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_tip: Option<String>,
+    /// The paper, also one of the `tips`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paper: Option<usize>,
     size: f32,
     min_size: f32,
     pressure_gamma: f32,
@@ -47,6 +50,8 @@ struct FileBrush {
     opacity: f32,
     spacing: f32,
     grain: f32,
+    grain_scale: f32,
+    grain_moves: bool,
     tilt_widening: f32,
     roundness: f32,
     angle: f32,
@@ -56,6 +61,13 @@ struct FileBrush {
     flow_jitter: f32,
     scatter: f32,
     count: u32,
+    count_jitter: f32,
+    flip_x: bool,
+    flip_y: bool,
+    speed_size: f32,
+    hue_jitter: f32,
+    saturation_jitter: f32,
+    value_jitter: f32,
     stabilizer: f32,
     taper_start: f32,
     taper_end: f32,
@@ -71,16 +83,17 @@ enum FileFollow {
 
 impl Default for FileBrush {
     fn default() -> Self {
-        Self::new(&Brush::default(), None)
+        Self::new(&Brush::default(), None, None)
     }
 }
 
 impl FileBrush {
-    fn new(brush: &Brush, tip: Option<usize>) -> Self {
+    fn new(brush: &Brush, tip: Option<usize>, paper: Option<usize>) -> Self {
         Self {
             name: brush.name.clone(),
             tip,
             missing_tip: brush.missing_tip.clone(),
+            paper,
             size: brush.size,
             min_size: brush.min_size,
             pressure_gamma: brush.pressure_gamma,
@@ -90,6 +103,8 @@ impl FileBrush {
             opacity: brush.opacity,
             spacing: brush.spacing,
             grain: brush.grain,
+            grain_scale: brush.grain_scale,
+            grain_moves: brush.grain_moves,
             tilt_widening: brush.tilt_widening,
             roundness: brush.roundness,
             angle: brush.angle,
@@ -103,45 +118,61 @@ impl FileBrush {
             flow_jitter: brush.flow_jitter,
             scatter: brush.scatter,
             count: brush.count,
+            count_jitter: brush.count_jitter,
+            flip_x: brush.flip_x,
+            flip_y: brush.flip_y,
+            speed_size: brush.speed_size,
+            hue_jitter: brush.hue_jitter,
+            saturation_jitter: brush.saturation_jitter,
+            value_jitter: brush.value_jitter,
             stabilizer: brush.stabilizer,
             taper_start: brush.taper_start,
             taper_end: brush.taper_end,
         }
     }
 
-    /// JSON has no NaN, but numbers too large for `f32` become infinite.
-    fn into_brush(self, tip: Option<Arc<TipImage>>) -> Brush {
-        let share = |v: f32| v.clamp(0.0, 1.0);
-        Brush {
+    fn into_brush(self, tip: Option<Arc<TipImage>>, paper: Option<Arc<TipImage>>) -> Brush {
+        let brush = Brush {
             name: self.name.chars().take(MAX_NAME_CHARS).collect(),
             tip,
             missing_tip: self.missing_tip,
-            size: self.size.clamp(Brush::MIN_SIZE, Brush::MAX_SIZE),
-            min_size: share(self.min_size),
-            pressure_gamma: self.pressure_gamma.clamp(0.1, 10.0),
-            hardness: share(self.hardness),
-            flow: share(self.flow),
-            min_flow: share(self.min_flow),
-            opacity: share(self.opacity),
-            spacing: self.spacing.clamp(0.01, 10.0),
-            grain: share(self.grain),
-            tilt_widening: self.tilt_widening.clamp(0.0, 10.0),
-            roundness: self.roundness.clamp(0.01, 1.0),
-            angle: Brush::normal_angle(self.angle),
+            size: self.size,
+            min_size: self.min_size,
+            pressure_gamma: self.pressure_gamma,
+            hardness: self.hardness,
+            flow: self.flow,
+            min_flow: self.min_flow,
+            opacity: self.opacity,
+            spacing: self.spacing,
+            grain: self.grain,
+            grain_image: paper,
+            grain_scale: self.grain_scale,
+            grain_moves: self.grain_moves,
+            tilt_widening: self.tilt_widening,
+            roundness: self.roundness,
+            angle: self.angle,
             follow: match self.follow {
                 FileFollow::Nothing => Follow::Nothing,
                 FileFollow::Pen => Follow::Pen,
                 FileFollow::Stroke => Follow::Stroke,
             },
-            angle_jitter: share(self.angle_jitter),
-            size_jitter: share(self.size_jitter),
-            flow_jitter: share(self.flow_jitter),
-            scatter: self.scatter.clamp(0.0, 10.0),
-            count: self.count.clamp(1, Brush::MAX_COUNT),
-            stabilizer: share(self.stabilizer),
-            taper_start: self.taper_start.clamp(0.0, 100.0),
-            taper_end: self.taper_end.clamp(0.0, 100.0),
-        }
+            angle_jitter: self.angle_jitter,
+            size_jitter: self.size_jitter,
+            flow_jitter: self.flow_jitter,
+            scatter: self.scatter,
+            count: self.count,
+            count_jitter: self.count_jitter,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+            speed_size: self.speed_size,
+            hue_jitter: self.hue_jitter,
+            saturation_jitter: self.saturation_jitter,
+            value_jitter: self.value_jitter,
+            stabilizer: self.stabilizer,
+            taper_start: self.taper_start,
+            taper_end: self.taper_end,
+        };
+        brush.in_range()
     }
 }
 
@@ -150,14 +181,18 @@ pub fn write_brushes<'a>(brushes: impl IntoIterator<Item = &'a Brush>) -> Result
     let mut tips: Vec<&Arc<TipImage>> = Vec::new();
     let mut file_brushes = Vec::new();
     for brush in brushes {
-        let tip = brush.tip.as_ref().map(|tip| {
-            let known = tips.iter().position(|t| Arc::ptr_eq(t, tip) || t == &tip);
-            known.unwrap_or_else(|| {
-                tips.push(tip);
+        let mut number = |image: &'a Option<Arc<TipImage>>| {
+            let image = image.as_ref()?;
+            let known = tips
+                .iter()
+                .position(|t| Arc::ptr_eq(t, image) || t == &image);
+            Some(known.unwrap_or_else(|| {
+                tips.push(image);
                 tips.len() - 1
-            })
-        });
-        file_brushes.push(FileBrush::new(brush, tip));
+            }))
+        };
+        let (tip, paper) = (number(&brush.tip), number(&brush.grain_image));
+        file_brushes.push(FileBrush::new(brush, tip, paper));
     }
     if file_brushes.len() > MAX_BRUSHES || tips.len() > MAX_TIPS {
         return Err(Error::TooLarge);
@@ -211,22 +246,21 @@ pub fn read_brushes(bytes: &[u8]) -> Result<Vec<Brush>, Error> {
     }
     let mut tips: HashMap<usize, Arc<TipImage>> = HashMap::new();
     let mut brushes = Vec::new();
+    let mut image = |number: Option<usize>| -> Result<Option<Arc<TipImage>>, Error> {
+        let Some(i) = number else { return Ok(None) };
+        if let Some(tip) = tips.get(&i) {
+            return Ok(Some(tip.clone()));
+        }
+        if tips.len() == MAX_TIPS {
+            return Err(Error::TooLarge);
+        }
+        let tip = Arc::new(read_tip(&entry(&format!("tips/{i}.png"), MAX_TIP_BYTES)?)?);
+        tips.insert(i, tip.clone());
+        Ok(Some(tip))
+    };
     for brush in contents.brushes {
-        let tip = match brush.tip {
-            None => None,
-            Some(i) => Some(match tips.get(&i) {
-                Some(tip) => tip.clone(),
-                None => {
-                    if tips.len() == MAX_TIPS {
-                        return Err(Error::TooLarge);
-                    }
-                    let tip = Arc::new(read_tip(&entry(&format!("tips/{i}.png"), MAX_TIP_BYTES)?)?);
-                    tips.insert(i, tip.clone());
-                    tip
-                }
-            }),
-        };
-        brushes.push(brush.into_brush(tip));
+        let (tip, paper) = (image(brush.tip)?, image(brush.paper)?);
+        brushes.push(brush.into_brush(tip, paper));
     }
     Ok(brushes)
 }
@@ -255,6 +289,11 @@ mod tests {
         copy.missing_tip = Some("elsewhere".into());
         copy.name = "Blätter 🍃".into();
         copy.tip = Some(Arc::new(TipImage::clone(copy.tip.as_ref().unwrap())));
+        copy.grain_image = copy.tip.clone();
+        copy.grain_scale = 300.0;
+        (copy.grain_moves, copy.flip_x) = (true, true);
+        (copy.speed_size, copy.hue_jitter) = (-0.5, 0.25);
+        (copy.count_jitter, copy.value_jitter) = (0.5, 0.75);
         brushes.push(copy);
         let bytes = write_brushes(&brushes).unwrap();
         let read = read_brushes(&bytes).unwrap();
@@ -276,12 +315,13 @@ mod tests {
     #[test]
     fn extreme_settings_are_brought_into_range() {
         let json = r#"{"version":1,"brushes":[{"size":1e30,"spacing":-5,"count":4000000000,
-            "roundness":0,"pressure_gamma":0,"angle":1e300,"flow":-1}]}"#;
+            "roundness":0,"pressure_gamma":0,"angle":1e300,"flow":-1,"grain_scale":0,"speed_size":-9}]}"#;
         let brush = read_settings(json).unwrap().remove(0);
         assert_eq!((brush.size, brush.spacing), (Brush::MAX_SIZE, 0.01));
         assert_eq!((brush.count, brush.flow), (Brush::MAX_COUNT, 0.0));
         assert!(brush.roundness > 0.0 && brush.pressure_gamma > 0.0);
         assert!(brush.angle.abs() < 3.2);
+        assert_eq!((brush.grain_scale, brush.speed_size), (16.0, -1.0));
     }
 
     #[test]

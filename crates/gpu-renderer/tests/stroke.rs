@@ -16,6 +16,8 @@ const INK: Paint = Paint {
     opacity: 1.0,
     erase: false,
     tip: None,
+    grain: None,
+    sheet: None,
 };
 
 fn renderer(gpu_tiles: u32, undo_gpu_tiles: usize, undo_ram_bytes: usize) -> Renderer {
@@ -61,6 +63,7 @@ fn line(brush: Brush, from: Vec2, to: Vec2) -> Vec<Dab> {
             tilt: 0.0,
             azimuth: 0.0,
             time: i as f64 * 0.01,
+            speed: 0.0,
         };
         stroke.push(point, &mut dabs);
     }
@@ -104,6 +107,8 @@ fn opacity_caps_the_whole_stroke_not_each_dab() {
         opacity: 0.5,
         erase: false,
         tip: None,
+        grain: None,
+        sheet: None,
     };
     let there = line(
         preset("Ink"),
@@ -230,6 +235,8 @@ fn two_hundred_undo_steps_within_budget() {
             opacity: 0.8,
             erase: i % 7 == 6,
             tip: None,
+            grain: None,
+            sheet: None,
         };
         draw(&mut r, paint, &line(brush, from, to));
         // The background path in most steps, the forced one whenever that falls behind.

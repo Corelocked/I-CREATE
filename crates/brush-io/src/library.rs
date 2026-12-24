@@ -24,16 +24,16 @@ pub struct Opened {
     /// For the next brush. Not used by any file, readable or not.
     pub next: u64,
     pub palettes: Vec<Palette>,
-    /// `None` if there was never another than the plain one.
-    pub eraser: Option<Brush>,
+    /// The brushes of the [`TOOLS`]. `None` if there was never another than the plain one.
+    pub tools: [Option<Brush>; TOOLS.len()],
     /// One for each file that could not be read. Those files are left alone.
     pub problems: Vec<Error>,
 }
 
 const ORDER: &str = "order.json";
 const PALETTES: &str = "palettes.json";
-/// A brush file whose name is no number.
-const ERASER: &str = "eraser.icbrushes";
+/// What has a brush of its own, in a file with this name instead of a number.
+pub const TOOLS: [&str; 3] = ["eraser", "smudge", "blur"];
 
 impl Library {
     pub fn open(folder: &Path) -> Result<Opened, Error> {
@@ -70,16 +70,18 @@ impl Library {
             }),
             Err(_) => Vec::new(),
         };
-        let eraser = folder.join(ERASER);
-        let eraser = eraser.exists().then(|| read_one(&eraser));
-        let eraser = eraser.and_then(|brush| brush.map_err(|e| problems.push(e)).ok());
+        let tools = TOOLS.map(|tool| {
+            let path = folder.join(format!("{tool}.{EXTENSION}"));
+            let brush = path.exists().then(|| read_one(&path))?;
+            brush.map_err(|e| problems.push(e)).ok()
+        });
         if order.is_none() && next == 1 {
             return Ok(Opened {
                 library,
                 brushes: None,
                 next,
                 palettes,
-                eraser,
+                tools,
                 problems,
             });
         }
@@ -95,7 +97,7 @@ impl Library {
             brushes: Some(brushes),
             next,
             palettes,
-            eraser,
+            tools,
             problems,
         })
     }
@@ -104,8 +106,12 @@ impl Library {
         self.replace(&file_name(id), &write_brushes([brush])?)
     }
 
-    pub fn save_eraser(&self, brush: &Brush) -> Result<(), Error> {
-        self.replace(ERASER, &write_brushes([brush])?)
+    /// `tool` is a position in [`TOOLS`].
+    pub fn save_tool(&self, tool: usize, brush: &Brush) -> Result<(), Error> {
+        self.replace(
+            &format!("{}.{EXTENSION}", TOOLS[tool]),
+            &write_brushes([brush])?,
+        )
     }
 
     pub fn remove(&self, id: BrushId) -> Result<(), Error> {

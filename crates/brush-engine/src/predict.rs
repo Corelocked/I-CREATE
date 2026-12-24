@@ -68,6 +68,7 @@ mod tests {
                 tilt: 0.0,
                 azimuth: 0.0,
                 time,
+                speed: 0.0,
             })
             .collect()
     }

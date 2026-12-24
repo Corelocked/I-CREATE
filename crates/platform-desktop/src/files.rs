@@ -104,9 +104,18 @@ pub fn ask(
             Box::new(|| choose_name(dialog, "png").map(FileCommand::Export))
         }
         ShellRequest::ChooseFilesToImport => {
-            let kinds = [BRUSHES_EXTENSION, "ipcfg", "png", "jpg", "jpeg"];
+            let kinds = [
+                BRUSHES_EXTENSION,
+                "abr",
+                "brush",
+                "brushset",
+                "ipcfg",
+                "png",
+                "jpg",
+                "jpeg",
+            ];
             let dialog = dialog
-                .add_filter("Brushes, ibis Paint backups, pictures", &kinds)
+                .add_filter("Brushes, backups, pictures", &kinds)
                 .add_filter("All files", &["*"]);
             Box::new(|| dialog.pick_files().map(FileCommand::Import))
         }
@@ -121,7 +130,7 @@ pub fn ask(
             Box::new(|| choose_name(dialog, BRUSHES_EXTENSION).map(FileCommand::ExportBrush))
         }
         ShellRequest::ChooseTip => {
-            let dialog = dialog.add_filter("PNG", &["png"]);
+            let dialog = dialog.add_filter("Pictures", &["png", "jpg", "jpeg"]);
             Box::new(|| dialog.pick_file().map(FileCommand::SetTip))
         }
     };

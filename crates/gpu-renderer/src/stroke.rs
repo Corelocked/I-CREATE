@@ -3,7 +3,8 @@ use crate::history::History;
 use crate::layer_tiles::LayerTiles;
 use crate::masks::Masks;
 use crate::tile_pool::{PoolFull, TILE_FORMAT, TilePool, TileSlot};
-use brush_engine::{Dab, Paint, TipImage};
+use crate::tips::{DabInstance, Tips};
+use brush_engine::{Dab, Paint, Sheet};
 use bytemuck::{Pod, Zeroable};
 use core_engine::{CanvasSize, Coverage, Layer, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -13,20 +14,6 @@ use wgpu::*;
 
 /// Low-flow brushes build up in steps far finer than 8 bits can hold.
 const MASK_FORMAT: TextureFormat = TextureFormat::R16Float;
-/// Tip images kept on the GPU, at most 1.4 MB each.
-const MAX_TIPS: usize = 16;
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct DabInstance {
-    center: [f32; 2],
-    radii: [f32; 2],
-    axis: [f32; 2],
-    hardness: f32,
-    flow: f32,
-    grain: f32,
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PaintUniform {
@@ -37,6 +24,15 @@ struct PaintUniform {
     _pad: [u32; 2],
 }
 
+/// Paper over a whole stroke, on one tile.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+struct SheetUniform {
+    from: [f32; 2],
+    scale: f32,
+    strength: f32,
+}
+
 /// Draws the stroke in progress.
 ///
 /// Dabs accumulate in per-tile coverage masks. Each touched tile gets a fresh "live" copy,
@@ -44,15 +40,8 @@ struct PaintUniform {
 /// committing is just keeping the live tiles, and the originals are the undo step.
 pub struct StrokePass {
     dab_pipeline: RenderPipeline,
-    grain: TextureView,
-    tip_sampler: Sampler,
-    /// For brushes without an image.
-    no_tip: BindGroup,
-    /// Most recently used last.
-    tips: Vec<(Arc<TipImage>, BindGroup)>,
     composite_pipeline: RenderPipeline,
-    composite_layout: BindGroupLayout,
-    paint_buffer: Buffer,
+    inputs: Inputs,
     /// Stands in for a missing base. Needs an alpha channel: formats without one read as
     /// opaque.
     blank_base: TextureView,
@@ -63,10 +52,57 @@ pub struct StrokePass {
     active: Option<Active>,
 }
 
+/// What compositing always needs.
+struct Inputs {
+    layout: BindGroupLayout,
+    paint: Buffer,
+    /// Stands in for paper that is not over the whole stroke.
+    no_sheet: (Buffer, TextureView),
+    repeated: Sampler,
+}
+
+impl Inputs {
+    /// `views` are the base, the mask, the tail and the selection.
+    fn group(
+        &self,
+        device: &Device,
+        sheet: Option<&(Buffer, TextureView)>,
+        views: [&TextureView; 4],
+    ) -> BindGroup {
+        let [base, mask, tail, selection] = views;
+        let (sheet, paper) = sheet.unwrap_or(&self.no_sheet);
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("composite"),
+            layout: &self.layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: self.paint.as_entire_binding(),
+                },
+                view_entry(1, base),
+                view_entry(2, mask),
+                view_entry(3, tail),
+                view_entry(4, selection),
+                BindGroupEntry {
+                    binding: 5,
+                    resource: sheet.as_entire_binding(),
+                },
+                view_entry(6, paper),
+                BindGroupEntry {
+                    binding: 7,
+                    resource: BindingResource::Sampler(&self.repeated),
+                },
+            ],
+        })
+    }
+}
+
 struct Active {
     layer: LayerId,
     /// What the dabs are drawn with.
     tip: BindGroup,
+    /// What lies over all of them.
+    sheet: Option<(Sheet, TextureView)>,
     /// Whether tiles without paint stay that way.
     existing_only: bool,
     /// Nothing else can be painted on.
@@ -95,23 +131,32 @@ struct StrokeTile {
 }
 
 impl StrokePass {
-    pub fn new(gpu: &GpuContext) -> Self {
+    pub fn new(gpu: &GpuContext, tips: &Tips) -> Self {
         let device = &gpu.device;
-        let dab_shader = device.create_shader_module(include_wgsl!("dab.wgsl"));
+        let dab_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("dabs"),
+            source: ShaderSource::Wgsl(
+                concat!(include_str!("tip.wgsl"), include_str!("dab.wgsl")).into(),
+            ),
+        });
         let keep_most = BlendComponent {
             src_factor: BlendFactor::One,
             dst_factor: BlendFactor::OneMinusSrc,
             operation: BlendOperation::Add,
         };
+        let dab_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("dabs"),
+            bind_group_layouts: &[Some(&tips.layout)],
+            immediate_size: 0,
+        });
         let dab_pipeline = pipeline(
             device,
+            Some(&dab_layout),
             &dab_shader,
             &[Some(VertexBufferLayout {
                 array_stride: size_of::<DabInstance>() as u64,
                 step_mode: VertexStepMode::Instance,
-                attributes: &vertex_attr_array![
-                    0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x3
-                ],
+                attributes: &DabInstance::ATTRIBUTES,
             })],
             PrimitiveTopology::TriangleStrip,
             ColorTargetState {
@@ -126,35 +171,29 @@ impl StrokePass {
         let composite_shader = device.create_shader_module(include_wgsl!("composite.wgsl"));
         let composite_pipeline = pipeline(
             device,
+            None,
             &composite_shader,
             &[],
             PrimitiveTopology::TriangleList,
             TILE_FORMAT.into(),
         );
-        let grain = grain_texture(gpu);
-        let tip_sampler = device.create_sampler(&SamplerDescriptor {
-            label: Some("brush tip"),
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-        let blank_tip = blank(device, TextureFormat::R8Unorm);
-        let no_tip = tip_group(device, &dab_pipeline, &grain, &blank_tip, &tip_sampler);
         Self {
             dab_pipeline,
-            grain,
-            tip_sampler,
-            no_tip,
-            tips: Vec::new(),
-            composite_layout: composite_pipeline.get_bind_group_layout(0),
+            inputs: Inputs {
+                layout: composite_pipeline.get_bind_group_layout(0),
+                no_sheet: (
+                    sheet_buffer(gpu, SheetUniform::default()),
+                    blank(device, TextureFormat::R8Unorm),
+                ),
+                repeated: tips.repeated.clone(),
+                paint: device.create_buffer(&BufferDescriptor {
+                    label: Some("paint"),
+                    size: size_of::<PaintUniform>() as u64,
+                    usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            },
             composite_pipeline,
-            paint_buffer: device.create_buffer(&BufferDescriptor {
-                label: Some("paint"),
-                size: size_of::<PaintUniform>() as u64,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
             blank_base: blank(device, TILE_FORMAT),
             blank_mask: blank(device, MASK_FORMAT),
             instances: instance_buffer(device, 1024),
@@ -165,7 +204,7 @@ impl StrokePass {
 
     fn set_paint(&self, gpu: &GpuContext, paint: &Paint, lock_alpha: bool) {
         gpu.queue.write_buffer(
-            &self.paint_buffer,
+            &self.inputs.paint,
             0,
             bytemuck::bytes_of(&PaintUniform {
                 color: paint.color,
@@ -180,19 +219,18 @@ impl StrokePass {
     pub fn begin(
         &mut self,
         gpu: &GpuContext,
-        paint: Paint,
+        paint: &Paint,
+        tips: &mut Tips,
         layer: &Layer,
         selection: Option<Arc<Selection>>,
     ) {
         debug_assert!(self.active.is_none());
-        self.set_paint(gpu, &paint, layer.lock_alpha);
-        let tip = match &paint.tip {
-            Some(image) => self.tip(gpu, image),
-            None => self.no_tip.clone(),
-        };
+        self.set_paint(gpu, paint, layer.lock_alpha);
+        let (tip, paper) = tips.group(gpu, paint.tip.as_ref(), paint.grain.as_ref());
         self.active = Some(Active {
             layer: layer.id,
             tip,
+            sheet: paint.sheet.map(|sheet| (sheet, paper)),
             existing_only: paint.erase || layer.lock_alpha,
             selection,
             tiles: HashMap::new(),
@@ -201,29 +239,6 @@ impl StrokePass {
             tail_shown: Vec::new(),
             tail_changed: false,
         });
-    }
-
-    fn tip(&mut self, gpu: &GpuContext, image: &Arc<TipImage>) -> BindGroup {
-        let known = self
-            .tips
-            .iter()
-            .position(|(tip, _)| Arc::ptr_eq(tip, image));
-        let entry = match known {
-            Some(index) => self.tips.remove(index),
-            None => {
-                let view = tip_texture(gpu, image);
-                let device = &gpu.device;
-                let sampler = &self.tip_sampler;
-                let group = tip_group(device, &self.dab_pipeline, &self.grain, &view, sampler);
-                (image.clone(), group)
-            }
-        };
-        if self.tips.len() == MAX_TIPS {
-            self.tips.remove(0);
-        }
-        let group = entry.1.clone();
-        self.tips.push(entry);
-        group
     }
 
     pub fn is_active(&self) -> bool {
@@ -273,6 +288,11 @@ impl StrokePass {
             return;
         }
         let mut instances = Vec::new();
+        if active.sheet.is_some() {
+            // Not a second time.
+            let dabs = active.queued.iter_mut().chain(&mut active.tail);
+            dabs.for_each(|dab| dab.grain = 0.0);
+        }
         let dabs = bin(&active.queued, size, &mut instances);
         let tail = bin(&active.tail, size, &mut instances);
         active.queued.clear();
@@ -365,10 +385,19 @@ impl StrokePass {
             }
 
             let bind_group = tile.composite.get_or_insert_with(|| {
-                composite_group(
+                let sheet = active.sheet.as_ref().map(|(sheet, paper)| {
+                    let scale = sheet.scale.max(1.0);
+                    let uniform = SheetUniform {
+                        // Small numbers, for the sake of precision.
+                        from: coord.origin().map(|v| v as f32 % scale),
+                        scale,
+                        strength: sheet.strength,
+                    };
+                    (sheet_buffer(gpu, uniform), paper.clone())
+                });
+                self.inputs.group(
                     &gpu.device,
-                    &self.composite_layout,
-                    &self.paint_buffer,
+                    sheet.as_ref(),
                     [
                         tile.base_view.as_ref().unwrap_or(&self.blank_base),
                         &tile.mask,
@@ -427,10 +456,9 @@ impl StrokePass {
             };
             let base_view = base.map(|slot| pool.level_view(slot, 0));
             let selection = masks.view(gpu, region, coord).expect("it is in the region");
-            let group = composite_group(
+            let group = self.inputs.group(
                 &gpu.device,
-                &self.composite_layout,
-                &self.paint_buffer,
+                None,
                 [
                     base_view.as_ref().unwrap_or(&self.blank_base),
                     &masks.full,
@@ -489,28 +517,16 @@ impl Active {
     }
 }
 
-/// `views` are the base, the mask, the tail and the selection.
-fn composite_group(
-    device: &Device,
-    layout: &BindGroupLayout,
-    paint: &Buffer,
-    views: [&TextureView; 4],
-) -> BindGroup {
-    let [base, mask, tail, selection] = views;
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("composite"),
-        layout,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: paint.as_entire_binding(),
-            },
-            view_entry(1, base),
-            view_entry(2, mask),
-            view_entry(3, tail),
-            view_entry(4, selection),
-        ],
-    })
+fn sheet_buffer(gpu: &GpuContext, sheet: SheetUniform) -> Buffer {
+    let buffer = gpu.device.create_buffer(&BufferDescriptor {
+        label: Some("sheet"),
+        size: size_of::<SheetUniform>() as u64,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue
+        .write_buffer(&buffer, 0, bytemuck::bytes_of(&sheet));
+    buffer
 }
 
 fn composite(
@@ -527,7 +543,7 @@ fn composite(
 }
 
 /// Tiles whose pixels the dab can reach.
-fn touched_tiles(dab: &Dab, size: CanvasSize) -> impl Iterator<Item = TileCoord> + use<> {
+pub fn touched_tiles(dab: &Dab, size: CanvasSize) -> impl Iterator<Item = TileCoord> + use<> {
     let (cols, rows) = size.tile_counts();
     let reach = dab.reach();
     let range = |center: f32, count: u32| {
@@ -550,15 +566,8 @@ fn bin(
     let mut per_tile: HashMap<TileCoord, Vec<DabInstance>> = HashMap::new();
     for dab in dabs {
         for coord in touched_tiles(dab, size) {
-            let [x, y] = coord.origin();
-            per_tile.entry(coord).or_default().push(DabInstance {
-                center: [dab.pos.x - x as f32, dab.pos.y - y as f32],
-                radii: dab.radii.to_array(),
-                axis: [dab.angle.cos(), dab.angle.sin()],
-                hardness: if dab.image { -1.0 } else { dab.hardness },
-                flow: dab.flow,
-                grain: dab.grain,
-            });
+            let instance = DabInstance::new(dab, coord);
+            per_tile.entry(coord).or_default().push(instance);
         }
     }
     per_tile
@@ -571,70 +580,14 @@ fn bin(
         .collect()
 }
 
-fn tip_group(
-    device: &Device,
-    pipeline: &RenderPipeline,
-    grain: &TextureView,
-    tip: &TextureView,
-    sampler: &Sampler,
-) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("brush tip"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            view_entry(0, grain),
-            view_entry(1, tip),
-            BindGroupEntry {
-                binding: 2,
-                resource: BindingResource::Sampler(sampler),
-            },
-        ],
-    })
-}
-
-fn tip_texture(gpu: &GpuContext, image: &TipImage) -> TextureView {
-    let extent = |side| Extent3d {
-        width: side,
-        height: side,
-        depth_or_array_layers: 1,
-    };
-    let texture = gpu.device.create_texture(&TextureDescriptor {
-        label: Some("brush tip"),
-        size: extent(image.side()),
-        mip_level_count: image.levels().len() as u32,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::R8Unorm,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    for (level, pixels) in image.levels().iter().enumerate() {
-        let side = image.side() >> level;
-        gpu.queue.write_texture(
-            TexelCopyTextureInfo {
-                mip_level: level as u32,
-                ..texture.as_image_copy()
-            },
-            pixels,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(side),
-                rows_per_image: None,
-            },
-            extent(side),
-        );
-    }
-    texture.create_view(&Default::default())
-}
-
-fn view_entry(binding: u32, view: &TextureView) -> BindGroupEntry<'_> {
+pub fn view_entry(binding: u32, view: &TextureView) -> BindGroupEntry<'_> {
     BindGroupEntry {
         binding,
         resource: BindingResource::TextureView(view),
     }
 }
 
-fn begin_pass<'a>(
+pub fn begin_pass<'a>(
     encoder: &'a mut CommandEncoder,
     label: &str,
     view: &TextureView,
@@ -668,7 +621,7 @@ fn take_mask(spare: &mut Vec<TextureView>, device: &Device) -> TextureView {
 }
 
 /// Textures start out zeroed, and nothing ever writes to this one.
-fn blank(device: &Device, format: TextureFormat) -> TextureView {
+pub fn blank(device: &Device, format: TextureFormat) -> TextureView {
     texture(device, 1, format, TextureUsages::TEXTURE_BINDING).create_view(&Default::default())
 }
 
@@ -698,8 +651,9 @@ fn instance_buffer(device: &Device, count: u64) -> Buffer {
     })
 }
 
-fn pipeline(
+pub fn pipeline(
     device: &Device,
+    layout: Option<&PipelineLayout>,
     module: &ShaderModule,
     buffers: &[Option<VertexBufferLayout<'_>>],
     topology: PrimitiveTopology,
@@ -707,7 +661,7 @@ fn pipeline(
 ) -> RenderPipeline {
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("stroke"),
-        layout: None,
+        layout,
         vertex: VertexState {
             module,
             entry_point: Some("vs"),
@@ -729,52 +683,4 @@ fn pipeline(
         multiview_mask: None,
         cache: None,
     })
-}
-
-/// Paper texture: three octaves of noise that repeat every 256 pixels.
-fn grain_texture(gpu: &GpuContext) -> TextureView {
-    let hash = |x: u32, y: u32, octave: u32| {
-        let mut h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ (octave << 13);
-        h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
-        h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
-        ((h ^ (h >> 15)) & 0xFFFF) as f32 / 65535.0
-    };
-    let noise = |x: u32, y: u32, cell: u32| {
-        let (cx, cy) = (x / cell, y / cell);
-        let (fx, fy) = (
-            (x % cell) as f32 / cell as f32,
-            (y % cell) as f32 / cell as f32,
-        );
-        let at = |dx, dy| {
-            let cells = TILE_SIZE / cell;
-            hash((cx + dx) % cells, (cy + dy) % cells, cell)
-        };
-        let top = at(0, 0) * (1.0 - fx) + at(1, 0) * fx;
-        let bottom = at(0, 1) * (1.0 - fx) + at(1, 1) * fx;
-        top * (1.0 - fy) + bottom * fy
-    };
-    let pixels: Vec<u8> = (0..TILE_SIZE * TILE_SIZE)
-        .map(|i| {
-            let (x, y) = (i % TILE_SIZE, i / TILE_SIZE);
-            let v = 0.35 * noise(x, y, 1) + 0.4 * noise(x, y, 2) + 0.25 * noise(x, y, 4);
-            (v * 255.0) as u8
-        })
-        .collect();
-    let texture = texture(
-        &gpu.device,
-        TILE_SIZE,
-        TextureFormat::R8Unorm,
-        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-    );
-    gpu.queue.write_texture(
-        texture.as_image_copy(),
-        &pixels,
-        TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(TILE_SIZE),
-            rows_per_image: None,
-        },
-        texture.size(),
-    );
-    texture.create_view(&Default::default())
 }

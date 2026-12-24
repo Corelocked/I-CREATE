@@ -36,6 +36,8 @@ pub enum Icon {
     Line,
     Rectangle,
     Ellipse,
+    Smudge,
+    Blur,
     /// Left to right.
     Flip,
     UpsideDown,
@@ -262,6 +264,20 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Line => line(&[(3.5, 16.5), (16.5, 3.5)]),
         Icon::Rectangle => closed(&[(2.5, 5.0), (17.5, 5.0), (17.5, 15.0), (2.5, 15.0)]),
         Icon::Ellipse => arc(10.0, 10.0, 7.5, 5.5, 0.0, PI * 2.0),
+        // A finger, and what it leaves behind.
+        Icon::Smudge => {
+            line(&[(11.5, 9.0), (15.5, 2.8)]);
+            line(&[(16.5, 11.5), (18.5, 7.0)]);
+            arc(13.6, 10.7, 2.9, 2.9, -PI * 0.1, PI * 1.1);
+            arc(7.5, 14.0, 5.0, 2.6, PI * 0.4, PI * 1.35);
+            line(&[(8.0, 16.6), (12.5, 16.2)]);
+        }
+        Icon::Blur => {
+            line(&[(10.0, 2.5), (5.6, 9.2)]);
+            line(&[(10.0, 2.5), (14.4, 9.2)]);
+            arc(10.0, 12.3, 5.3, 5.3, -PI * 0.2, PI * 1.2);
+            arc(10.0, 12.3, 2.4, 2.4, PI * 0.05, PI * 0.55);
+        }
         Icon::Flip => {
             line(&[(10.0, 2.5), (10.0, 17.5)]);
             closed(&[(7.5, 5.0), (7.5, 15.0), (2.0, 15.0)]);

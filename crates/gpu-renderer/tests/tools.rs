@@ -15,6 +15,8 @@ const RED: Paint = Paint {
     opacity: 1.0,
     erase: false,
     tip: None,
+    grain: None,
+    sheet: None,
 };
 
 fn renderer(gpu_tiles: u32) -> Renderer {
@@ -74,6 +76,7 @@ fn line(from: Vec2, to: Vec2) -> Vec<Dab> {
             tilt: 0.0,
             azimuth: 0.0,
             time: i as f64 * 0.01,
+            speed: 0.0,
         };
         stroke.push(point, &mut dabs);
     }

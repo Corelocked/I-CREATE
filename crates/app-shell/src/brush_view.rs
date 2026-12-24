@@ -16,6 +16,8 @@ const CARD: f32 = 230.0;
 const DETAILS: f32 = 330.0;
 const SHEET: f32 = 124.0;
 const MAX_NAME: usize = 80;
+pub const IMPORT_HINT: &str =
+    "Brushes from Photoshop and Procreate, ibis Paint backups, or pictures to use as tips";
 /// Sample strokes kept on the GPU, 0.3 MB each.
 const MAX_STROKES: usize = 150;
 
@@ -207,10 +209,16 @@ impl BrushView {
                 if response.clicked() {
                     app.file(FileRequest::ImportCodes);
                 }
+                let button = egui::Button::new(RichText::new("New brush").size(16.0));
+                let response = ui.add(button.min_size(vec2(104.0, look.main)));
+                self.mark("new brush", response.rect);
+                if response.clicked() {
+                    app.open_maker(true);
+                }
                 let button = egui::Button::new(RichText::new("Import file").size(16.0));
                 let response = ui
                     .add(button.min_size(vec2(110.0, look.main)))
-                    .on_hover_text("Brush files, ibis Paint backups, or pictures to use as tips");
+                    .on_hover_text(IMPORT_HINT);
                 self.mark("import brushes", response.rect);
                 if response.clicked() {
                     app.file(FileRequest::Import);
@@ -218,11 +226,7 @@ impl BrushView {
             });
         });
         if look.tablet {
-            ui.label(
-                RichText::new("Brush files, ibis Paint backups, pictures as tips, or QR codes")
-                    .size(13.0)
-                    .color(DIM),
-            );
+            ui.label(RichText::new(IMPORT_HINT).size(13.0).color(DIM));
         }
         ui.horizontal_wrapped(|ui| {
             let search = egui::TextEdit::singleline(&mut self.search)
@@ -402,14 +406,15 @@ impl BrushView {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if look.tablet {
-                ui.spacing_mut().button_padding.x = 10.0;
+                ui.spacing_mut().button_padding.x = 7.0;
             }
             let btn_h = if look.tablet { 48.0 } else { 40.0 };
-            let response = main_button(ui, "Paint", 88.0);
+            let response = main_button(ui, "Paint", 72.0);
             self.mark("paint with brush", response.rect);
             paint = response.clicked();
             let mut button = |ui: &mut Ui, name: &str, text, hint: &str| {
-                let button = egui::Button::new(text).min_size(vec2(0.0, btn_h));
+                let least = if look.tablet { 48.0 } else { 0.0 };
+                let button = egui::Button::new(text).min_size(vec2(least, btn_h));
                 let response = ui.add(button).on_hover_text(hint);
                 self.rects.insert(name.into(), response.rect);
                 response.clicked()
@@ -419,6 +424,14 @@ impl BrushView {
                 if button(ui, "raise sheet", label, "Adjust this brush") {
                     self.raised = !self.raised;
                 }
+            }
+            if button(
+                ui,
+                "edit brush",
+                "Edit",
+                "Change everything about this brush",
+            ) {
+                app.open_maker(false);
             }
             if button(ui, "copy brush", "Copy", "Make another one like this") {
                 app.shelf.duplicate();

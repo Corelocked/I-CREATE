@@ -47,6 +47,10 @@ pub enum FileRequest {
     ExportBrush,
     /// A picture as the tip of the chosen brush.
     ChooseTip,
+    /// What is selected, or all that is painted, as its tip.
+    TipFromCanvas,
+    /// A picture as its paper.
+    ChoosePaper,
 }
 
 /// Ways to put the current document away.
@@ -526,6 +530,7 @@ mod tests {
                 tilt: 0.0,
                 azimuth: 0.0,
                 time: i as f64 * 0.01,
+                speed: 0.0,
             };
             stroke.push(point, &mut dabs);
         }
@@ -535,6 +540,8 @@ mod tests {
             opacity: 0.9,
             erase: false,
             tip: None,
+            grain: None,
+            sheet: None,
         };
         r.canvas.begin_stroke(&r.gpu, paint);
         r.canvas.add_dabs(&dabs);

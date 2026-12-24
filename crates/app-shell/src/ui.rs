@@ -3,10 +3,13 @@ use crate::brush_view::{Strokes, shortened};
 use crate::gallery::PictureKey;
 use crate::gallery_view::{DIM, GalleryInfo, GalleryView};
 use crate::icons::{self, Icon};
+use crate::maker::Maker;
 use crate::new_canvas::CanvasForm;
 use crate::tablet::{End, Hand, LONG_PRESS, Scrub, Tablet, is_palm, paint_labelled_icon};
 use crate::tool_view::{has_tool_bar, tool_bar, tools, tools_face};
-use crate::{Action, App, EditKey, FileRequest, KeyPress, LayerOp, Leave, Summary, ToolMode};
+use crate::{
+    Action, App, EditKey, FileRequest, KeyPress, LayerOp, Leave, OwnBrush, Summary, ToolMode,
+};
 use brush_engine::{Brush, Follow};
 use brush_io::BrushId;
 use core_engine::{
@@ -168,6 +171,7 @@ struct Held {
 pub struct AppUi {
     pub gallery: GalleryView,
     pub new_canvas: CanvasForm,
+    pub(crate) maker: Maker,
     interface: Interface,
     ctx: egui::Context,
     started: Instant,
@@ -217,6 +221,7 @@ impl AppUi {
         Self {
             gallery: GalleryView::default(),
             new_canvas: CanvasForm::default(),
+            maker: Maker::default(),
             interface,
             ctx,
             started: Instant::now(),
@@ -559,6 +564,10 @@ impl AppUi {
             self.ctx.memory_mut(|m| m.stop_text_input());
             return true;
         }
+        if self.leaving.is_none() && self.maker.pad().is_some() {
+            self.maker.close();
+            return true;
+        }
         if self.interface == Interface::Tablet
             && self.tablet.on_canvas
             && self.tablet.settings.hand.is_none()
@@ -580,6 +589,16 @@ impl AppUi {
     pub fn ask_before(&mut self, leave: Leave) {
         self.leaving = Some(leave);
         self.dirty = true;
+    }
+
+    /// Where to try a brush in the brush maker, in pixels: left, top, width, height.
+    pub fn pad(&self) -> Option<[u32; 4]> {
+        let scale = self.ctx.pixels_per_point();
+        let rect = self.maker.pad()?;
+        let [left, top] = [rect.min.x, rect.min.y].map(|v| (v * scale).round() as u32);
+        let [right, bottom] = [rect.max.x, rect.max.y].map(|v| (v * scale).round() as u32);
+        let size = (right.saturating_sub(left), bottom.saturating_sub(top));
+        (size.0 > 0 && size.1 > 0).then_some([left, top, size.0, size.1])
     }
 
     /// Something shown here has changed.
@@ -690,6 +709,18 @@ impl AppUi {
         self.rects.clear();
         self.question(ctx, app, info);
         self.gallery.brushes.strokes.start_run();
+        if app.in_maker {
+            self.open = None;
+            self.tablet.leave_canvas();
+            app.take_painted();
+            let covered = self.leaving.is_some();
+            let strokes = &mut self.gallery.brushes.strokes;
+            self.maker.show(ctx, app, strokes, covered, &mut self.rects);
+            // Above where one can paint.
+            self.show_notice(ctx, Align2::CENTER_TOP, MARGIN);
+            return;
+        }
+        self.maker.hide();
         let gallery = info.gallery.filter(|_| app.in_gallery);
         if let Some(gallery) = gallery {
             self.open = None;
@@ -704,7 +735,9 @@ impl AppUi {
             self.gallery.brushes.hide();
             self.tray(ctx, app, info);
             let width = ctx.content_rect().width();
-            tool_bar(ctx, app, 0.0, width, &mut self.rects);
+            if tool_bar(ctx, app, 0.0, width, &mut self.rects) {
+                self.open = Some(Panel::Brushes);
+            }
         }
         if let Some(new) = self.new_canvas.show(ctx) {
             app.file(FileRequest::Leave(Leave::New(new)));
@@ -736,7 +769,10 @@ impl AppUi {
                 Some(Panel::Tools) => {
                     let mut chosen = false;
                     self.panel(ctx, Align2::LEFT_TOP, |ui, rects| {
-                        chosen = tools(ui, app, PANEL_WIDTH, rects);
+                        let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0;
+                        list(ui, "tools", room - ui.cursor().top(), |ui| {
+                            chosen = tools(ui, app, LIST_WIDTH, rects);
+                        });
                     });
                     if chosen {
                         self.open = None;
@@ -759,11 +795,15 @@ impl AppUi {
                     });
             }
         }
-        if (self.interface == Interface::Desktop || gallery.is_some())
-            && let Some((text, _)) = &self.notice
-        {
+        if self.interface == Interface::Desktop || gallery.is_some() {
             let above = if has_tool_bar(app) { 150.0 } else { 40.0 };
-            area("notice", Align2::CENTER_BOTTOM, vec2(0.0, -above))
+            self.show_notice(ctx, Align2::CENTER_BOTTOM, -above);
+        }
+    }
+
+    fn show_notice(&self, ctx: &egui::Context, side: Align2, offset: f32) {
+        if let Some((text, _)) = &self.notice {
+            area("notice", side, vec2(0.0, offset))
                 .order(egui::Order::Tooltip)
                 .interactable(false)
                 .show(ctx, |ui| surface(ui).show(ui, |ui| ui.label(text)));
@@ -1013,9 +1053,14 @@ fn brushes(
     strokes: &mut Strokes,
     rects: &mut HashMap<&'static str, Rect>,
 ) {
-    let erasing = app.mode() == ToolMode::Erase;
-    if erasing {
-        ui.label(egui::RichText::new("Erase with").strong());
+    let tool = app.mode().own_brush();
+    if let Some(tool) = tool {
+        let text = match tool {
+            OwnBrush::Eraser => "Erase with",
+            OwnBrush::Smudge => "Smudge with",
+            OwnBrush::Blur => "Blur with",
+        };
+        ui.label(egui::RichText::new(text).strong());
     }
     let actions = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1024,7 +1069,7 @@ fn brushes(
             rects.insert(name, response.rect);
             response.clicked()
         };
-        let hint = "Brush files, ibis Paint backups and QR codes, or pictures to use as tips";
+        let hint = crate::brush_view::IMPORT_HINT;
         if button(ui, "import", "Import...", hint) {
             app.file(FileRequest::Import);
         }
@@ -1041,10 +1086,11 @@ fn brushes(
             app.shelf.remove();
         }
     };
-    if !erasing {
+    if tool.is_none() {
         ui.horizontal(actions);
+        maker_buttons(ui, app, PANEL_WIDTH, 32.0, rects);
     }
-    if info.gallery.is_some() && !erasing {
+    if info.gallery.is_some() && tool.is_none() {
         let button = egui::Button::new("All brushes...").min_size(vec2(PANEL_WIDTH, 32.0));
         let response = ui.add(button);
         rects.insert("all brushes", response.rect);
@@ -1059,10 +1105,34 @@ fn brushes(
     ui.separator();
     let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0 - ui.cursor().top();
     list(ui, "brush settings", room, |ui| {
-        if app.mode() != ToolMode::Erase {
+        if tool.is_none() {
             tip_settings(ui, app, rects);
         }
         brush_settings(ui, app.active_brush_mut(), rects);
+    });
+}
+
+/// To change the chosen brush, and to make a new one.
+pub(crate) fn maker_buttons(
+    ui: &mut Ui,
+    app: &mut App,
+    width: f32,
+    height: f32,
+    rects: &mut HashMap<&'static str, Rect>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let size = vec2((width - 8.0) * 0.5, height);
+        for (new, text, name) in [
+            (false, "Edit brush...", "edit brush"),
+            (true, "New brush...", "new brush"),
+        ] {
+            let response = ui.add(egui::Button::new(text).min_size(size));
+            rects.insert(name, response.rect);
+            if response.clicked() {
+                app.open_maker(new);
+            }
+        }
     });
 }
 
@@ -1079,24 +1149,25 @@ pub(crate) fn list(ui: &mut Ui, name: &'static str, height: f32, content: impl F
 }
 
 /// Its row in the list. Brushes start at 1.
-const PLAIN_ERASER: BrushId = BrushId(0);
+const PLAIN: BrushId = BrushId(0);
 
-/// The brushes to paint with, or to erase with if that is what the user is doing.
+/// The brushes to paint with, or to erase with and so on if that is what the user is doing.
 pub(crate) fn choose_brush(ui: &mut Ui, app: &mut App, strokes: &mut Strokes) {
     let look = look(ui);
     // Scroll there if it was not chosen by hand.
     let shown = egui::Id::unique("shown brush");
-    let erasing = app.mode() == ToolMode::Erase;
+    let tool = app.mode().own_brush();
     let brushes = app.shelf.brushes();
-    let chosen = if erasing {
-        let index = app.shelf.eraser_index();
-        index.map_or(PLAIN_ERASER, |index| brushes[index].0)
-    } else {
-        app.shelf.id()
+    let chosen = match tool {
+        Some(tool) => {
+            let index = app.shelf.own_index(tool);
+            index.map_or(PLAIN, |index| brushes[index].0)
+        }
+        None => app.shelf.id(),
     };
     let is_new = ui.data(|d| d.get_temp(shown)) != Some(chosen);
     let mut clicked = None;
-    let plain = erasing.then(|| (PLAIN_ERASER, Brush::eraser()));
+    let plain = tool.map(|tool| (PLAIN, tool.plain()));
     let brushes = brushes.iter().enumerate().map(|(i, b)| (Some(i), b));
     for (index, (id, brush)) in plain.iter().map(|b| (None, b)).chain(brushes) {
         let selected = *id == chosen;
@@ -1134,9 +1205,9 @@ pub(crate) fn choose_brush(ui: &mut Ui, app: &mut App, strokes: &mut Strokes) {
     if !ui.is_sizing_pass() {
         ui.data_mut(|d| d.insert_temp(shown, chosen));
     }
-    match clicked {
-        Some(index) if erasing => app.shelf.choose_eraser(index),
-        Some(Some(index)) => app.choose_brush(index),
+    match (clicked, tool) {
+        (Some(index), Some(tool)) => app.shelf.choose_own(tool, index),
+        (Some(Some(index)), None) => app.choose_brush(index),
         _ => {}
     }
 }

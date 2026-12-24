@@ -1,6 +1,6 @@
 use crate::random::{Channel, random};
 use crate::{Brush, Follow};
-use glam::Vec2;
+use glam::{Affine2, Vec2};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -9,6 +9,10 @@ use std::sync::Arc;
 const MAX_LAG: f32 = 0.25;
 /// Width at the very tip of a taper. Thinner, the dabs would come apart.
 const TAPER_TIP: f32 = 0.15;
+/// Points on the screen per second that count as fast.
+const FAST: f32 = 2500.0;
+/// How quickly the speed that brushes follow changes, in seconds.
+const SPEED_LAG: f32 = 0.05;
 
 /// A pointer sample in canvas space.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,10 +26,12 @@ pub struct StrokePoint {
     pub azimuth: f32,
     /// Seconds.
     pub time: f64,
+    /// 0..=1. Set by [`Stroke::push`].
+    pub speed: f32,
 }
 
 /// One stamp of the brush.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Dab {
     pub pos: Vec2,
     /// Half extents along and across `angle`.
@@ -34,6 +40,14 @@ pub struct Dab {
     pub hardness: f32,
     pub flow: f32,
     pub grain: f32,
+    /// Pixels after which the paper repeats.
+    pub grain_scale: f32,
+    /// Where on the canvas the paper begins.
+    pub grain_from: Vec2,
+    /// Whether the tip is mirrored along and across `angle`.
+    pub flip: [bool; 2],
+    /// From the dab before to this one, without any scatter.
+    pub shift: Vec2,
     /// Shaped by the brush's image instead of being round.
     pub image: bool,
 }
@@ -48,6 +62,26 @@ impl Dab {
             self.radii.max_element()
         };
         radius * (1.0 + 0.5 / self.radii.min_element())
+    }
+
+    /// The same dab somewhere else, turned or mirrored, but of the same size.
+    pub fn moved(&self, by: &Affine2) -> Dab {
+        let axis = by.transform_vector2(Vec2::from_angle(self.angle));
+        let mirrored = by.matrix2.determinant() < 0.0;
+        let pos = by.transform_point2(self.pos);
+        Dab {
+            pos,
+            angle: axis.to_angle(),
+            flip: [self.flip[0], self.flip[1] != mirrored],
+            shift: by.transform_vector2(self.shift),
+            // Paper that moves with the dabs begins where they are.
+            grain_from: if self.grain_from == Vec2::ZERO {
+                Vec2::ZERO
+            } else {
+                pos
+            },
+            ..*self
+        }
     }
 }
 
@@ -72,6 +106,12 @@ pub struct Stroke {
     /// Close enough to the end to become thinner if the stroke ends now, with the distance
     /// travelled up to there and how wide they are already at the start of the stroke.
     held: VecDeque<(f32, f32, Dab)>,
+    /// Points on the screen for each pixel of the canvas.
+    scale: f32,
+    /// The sample before, and the speed there.
+    before: Option<(Vec2, f64, f32)>,
+    /// Where dabs were placed last.
+    last_stamp: Option<Vec2>,
 }
 
 impl Stroke {
@@ -85,10 +125,34 @@ impl Stroke {
             travelled: 0.0,
             steps: 0,
             held: VecDeque::new(),
+            scale: 1.0,
+            before: None,
+            last_stamp: None,
         }
     }
 
+    /// How large the canvas is shown, so that speed feels the same however near it is.
+    pub fn at_scale(self, scale: f32) -> Self {
+        Self { scale, ..self }
+    }
+
+    fn speed(&mut self, point: &StrokePoint) -> f32 {
+        let mut speed = 0.0;
+        if let Some((pos, time, before)) = self.before {
+            let passed = (point.time - time) as f32;
+            if passed <= 0.0 {
+                return before;
+            }
+            let now = pos.distance(point.pos) * self.scale / passed / FAST;
+            speed = before + (now.min(1.0) - before) * (1.0 - (-passed / SPEED_LAG).exp());
+        }
+        self.before = Some((point.pos, point.time, speed));
+        speed
+    }
+
     pub fn push(&mut self, point: StrokePoint, dabs: &mut Vec<Dab>) {
+        let speed = self.speed(&point);
+        let point = StrokePoint { speed, ..point };
         let lag = self.brush.stabilizer.clamp(0.0, 1.0) * MAX_LAG;
         let mut pos = point.pos;
         if lag > 0.0 {
@@ -244,8 +308,14 @@ impl Stroke {
 
     /// Place the dabs that belong to one position.
     fn stamp(&mut self, p: &StrokePoint, direction: f32, dabs: &mut Vec<Dab>) {
+        let shift = self.last_stamp.map_or(Vec2::ZERO, |last| p.pos - last);
+        self.last_stamp = Some(p.pos);
         for copy in 0..self.brush.count.clamp(1, Brush::MAX_COUNT) {
-            let dab = self.dab(p, direction, copy);
+            let missing = random(self.seed, self.steps, copy, Channel::Count);
+            if copy > 0 && missing < self.brush.count_jitter {
+                continue;
+            }
+            let dab = self.dab(p, direction, copy, shift);
             if self.brush.taper_end > 0.0 {
                 self.held
                     .push_back((self.travelled, self.start_width(), dab));
@@ -259,7 +329,13 @@ impl Stroke {
 
     fn diameter(&self, p: &StrokePoint) -> f32 {
         let pressure = p.pressure.clamp(0.0, 1.0).powf(self.brush.pressure_gamma);
-        self.brush.size * (self.brush.min_size + (1.0 - self.brush.min_size) * pressure)
+        let thinner = match self.brush.speed_size {
+            by if by >= 0.0 => by * p.speed,
+            by => -by * (1.0 - p.speed),
+        };
+        self.brush.size
+            * (self.brush.min_size + (1.0 - self.brush.min_size) * pressure)
+            * (1.0 - 0.9 * thinner.min(1.0))
     }
 
     fn spacing(&self, p: &StrokePoint) -> f32 {
@@ -267,7 +343,7 @@ impl Stroke {
         (self.diameter(p) * self.brush.safe_spacing()).max(0.5)
     }
 
-    fn dab(&self, p: &StrokePoint, direction: f32, copy: u32) -> Dab {
+    fn dab(&self, p: &StrokePoint, direction: f32, copy: u32, shift: Vec2) -> Dab {
         let b = &self.brush;
         let random = |channel| random(self.seed, self.steps, copy, channel);
         let either_way = |channel| random(channel) * 2.0 - 1.0;
@@ -284,8 +360,9 @@ impl Stroke {
             Follow::Stroke => direction,
         };
         let radii = Vec2::new(radius * widen, radius * b.roundness);
+        let pos = p.pos + stray * b.scatter * diameter;
         Dab {
-            pos: p.pos + stray * b.scatter * diameter,
+            pos,
             radii: thick_enough(radii * self.start_width()),
             angle: turned + b.angle + either_way(Channel::Angle) * b.angle_jitter * PI,
             hardness: b.hardness,
@@ -293,6 +370,13 @@ impl Stroke {
                 * (b.min_flow + (1.0 - b.min_flow) * pressure)
                 * (1.0 - b.flow_jitter * random(Channel::Flow)),
             grain: b.grain,
+            grain_scale: b.grain_scale,
+            grain_from: if b.grain_moves { pos } else { Vec2::ZERO },
+            flip: [
+                b.flip_x && random(Channel::FlipX) < 0.5,
+                b.flip_y && random(Channel::FlipY) < 0.5,
+            ],
+            shift,
             image: b.tip.is_some(),
         }
     }
@@ -326,6 +410,7 @@ fn lerp(a: &StrokePoint, b: &StrokePoint, t: f32) -> StrokePoint {
         pressure: mix(a.pressure, b.pressure),
         tilt: mix(a.tilt, b.tilt),
         azimuth: a.azimuth + turn * t,
+        speed: mix(a.speed, b.speed),
         time: a.time + (b.time - a.time) * t as f64,
     }
 }
@@ -361,6 +446,7 @@ mod tests {
             tilt: 0.0,
             azimuth: 0.0,
             time: 0.0,
+            speed: 0.0,
         }
     }
 
@@ -609,6 +695,67 @@ mod tests {
         assert_eq!(side.radii, Vec2::new(36.0, 6.0));
         assert_eq!(side.angle, 1.0);
         assert!(draw(brush("Pencil"), &[point(0.0, 0.0, 0.0)])[0].flow < 0.05);
+    }
+
+    #[test]
+    fn speed_changes_the_width_the_same_at_any_zoom() {
+        let width = |speed_size: f32, step: f32, scale: f32| {
+            let brush = Brush {
+                speed_size,
+                ..brush("Ink")
+            };
+            let mut dabs = Vec::new();
+            let mut stroke = Stroke::new(brush, 1).at_scale(scale);
+            for i in 0..60 {
+                let p = StrokePoint {
+                    time: i as f64 / 100.0,
+                    ..point(i as f32 * step / scale, 0.0, 1.0)
+                };
+                stroke.push(p, &mut dabs);
+            }
+            dabs.last().unwrap().radii.x
+        };
+        assert_eq!(width(0.0, 30.0, 1.0), 12.0);
+        assert!(width(1.0, 30.0, 1.0) < 3.0 && width(1.0, 0.5, 1.0) > 11.0);
+        assert!(width(-1.0, 30.0, 1.0) > 11.0 && width(-1.0, 0.5, 1.0) < 3.0);
+        assert!((width(1.0, 12.0, 1.0) - width(1.0, 12.0, 4.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn shifts_lead_from_dab_to_dab() {
+        let brush = Brush {
+            scatter: 1.0,
+            ..brush("Ink")
+        };
+        let line = [0.0, 100.0, 200.0].map(|x| point(x, 0.0, 1.0));
+        let dabs = draw(brush, &line);
+        assert_eq!(dabs[0].shift, Vec2::ZERO);
+        let sum: Vec2 = dabs.iter().map(|d| d.shift).sum();
+        assert!(sum.x > 197.0 && sum.x <= 200.0 && sum.y.abs() < 1e-3);
+    }
+
+    #[test]
+    fn mirrored_dabs_are_mirror_images() {
+        let dab = Dab {
+            pos: Vec2::new(10.0, 5.0),
+            angle: 0.5,
+            shift: Vec2::new(3.0, 1.0),
+            ..Dab::default()
+        };
+        let mirror = Affine2::from_scale(Vec2::new(-1.0, 1.0));
+        let other = dab.moved(&mirror);
+        assert_eq!(
+            (other.pos, other.shift),
+            (Vec2::new(-10.0, 5.0), Vec2::new(-3.0, 1.0))
+        );
+        // A point of the tip ends up where its mirror image is.
+        let at = |d: &Dab, x: f32, y: f32| {
+            let y = if d.flip[1] { -y } else { y };
+            d.pos + Vec2::from_angle(d.angle).rotate(Vec2::new(x, y))
+        };
+        let expected = mirror.transform_point2(at(&dab, 4.0, 2.0));
+        assert!(at(&other, 4.0, 2.0).distance(expected) < 1e-4);
+        assert_eq!(other.moved(&mirror).flip, dab.flip);
     }
 
     #[test]

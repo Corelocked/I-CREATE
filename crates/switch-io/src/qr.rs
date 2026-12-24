@@ -194,7 +194,7 @@ fn search(picture: Gray, may_copy: &Rc<Cell<usize>>) -> Vec<Option<Vec<u8>>> {
 
 /// From a PNG or JPEG file. It is no error if there are none.
 pub fn read_codes(picture: &[u8]) -> Result<Codes, Error> {
-    let picture = decode(picture)?;
+    let picture = decode(picture, 255)?;
     let mut codes = Codes::default();
     let (mut most, mut most_read) = (0, 0);
     let may_copy = Rc::new(Cell::new(MAX_COPIED));
@@ -229,11 +229,18 @@ pub fn is_jpeg(file: &[u8]) -> bool {
     file.starts_with(&[0xff, 0xd8, 0xff])
 }
 
-fn decode(file: &[u8]) -> Result<Gray, Error> {
+/// Width, height, and how bright each pixel is, with nothing being black.
+pub fn brightness(file: &[u8]) -> Result<(usize, usize, Vec<u8>), Error> {
+    let gray = decode(file, 0)?;
+    Ok((gray.width, gray.height, gray.pixels))
+}
+
+/// `paper` is what shows through transparent parts.
+fn decode(file: &[u8], paper: u32) -> Result<Gray, Error> {
     if is_jpeg(file) {
         decode_jpeg(file)
     } else {
-        decode_png(file)
+        decode_png(file, paper)
     }
 }
 
@@ -245,7 +252,7 @@ fn check(width: usize, height: usize) -> Result<(), Error> {
 }
 
 /// Of red, green and blue.
-fn gray(p: &[u8]) -> u32 {
+pub(crate) fn gray(p: &[u8]) -> u32 {
     (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8
 }
 
@@ -284,7 +291,7 @@ fn decode_jpeg(file: &[u8]) -> Result<Gray, Error> {
     })
 }
 
-fn decode_png(file: &[u8]) -> Result<Gray, Error> {
+fn decode_png(file: &[u8], paper: u32) -> Result<Gray, Error> {
     let limits = png::Limits { bytes: 400 << 20 };
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(file), limits);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -297,15 +304,15 @@ fn decode_png(file: &[u8]) -> Result<Gray, Error> {
         .next_frame(&mut samples)
         .map_err(|_| Error::Unreadable)?;
     let channels = info.color_type.samples();
-    // On white, as codes are dark on light.
-    let on_white = |v: u32, alpha: u8| (v * alpha as u32 / 255 + 255 - alpha as u32) as u8;
+    let on_paper =
+        |v: u32, alpha: u8| ((v * alpha as u32 + paper * (255 - alpha as u32)) / 255) as u8;
     let pixels = samples[..info.buffer_size()]
         .chunks_exact(channels)
         .map(|p| match p {
             [v] => *v,
-            [v, a] => on_white(*v as u32, *a),
+            [v, a] => on_paper(*v as u32, *a),
             [_, _, _] => gray(p) as u8,
-            [_, _, _, a] => on_white(gray(p), *a),
+            [_, _, _, a] => on_paper(gray(p), *a),
             _ => 255,
         });
     Ok(Gray {
@@ -364,7 +371,7 @@ pub(crate) mod tests {
     fn pictures_from_a_chat_work_too() {
         // As large as those of real brushes.
         let content: Vec<u8> = (0..300).map(|i| (i * 89 % 251) as u8).collect();
-        let gray = decode(&picture(&[&content], 6)).unwrap();
+        let gray = decode(&picture(&[&content], 6), 255).unwrap();
         for (up, down) in [(1, 1), (1, 2), (2, 3), (3, 4)] {
             let small = gray.scaled(up, 1).scaled(1, down);
             let mut jpeg = Vec::new();
@@ -398,7 +405,7 @@ pub(crate) mod tests {
     #[test]
     fn huge_codes_work() {
         const MODULE: usize = 150;
-        let with_margin = decode(&picture(&[b"hello"], MODULE)).unwrap();
+        let with_margin = decode(&picture(&[b"hello"], MODULE), 255).unwrap();
         let cut = 3 * MODULE;
         let side = with_margin.width - 2 * cut;
         let rows = with_margin.pixels.chunks(with_margin.width);
@@ -440,7 +447,7 @@ pub(crate) mod tests {
 
     #[test]
     fn jpegs_for_printing_work_too() {
-        let gray = decode(&picture(&[b"hello"], 6)).unwrap();
+        let gray = decode(&picture(&[b"hello"], 6), 255).unwrap();
         let (width, height) = (gray.width as u16, gray.height as u16);
         // No ink where it is white.
         let inks: Vec<u8> = gray.pixels.iter().flat_map(|&v| [255 - v; 4]).collect();
@@ -469,7 +476,7 @@ pub(crate) mod tests {
     #[test]
     fn covered_codes_are_noticed_and_other_files_refused() {
         let good = picture(&[&[7; 200]], 4);
-        let mut gray = decode(&good).unwrap();
+        let mut gray = decode(&good, 255).unwrap();
         let (width, height) = (gray.width, gray.height);
         for y in height * 2 / 5..height * 4 / 5 {
             gray.pixels[y * width + width * 2 / 5..][..width * 2 / 5].fill(0);

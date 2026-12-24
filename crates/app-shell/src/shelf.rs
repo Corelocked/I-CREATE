@@ -1,9 +1,30 @@
-use brush_engine::{Brush, TipImage};
+use brush_engine::{Brush, Follow, TipImage};
 use brush_io::{BrushId, Library, Opened, Palette};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
+
+/// Tools with a brush of their own, in the order of [`brush_io::TOOLS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnBrush {
+    Eraser,
+    Smudge,
+    Blur,
+}
+
+impl OwnBrush {
+    pub const ALL: [Self; 3] = [Self::Eraser, Self::Smudge, Self::Blur];
+
+    /// What it is as long as nobody chooses another.
+    pub fn plain(self) -> Brush {
+        match self {
+            Self::Eraser => Brush::eraser(),
+            Self::Smudge => Brush::smudge(),
+            Self::Blur => Brush::blur(),
+        }
+    }
+}
 
 /// The user's brushes and palettes.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,8 +34,8 @@ pub struct Shelf {
     chosen: usize,
     next: u64,
     pub palettes: Vec<Palette>,
-    /// Any brush can erase. This one has settings of its own.
-    pub eraser: Brush,
+    /// Any brush can erase and so on. These have settings of their own.
+    own: [Brush; OwnBrush::ALL.len()],
 }
 
 impl Default for Shelf {
@@ -31,7 +52,7 @@ impl Shelf {
             chosen: 0,
             next,
             palettes,
-            eraser: Brush::eraser(),
+            own: OwnBrush::ALL.map(OwnBrush::plain),
         };
         if shelf.brushes.is_empty() {
             shelf.add(Brush::presets());
@@ -64,17 +85,27 @@ impl Shelf {
         self.chosen = index.min(self.brushes.len() - 1);
     }
 
-    /// Erase like one of the brushes, or with the plain eraser.
-    pub fn choose_eraser(&mut self, index: Option<usize>) {
-        let brush = index.and_then(|index| self.brushes.get(index));
-        self.eraser = brush.map_or_else(Brush::eraser, |(_, brush)| brush.clone());
+    pub fn own(&self, tool: OwnBrush) -> &Brush {
+        &self.own[tool as usize]
     }
 
-    /// Which brush the eraser was made from, or `None` for the plain one.
-    pub fn eraser_index(&self) -> Option<usize> {
+    pub fn own_mut(&mut self, tool: OwnBrush) -> &mut Brush {
+        &mut self.own[tool as usize]
+    }
+
+    /// Use the tool like one of the brushes, or like the plain one.
+    pub fn choose_own(&mut self, tool: OwnBrush, index: Option<usize>) {
+        let brush = index.and_then(|index| self.brushes.get(index));
+        let brush = brush.map_or_else(|| tool.plain(), |(_, brush)| brush.clone());
+        self.own[tool as usize] = brush;
+    }
+
+    /// Which brush the tool's was made from, or `None` for the plain one.
+    pub fn own_index(&self, tool: OwnBrush) -> Option<usize> {
+        let own = self.own(tool);
         // Its size and so on may have been changed since. Several may have the same name.
         let find = |like: &dyn Fn(&Brush) -> bool| self.brushes.iter().position(|(_, b)| like(b));
-        find(&|b| *b == self.eraser).or_else(|| find(&|b| b.name == self.eraser.name))
+        find(&|b| b == own).or_else(|| find(&|b| b.name == own.name))
     }
 
     pub fn choose_next(&mut self) {
@@ -103,6 +134,21 @@ impl Shelf {
         BrushId(self.next - 1)
     }
 
+    /// A plain one, to make something of.
+    pub fn add_new(&mut self) {
+        let is_free = |name: &String| self.brushes.iter().all(|(_, b)| b.name != *name);
+        let names = (2..).map(|i| format!("My brush {i}"));
+        let mut names = std::iter::once("My brush".to_owned()).chain(names);
+        let brush = Brush {
+            name: names.find(is_free).unwrap_or_default(),
+            follow: Follow::Nothing,
+            ..Brush::default()
+        };
+        let id = self.new_id();
+        self.brushes.push((id, brush));
+        self.chosen = self.brushes.len() - 1;
+    }
+
     pub fn duplicate(&mut self) {
         let mut copy = self.brush().clone();
         copy.name.push_str(" copy");
@@ -125,8 +171,10 @@ impl Shelf {
             return 0;
         };
         let missing = brush.missing_tip.clone();
-        if missing.is_some() && self.eraser.missing_tip == missing {
-            (self.eraser.tip, self.eraser.missing_tip) = (Some(tip.clone()), None);
+        for own in &mut self.own {
+            if missing.is_some() && own.missing_tip == missing {
+                (own.tip, own.missing_tip) = (Some(tip.clone()), None);
+            }
         }
         let mut count = 0;
         for (other, brush) in &mut self.brushes {
@@ -137,6 +185,15 @@ impl Shelf {
             }
         }
         count
+    }
+
+    pub fn set_paper(&mut self, id: BrushId, paper: Arc<TipImage>) {
+        if let Some((_, brush)) = self.brushes.iter_mut().find(|(other, _)| *other == id) {
+            brush.grain_image = Some(paper);
+            if brush.grain == 0.0 {
+                brush.grain = 0.7;
+            }
+        }
     }
 
     pub fn add_palettes(&mut self, palettes: Vec<Palette>) -> usize {
@@ -155,7 +212,8 @@ enum Change {
     Remove(BrushId),
     Order(Vec<BrushId>),
     Palettes(Vec<Palette>),
-    Eraser(Brush),
+    /// The brush of one of the tools.
+    Own(usize, Brush),
 }
 
 /// Keeps a [`Shelf`] on disk, from a thread of its own.
@@ -163,7 +221,7 @@ pub struct ShelfKeeper {
     /// What the thread was told last.
     known: Vec<(BrushId, Brush)>,
     known_palettes: Vec<Palette>,
-    known_eraser: Brush,
+    known_own: [Brush; OwnBrush::ALL.len()],
     /// `None` once finished.
     changes: Option<Sender<Change>>,
     failures: Receiver<String>,
@@ -178,13 +236,13 @@ impl ShelfKeeper {
             brushes,
             next,
             palettes,
-            eraser,
+            tools,
             problems,
         } = Library::open(folder).map_err(|e| e.to_string())?;
         let known = brushes.unwrap_or_default();
         let mut shelf = Shelf::new(known.clone(), next, palettes.clone());
-        if let Some(eraser) = eraser {
-            shelf.eraser = eraser;
+        for (own, brush) in shelf.own.iter_mut().zip(tools) {
+            *own = brush.unwrap_or_else(|| own.clone());
         }
         let (changes, incoming) = channel();
         let (failed, failures) = channel();
@@ -195,7 +253,7 @@ impl ShelfKeeper {
         let keeper = Self {
             known,
             known_palettes: palettes,
-            known_eraser: shelf.eraser.clone(),
+            known_own: shelf.own.clone(),
             changes: Some(changes),
             failures,
             thread: Some(thread),
@@ -229,9 +287,11 @@ impl ShelfKeeper {
             send(Change::Palettes(shelf.palettes.clone()));
             self.known_palettes.clone_from(&shelf.palettes);
         }
-        if self.known_eraser != shelf.eraser {
-            send(Change::Eraser(shelf.eraser.clone()));
-            self.known_eraser.clone_from(&shelf.eraser);
+        for (tool, own) in shelf.own.iter().enumerate() {
+            if self.known_own[tool] != *own {
+                send(Change::Own(tool, own.clone()));
+                self.known_own[tool].clone_from(own);
+            }
         }
     }
 
@@ -271,12 +331,12 @@ fn write_changes(library: &Library, changes: &Receiver<Change>, failed: &Sender<
                 Change::Remove(id) => library.remove(*id),
                 Change::Order(ids) => library.save_order(ids),
                 Change::Palettes(palettes) => library.save_palettes(palettes),
-                Change::Eraser(brush) => {
-                    let later = &waiting[i + 1..];
-                    if later.iter().any(|c| matches!(c, Change::Eraser(_))) {
+                Change::Own(tool, brush) => {
+                    let mut later = waiting[i + 1..].iter();
+                    if later.any(|c| matches!(c, Change::Own(other, _) if other == tool)) {
                         continue;
                     }
-                    library.save_eraser(brush)
+                    library.save_tool(*tool, brush)
                 }
             };
             if let Err(e) = result {
@@ -327,12 +387,13 @@ mod tests {
         });
         let id = shelf.id();
         shelf.set_tip(id, tip());
-        shelf.choose_eraser(Some(2));
+        shelf.choose_own(OwnBrush::Eraser, Some(2));
+        shelf.own_mut(OwnBrush::Blur).size = 33.0;
         for size in 10..60 {
-            shelf.eraser.size = size as f32;
+            shelf.own_mut(OwnBrush::Eraser).size = size as f32;
             keeper.sync(&shelf);
         }
-        assert_eq!(shelf.eraser_index(), Some(2));
+        assert_eq!(shelf.own_index(OwnBrush::Eraser), Some(2));
         assert_ne!(shelf.brushes()[2].1.size, 59.0, "only the eraser changes");
         assert_eq!(keeper.failure(), None);
         drop(keeper);
@@ -341,11 +402,11 @@ mod tests {
         assert_eq!(problems, [""; 0]);
         assert_eq!(again.brushes(), shelf.brushes());
         assert_eq!(again.palettes, shelf.palettes);
-        assert_eq!(again.eraser, shelf.eraser);
-        shelf.choose_eraser(None);
+        assert_eq!(again.own, shelf.own);
+        shelf.choose_own(OwnBrush::Eraser, None);
         assert_eq!(
-            (shelf.eraser_index(), shelf.eraser),
-            (None, Brush::eraser())
+            (shelf.own_index(OwnBrush::Eraser), &shelf.own[0]),
+            (None, &Brush::eraser())
         );
         assert!(again.next > again.brushes().iter().map(|(id, _)| id.0).max().unwrap());
         drop(keeper);

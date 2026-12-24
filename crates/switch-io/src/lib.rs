@@ -1,9 +1,47 @@
 //! Reads what other painting apps export, for people who switch from them.
 
+mod bplist;
+mod bytes;
 pub mod ibis;
+pub mod photoshop;
+pub mod procreate;
 pub mod qr;
 
+pub use qr::brightness;
+
+use brush_engine::Brush;
+
 use std::fmt;
+
+/// Of one file.
+const MAX_BRUSHES: usize = 2000;
+/// All pictures of the brushes in one file together.
+const MAX_PICTURE_BYTES: usize = 400 << 20;
+
+/// The brushes in a file of another app.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    /// Safe to draw with, whatever was in the file.
+    pub brushes: Vec<Brush>,
+    /// How many of them do more in the other app.
+    pub simplified: usize,
+    /// How many could not be read.
+    pub unreadable: usize,
+    picture_bytes: usize,
+}
+
+impl Found {
+    fn add(&mut self, brush: Brush) -> Result<(), Error> {
+        for image in brush.tip.iter().chain(&brush.grain_image) {
+            self.picture_bytes += image.levels().iter().map(Vec::len).sum::<usize>();
+        }
+        if self.picture_bytes > MAX_PICTURE_BYTES || self.brushes.len() == MAX_BRUSHES {
+            return Err(Error::TooLarge);
+        }
+        self.brushes.push(brush.in_range());
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {

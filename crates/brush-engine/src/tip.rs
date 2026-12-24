@@ -66,6 +66,48 @@ impl TipImage {
         Some(Self { side, levels })
     }
 
+    /// From an image that repeats in both directions. Unlike a tip it is stretched to a square.
+    pub fn tile(width: u32, height: u32, coverage: &[u8]) -> Option<Self> {
+        let sides = 1..=Self::MAX_SOURCE_SIDE;
+        let fits = sides.contains(&width) && sides.contains(&height);
+        if !fits || coverage.len() != width as usize * height as usize {
+            return None;
+        }
+        // Repeating the short side first keeps the shapes about right.
+        let long = width.max(height);
+        let times = |side: u32| ((long as f32 / side as f32).round() as u32).max(1);
+        let (wide, high) = (width * times(width), height * times(height));
+        let side = long.next_power_of_two().min(Self::MAX_SIDE);
+        let mut square = Vec::with_capacity((side * side) as usize);
+        let spans = |from: u32| -> Vec<(u32, u32)> {
+            let at = |i: u32| (i as u64 * from as u64 / side as u64) as u32;
+            (0..side)
+                .map(|i| (at(i), at(i + 1).max(at(i) + 1)))
+                .collect()
+        };
+        let columns = spans(wide);
+        for (top, bottom) in spans(high) {
+            for &(left, right) in &columns {
+                let mut sum = 0;
+                for y in top..bottom {
+                    let row = (y % height) as usize * width as usize;
+                    sum += (left..right)
+                        .map(|x| coverage[row + (x % width) as usize] as u32)
+                        .sum::<u32>();
+                }
+                let count = (bottom - top) * (right - left);
+                square.push(((sum + count / 2) / count) as u8);
+            }
+        }
+        Self::new(side, side, &square)
+    }
+
+    /// What was empty is full, and the other way round.
+    pub fn inverted(&self) -> Option<Self> {
+        let inverse: Vec<u8> = self.levels[0].iter().map(|v| 255 - v).collect();
+        Self::new(self.side, self.side, &inverse)
+    }
+
     pub fn side(&self) -> u32 {
         self.side
     }
@@ -133,6 +175,18 @@ mod tests {
             assert_eq!(tip.side(), if side == 100 { 128 } else { 1024 });
             assert!((average(&tip.levels()[0]) - 100.0).abs() < 1.5);
         }
+    }
+
+    #[test]
+    fn papers_fill_their_square() {
+        let stripes = TipImage::tile(4, 2, &[255, 255, 255, 255, 0, 0, 0, 0]).unwrap();
+        assert_eq!(stripes.side(), 4);
+        let column: Vec<_> = (0..4).map(|y| stripes.levels()[0][y * 4]).collect();
+        assert_eq!(column, [255, 0, 255, 0]);
+        let odd = TipImage::tile(1700, 1500, &vec![100; 1700 * 1500]).unwrap();
+        assert!(odd.side() == 1024 && odd.levels()[0].iter().all(|&v| v == 100));
+        assert_eq!(odd.inverted().unwrap().levels()[0][0], 155);
+        assert!(TipImage::tile(0, 1, &[]).is_none());
     }
 
     #[test]

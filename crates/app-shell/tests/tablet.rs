@@ -2,8 +2,8 @@
 
 use app_shell::{
     App, AppUi, BrushPreviews, CanvasOp, FileRequest, Gallery, GalleryInfo, Hand, InputEvent,
-    Interface, LayerOp, PictureKey, SelectionOp, StatsInfo, Summary, TabletSettings, ToolMode,
-    UiInfo,
+    Interface, LayerOp, OwnBrush, PictureKey, SelectionOp, StatsInfo, Summary, TabletSettings,
+    ToolMode, UiInfo,
 };
 use core_engine::{
     CanvasSize, Combine, InputSample, LayerStack, Phase, PointerButton, Selection, Tool,
@@ -1008,11 +1008,11 @@ fn any_brush_can_erase() {
     s.tap("brush");
     s.tap("erase tab");
     assert_eq!(s.app.mode(), ToolMode::Erase);
-    assert_eq!(s.app.shelf.eraser_index(), None);
+    assert_eq!(s.app.shelf.own_index(OwnBrush::Eraser), None);
     s.check_targets_min_48("eraser brushes");
     s.shot("tablet-eraser-brushes");
     let name = s.app.shelf.brushes()[2].1.name.clone();
-    s.app.shelf.choose_eraser(Some(2));
+    s.app.shelf.choose_own(OwnBrush::Eraser, Some(2));
     s.run();
     assert_eq!(s.app.active_brush().name, name);
     s.tap("adjust tab");
