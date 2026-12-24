@@ -6,8 +6,8 @@ mod options;
 mod pen;
 
 use app_shell::{
-    Action, BenchReport, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent, KeyPress,
-    ShellRequest, SurfaceInfo,
+    Action, BenchReport, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent, Interface,
+    KeyPress, ShellRequest, SurfaceInfo,
 };
 use core_engine::{CanvasSize, InputSample, Phase, PointerButton, Tool};
 use glam::Vec2;
@@ -186,6 +186,11 @@ impl Shell {
         let engine = EngineHandle::spawn(
             instance.clone(),
             EngineConfig {
+                interface: if self.options.tablet {
+                    Interface::Tablet
+                } else {
+                    Interface::Desktop
+                },
                 canvas: CanvasSize::new(4096, 4096),
                 budget: TileBudget {
                     // At most 2 GB, used only as layers fill up.

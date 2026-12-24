@@ -4,8 +4,9 @@ use crate::gallery_view::GalleryInfo;
 use crate::import::{self, Imported, import};
 use crate::shelf::ShelfKeeper;
 use crate::{
-    App, AppUi, BrushPreviews, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent, LayerOp,
-    Leave, ShellRequest, StatsInfo, Summary, ToolMode, UiInfo, fill_test_layers,
+    App, AppUi, BrushPreviews, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent,
+    Interface, LayerOp, Leave, ShellRequest, StatsInfo, Summary, ToolMode, UiInfo,
+    fill_test_layers,
 };
 use brush_io::BrushId;
 use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Tool};
@@ -30,8 +31,13 @@ const LONGEST_THOUGHT: Duration = Duration::from_secs(60);
 /// The most between the two clicks of one.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const BENCH_WARM_UP: Duration = Duration::from_millis(500);
+/// Tablet Back is ignored right after pen input to prevent accidental edge-gesture exits.
+const BACK_PEN_GUARD: Duration = Duration::from_millis(500);
+/// Second Back within this window leaves the canvas for the gallery on tablets.
+const BACK_CONFIRM: Duration = Duration::from_secs(2);
 
 pub struct EngineConfig {
+    pub interface: Interface,
     pub canvas: CanvasSize,
     pub budget: TileBudget,
     pub present: PresentPreference,
@@ -255,6 +261,10 @@ struct Engine {
     /// Pointer that was pressed too early to be meant for the canvas.
     too_early: Option<u64>,
     last_input: Instant,
+    /// When pen or eraser input was last seen (even over the interface).
+    last_pen_at: Option<Instant>,
+    /// When the user first pressed Back on the tablet canvas.
+    back_asked: Option<Instant>,
     /// The stroke on screen extends past the last sample.
     predicting: bool,
     dirty: bool,
@@ -273,7 +283,7 @@ impl Engine {
             sender,
             receiver,
             app: App::new(config.canvas),
-            ui: AppUi::default(),
+            ui: AppUi::new(config.interface),
             renderer: None,
             active: None,
             stats: FrameStats::rolling(60.0),
@@ -305,6 +315,8 @@ impl Engine {
             arrived: None,
             too_early: None,
             last_input: Instant::now(),
+            last_pen_at: None,
+            back_asked: None,
             predicting: false,
             dirty: false,
             running: true,
@@ -437,6 +449,11 @@ impl Engine {
 
     fn input(&mut self, event: InputEvent) {
         self.last_input = Instant::now();
+        if let InputEvent::Pointer(sample) = &event
+            && matches!(sample.tool, Tool::Pen | Tool::Eraser)
+        {
+            self.last_pen_at = Some(self.last_input);
+        }
         // Even once hidden, the interface has to see the end of what started on it.
         let taken = (self.app.ui_shown() || self.ui.is_holding())
             && match &event {
@@ -452,6 +469,13 @@ impl Engine {
                     false
                 }
             };
+        if taken
+            && let InputEvent::Pointer(sample) = &event
+            && matches!(sample.tool, Tool::Pen | Tool::Eraser)
+        {
+            // Keep one pen record across interface and canvas so palms don't slip through.
+            self.app.pen.last_seen = Some(sample.timestamp);
+        }
         let action = matches!(event, InputEvent::Action(_) | InputEvent::Key(_));
         if !taken && (action || !self.app.in_gallery) && !self.is_too_early(&event) {
             self.dirty |= self.app.handle(event);
@@ -745,6 +769,9 @@ impl Engine {
             if let Some(canvases) = self.ui.new_canvas.take_changes() {
                 gallery.set_canvases(canvases);
             }
+            if let Some(tablet) = self.ui.take_tablet_changes() {
+                gallery.set_tablet(tablet);
+            }
         }
         self.ui_lost = false;
         if show_stats {
@@ -887,6 +914,12 @@ impl Engine {
 
     /// The platform's answer to a request, or something it wants by itself.
     fn file_command(&mut self, command: FileCommand) {
+        if command == FileCommand::Back
+            && self.config.interface == Interface::Tablet
+            && self.app.is_drawing()
+        {
+            return;
+        }
         // Whatever is still on its way to the canvas belongs to the document.
         if self.app.is_drawing() {
             self.app.release_pointers();
@@ -926,6 +959,21 @@ impl Engine {
                 if !self.ui.go_back() {
                     if self.app.in_gallery || self.gallery.is_none() {
                         (self.config.on_request)(ShellRequest::Quit);
+                    } else if self.config.interface == Interface::Tablet {
+                        if self
+                            .last_pen_at
+                            .is_some_and(|t| t.elapsed() < BACK_PEN_GUARD)
+                        {
+                            return;
+                        }
+                        if self.back_asked.is_some_and(|t| t.elapsed() < BACK_CONFIRM) {
+                            self.back_asked = None;
+                            self.ui.clear_notice();
+                            self.file_request(FileRequest::ShowGallery);
+                        } else {
+                            self.back_asked = Some(Instant::now());
+                            self.ui.notify("Go back once more for the gallery");
+                        }
                     } else {
                         self.file_request(FileRequest::ShowGallery);
                     }
@@ -1308,6 +1356,7 @@ impl Engine {
         match Gallery::open(folder, loaded) {
             Ok(gallery) => {
                 self.ui.new_canvas.set_settings(gallery.canvases().clone());
+                self.ui.set_tablet_settings(gallery.tablet().clone());
                 self.gallery = Some(gallery);
             }
             Err(e) => {
@@ -1686,6 +1735,7 @@ mod tests {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let config = EngineConfig {
+            interface: Interface::Desktop,
             canvas: CanvasSize::new(300, 200),
             budget: TileBudget {
                 gpu_tiles: 64,
@@ -2135,5 +2185,96 @@ mod tests {
         assert_eq!(e.paint(), paint);
         e.finish_saving();
         assert_eq!(e.names(), ["Untitled"]);
+    }
+
+    #[test]
+    fn tablet_back_guard_and_shared_pen_record() {
+        let folder = folder("tablet-engine");
+        let mut e = engine(&folder, true);
+        e.config.interface = Interface::Tablet;
+        e.ui = AppUi::new(Interface::Tablet);
+        e.ui.set_tablet_settings(crate::TabletSettings {
+            hand: Some(crate::Hand::Right),
+            ..Default::default()
+        });
+        let (sender, asked) = channel();
+        e.config.on_request = Box::new(move |request| sender.send(request).unwrap());
+        e.new_canvas();
+        e.app.set_viewport(Vec2::new(1280.0, 800.0), 1.0);
+        // Render once so the tablet tag has rects.
+        let run_ui = |e: &mut Engine| {
+            let layers = e.renderer.as_ref().unwrap().canvas.layers();
+            let info = UiInfo {
+                layers,
+                undo_steps: 0,
+                redo_steps: 0,
+                document: "Untitled",
+                unsaved: false,
+                stats: None,
+                gallery: None,
+            };
+            let mut frame = e.ui.run(&mut e.app, &info, 1.0);
+            frame.textures.clear();
+        };
+        run_ui(&mut e);
+
+        // Pen sample on the tag is taken by UI and still refreshes app.pen.last_seen.
+        let menu = e.ui.find("menu").unwrap();
+        e.input(InputEvent::Pointer(InputSample {
+            pointer_id: 9,
+            tool: Tool::Pen,
+            phase: Phase::Down,
+            button: PointerButton::Primary,
+            pos: menu,
+            pressure: 1.0,
+            tilt: 0.0,
+            azimuth: 0.0,
+            timestamp: Duration::from_millis(500),
+        }));
+        assert_eq!(e.app.pen.last_seen, Some(Duration::from_millis(500)));
+        e.input(InputEvent::Pointer(InputSample {
+            pointer_id: 9,
+            tool: Tool::Pen,
+            phase: Phase::Up,
+            button: PointerButton::Primary,
+            pos: menu,
+            pressure: 0.0,
+            tilt: 0.0,
+            azimuth: 0.0,
+            timestamp: Duration::from_millis(520),
+        }));
+        // Back closes the opened Menu panel first.
+        e.last_pen_at = None;
+        run_ui(&mut e);
+        e.file_command(FileCommand::Back);
+        assert!(!e.app.in_gallery);
+
+        // Back during an active stroke is ignored and does not end the stroke.
+        e.app.handle(InputEvent::Pointer(InputSample {
+            pointer_id: 9,
+            tool: Tool::Pen,
+            phase: Phase::Down,
+            button: PointerButton::Primary,
+            pos: Vec2::new(700.0, 400.0),
+            pressure: 1.0,
+            tilt: 0.0,
+            azimuth: 0.0,
+            timestamp: Duration::from_millis(600),
+        }));
+        assert!(e.app.is_drawing());
+        e.file_command(FileCommand::Back);
+        assert!(e.app.is_drawing() && !e.app.in_gallery);
+        e.app.release_pointers();
+        e.update_canvas(Duration::ZERO);
+
+        // First Back on canvas stays and asks for confirmation; second leads to gallery.
+        e.last_pen_at = None;
+        e.file_command(FileCommand::Back);
+        assert!(!e.app.in_gallery && asked.try_recv().is_err());
+        e.file_command(FileCommand::Back);
+        assert!(e.app.in_gallery && asked.try_recv().is_err());
+        // From gallery, Back quits.
+        e.file_command(FileCommand::Back);
+        assert_eq!(asked.try_recv(), Ok(ShellRequest::Quit));
     }
 }

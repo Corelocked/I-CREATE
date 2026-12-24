@@ -1,5 +1,6 @@
 use crate::files::Stamp;
 use crate::new_canvas::{CanvasSettings, Plan};
+use crate::tablet::TabletSettings;
 use core_engine::CanvasSize;
 use document_io::{EXTENSION, Picture, read_meta, read_preview};
 use serde::{Deserialize, Serialize};
@@ -100,6 +101,7 @@ struct Notes {
     /// Relative to the gallery, with forward slashes.
     favorites: BTreeSet<String>,
     canvases: CanvasSettings,
+    tablet: TabletSettings,
 }
 
 /// Which picture of an artwork.
@@ -119,6 +121,8 @@ pub struct Gallery {
     notes_missing: bool,
     /// They were found later, and whoever shows the canvas settings does not know.
     plans_found: bool,
+    /// `set_tablet` was called in this run, so late-read notes must not overwrite it.
+    tablet_set: bool,
     /// Latest first.
     pub artworks: Vec<Artwork>,
     pub folders: Vec<String>,
@@ -147,6 +151,7 @@ impl Gallery {
             root: root.into(),
             notes_missing: notes.is_err(),
             plans_found: false,
+            tablet_set: false,
             notes: notes.unwrap_or_default(),
             artworks: Vec::new(),
             folders: Vec::new(),
@@ -168,6 +173,16 @@ impl Gallery {
 
     pub fn set_canvases(&mut self, canvases: CanvasSettings) {
         self.notes.canvases = canvases;
+        self.try_save_notes();
+    }
+
+    pub fn tablet(&self) -> &TabletSettings {
+        &self.notes.tablet
+    }
+
+    pub fn set_tablet(&mut self, settings: TabletSettings) {
+        self.notes.tablet = settings;
+        self.tablet_set = true;
         self.try_save_notes();
     }
 
@@ -397,6 +412,9 @@ impl Gallery {
                 if !self.notes.canvases.own.contains(&plan) {
                     self.notes.canvases.own.push(plan);
                 }
+            }
+            if !self.tablet_set {
+                self.notes.tablet = found.tablet;
             }
             self.notes_missing = false;
             self.plans_found = true;
@@ -656,5 +674,39 @@ mod tests {
         }
         assert_eq!(file_name(&"x".repeat(500)).len(), MAX_NAME_CHARS);
         assert_eq!(file_name(&"\u{1f408}".repeat(80)).len(), MAX_NAME_BYTES);
+    }
+
+    #[test]
+    fn tablet_settings_load_from_old_notes_and_survive_unreadable_notes() {
+        use crate::{FingerPaint, Hand, StripHeight, TabletSettings};
+
+        let folder = folder("tablet-notes");
+        let notes = folder.0.join(NOTES);
+        // Old gallery.json without a `tablet` field loads with defaults.
+        std::fs::create_dir_all(&folder.0).unwrap();
+        std::fs::write(&notes, br#"{"favorites": []}"#).unwrap();
+        let mut gallery = Gallery::open(&folder.0, |_, _| ()).unwrap();
+        assert_eq!(gallery.tablet(), &TabletSettings::default());
+
+        let custom = TabletSettings {
+            hand: Some(Hand::Left),
+            strip: StripHeight::High,
+            finger_paint: FingerPaint::Never,
+        };
+        gallery.set_tablet(custom.clone());
+        let again = Gallery::open(&folder.0, |_, _| ()).unwrap();
+        assert_eq!(again.tablet(), &custom);
+
+        // Unreadable notes on startup must not overwrite saved tablet settings when saving
+        // something else later (unless `set_tablet` was called in this run).
+        let backup = std::fs::read(&notes).unwrap();
+        std::fs::remove_file(&notes).unwrap();
+        std::fs::create_dir(&notes).unwrap();
+        let mut gallery = Gallery::open(&folder.0, |_, _| ()).unwrap();
+        assert_eq!(gallery.tablet(), &TabletSettings::default());
+        std::fs::remove_dir(&notes).unwrap();
+        std::fs::write(&notes, &backup).unwrap();
+        gallery.set_canvases(Default::default());
+        assert_eq!(gallery.tablet(), &custom);
     }
 }

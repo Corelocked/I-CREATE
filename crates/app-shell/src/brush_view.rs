@@ -1,6 +1,6 @@
 use crate::brush_preview::{STROKE_SIZE, STROKES_PER_FRAME, for_preview};
 use crate::gallery_view::{DIM, EDGE, GAP, PAGE, fill, fit, main_button};
-use crate::ui::{ACCENT, RAISED, SURFACE, TEXT, brush_settings, list, remove_button};
+use crate::ui::{ACCENT, RAISED, SURFACE, TEXT, brush_settings, list, look, remove_button};
 use crate::ui::{percent, swipeable_setting, tip_settings};
 use crate::{App, FileRequest};
 use brush_engine::Brush;
@@ -111,6 +111,8 @@ pub struct BrushView {
     filter: Filter,
     /// Which one was chosen last time, to scroll to one that was chosen elsewhere.
     shown: Option<BrushId>,
+    /// On narrow tablet screens, whether the bottom sheet is expanded to show settings.
+    raised: bool,
     /// Where things are, for tests.
     rects: HashMap<String, Rect>,
 }
@@ -118,6 +120,10 @@ pub struct BrushView {
 impl BrushView {
     pub fn find(&self, name: &str) -> Option<Pos2> {
         self.rects.get(name).map(|rect| rect.center())
+    }
+
+    pub(crate) fn targets(&self) -> Vec<(String, Rect)> {
+        self.rects.iter().map(|(k, &r)| (k.clone(), r)).collect()
     }
 
     /// Make sure that the chosen brush can be seen.
@@ -128,11 +134,13 @@ impl BrushView {
     }
 
     pub fn hide(&mut self) {
+        self.raised = false;
         self.rects.clear();
     }
 
     /// Returns whether the user wants to paint with the chosen brush.
     pub fn show(&mut self, ui: &mut Ui, page: Rect, app: &mut App) -> bool {
+        let look = look(ui);
         self.rects.clear();
         ui.painter().rect_filled(page, 0.0, PAGE);
         let mut content = Rect::from_min_max(
@@ -140,12 +148,21 @@ impl BrushView {
             pos2(page.right() - EDGE, page.bottom()),
         );
         let narrow = page.width() < 860.0 || page.height() > page.width();
+        let raised = narrow && look.tablet && self.raised;
+        let details_w = if look.tablet { 360.0 } else { DETAILS };
+        let sheet_h = if raised {
+            (page.height() * 0.55).max(SHEET)
+        } else if look.tablet {
+            136.0
+        } else {
+            SHEET
+        };
         let panel = if narrow {
-            let top = content.bottom() - SHEET - 16.0;
-            Rect::from_min_size(pos2(content.left(), top), vec2(content.width(), SHEET))
+            let top = content.bottom() - sheet_h - 16.0;
+            Rect::from_min_size(pos2(content.left(), top), vec2(content.width(), sheet_h))
         } else {
             Rect::from_min_max(
-                pos2(content.right() - DETAILS, content.top()),
+                pos2(content.right() - details_w, content.top()),
                 content.max - vec2(0.0, EDGE),
             )
         };
@@ -157,12 +174,15 @@ impl BrushView {
             line,
             StrokeKind::Inside,
         );
-        let paint = if narrow {
+        let paint = if raised {
+            content.max.y = panel.top() - GAP;
+            self.details(ui, panel.shrink(18.0), app, true)
+        } else if narrow {
             content.max.y = panel.top() - GAP;
             self.sheet(ui, panel.shrink(GAP), app)
         } else {
             content.max.x = panel.left() - 24.0;
-            self.details(ui, panel.shrink(18.0), app)
+            self.details(ui, panel.shrink(18.0), app, false)
         };
         ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
             ui.set_clip_rect(content.expand2(vec2(4.0, 0.0)).intersect(ui.clip_rect()));
@@ -177,6 +197,7 @@ impl BrushView {
     }
 
     fn heading(&mut self, ui: &mut Ui, app: &mut App) {
+        let look = look(ui);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Brushes").size(32.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -188,7 +209,7 @@ impl BrushView {
                 }
                 let button = egui::Button::new(RichText::new("Import file").size(16.0));
                 let response = ui
-                    .add(button.min_size(vec2(110.0, 44.0)))
+                    .add(button.min_size(vec2(110.0, look.main)))
                     .on_hover_text("Brush files, ibis Paint backups, or pictures to use as tips");
                 self.mark("import brushes", response.rect);
                 if response.clicked() {
@@ -196,11 +217,18 @@ impl BrushView {
                 }
             });
         });
+        if look.tablet {
+            ui.label(
+                RichText::new("Brush files, ibis Paint backups, pictures as tips, or QR codes")
+                    .size(13.0)
+                    .color(DIM),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             let search = egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Search")
                 .desired_width(170.0)
-                .margin(vec2(10.0, 8.0));
+                .margin(look.field_margin.unwrap_or(vec2(10.0, 8.0)));
             let response = ui.add(search);
             self.mark("search brushes", response.rect);
             for (filter, name) in [
@@ -215,7 +243,14 @@ impl BrushView {
                     continue;
                 }
                 let text = format!("{name}  {count}");
-                let response = ui.selectable_label(self.filter == filter, text);
+                let response = if look.tablet {
+                    ui.add(
+                        egui::Button::selectable(self.filter == filter, text)
+                            .min_size(vec2(48.0, 48.0)),
+                    )
+                } else {
+                    ui.selectable_label(self.filter == filter, text)
+                };
                 self.mark(name, response.rect);
                 if response.clicked() {
                     self.filter = filter;
@@ -353,7 +388,7 @@ impl BrushView {
             .char_limit(MAX_NAME)
             .font(egui::FontId::proportional(18.0))
             .desired_width(f32::INFINITY)
-            .margin(vec2(10.0, 7.0));
+            .margin(look(ui).field_margin.unwrap_or(vec2(10.0, 7.0)));
         let response = ui.add(field);
         if !response.has_focus() && brush.name.trim().is_empty() {
             brush.name = "Brush".into();
@@ -361,19 +396,30 @@ impl BrushView {
         self.mark("brush name", response.rect);
     }
 
-    fn actions(&mut self, ui: &mut Ui, app: &mut App) -> bool {
+    fn actions(&mut self, ui: &mut Ui, app: &mut App, narrow: bool) -> bool {
+        let look = look(ui);
         let mut paint = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            if look.tablet {
+                ui.spacing_mut().button_padding.x = 10.0;
+            }
+            let btn_h = if look.tablet { 48.0 } else { 40.0 };
             let response = main_button(ui, "Paint", 88.0);
             self.mark("paint with brush", response.rect);
             paint = response.clicked();
             let mut button = |ui: &mut Ui, name: &str, text, hint: &str| {
-                let button = egui::Button::new(text).min_size(vec2(0.0, 40.0));
+                let button = egui::Button::new(text).min_size(vec2(0.0, btn_h));
                 let response = ui.add(button).on_hover_text(hint);
                 self.rects.insert(name.into(), response.rect);
                 response.clicked()
             };
+            if narrow && look.tablet {
+                let label = if self.raised { "Less" } else { "Adjust" };
+                if button(ui, "raise sheet", label, "Adjust this brush") {
+                    self.raised = !self.raised;
+                }
+            }
             if button(ui, "copy brush", "Copy", "Make another one like this") {
                 app.shelf.duplicate();
             }
@@ -393,17 +439,23 @@ impl BrushView {
         paint
     }
 
-    fn details(&mut self, ui: &mut Ui, inside: Rect, app: &mut App) -> bool {
+    fn details(&mut self, ui: &mut Ui, inside: Rect, app: &mut App, narrow: bool) -> bool {
         let (width, height) = STROKE_SIZE;
-        let sample = inside.width() * height as f32 / width as f32;
-        let sample = Rect::from_min_size(inside.min, vec2(inside.width(), sample));
+        let sample_w = if narrow {
+            inside.width().min(400.0)
+        } else {
+            inside.width()
+        };
+        let sample_h = sample_w * height as f32 / width as f32;
+        let sample_x = inside.left() + (inside.width() - sample_w) * 0.5;
+        let sample = Rect::from_min_size(pos2(sample_x, inside.top()), vec2(sample_w, sample_h));
         self.sample(ui, sample, app);
         let rest = inside.with_min_y(sample.bottom() + 12.0);
         let mut paint = false;
         ui.scope_builder(UiBuilder::new().max_rect(rest), |ui| {
             ui.set_clip_rect(rest.expand(3.0).intersect(ui.clip_rect()));
             self.name(ui, app);
-            paint = self.actions(ui, app);
+            paint = self.actions(ui, app, narrow);
             ui.separator();
             let height = rest.bottom() - ui.cursor().top();
             let mut rects = HashMap::new();
@@ -436,7 +488,7 @@ impl BrushView {
         ui.scope_builder(UiBuilder::new().max_rect(rest), |ui| {
             ui.set_clip_rect(rest.intersect(ui.clip_rect()));
             self.name(ui, app);
-            paint = self.actions(ui, app);
+            paint = self.actions(ui, app, true);
         });
         paint
     }

@@ -2,7 +2,7 @@ use crate::brush_view::BrushView;
 use crate::gallery::{Artwork, GalleryOp, Orientation, PictureKey};
 use crate::icons::{self, Icon};
 use crate::new_canvas::CanvasForm;
-use crate::ui::{ACCENT, BUTTON, ICON_BUTTON, RAISED, SURFACE, TEXT, icon_button};
+use crate::ui::{ACCENT, BUTTON, RAISED, SURFACE, TEXT, icon_button, look};
 use crate::{App, FileRequest, Leave, ToolMode};
 use core_engine::CanvasSize;
 use document_io::Picture;
@@ -160,6 +160,12 @@ impl GalleryView {
         center.or_else(|| self.brushes.find(name))
     }
 
+    pub(crate) fn targets(&self) -> Vec<(String, Rect)> {
+        let mut all = self.rects.clone();
+        all.extend(self.brushes.targets());
+        all
+    }
+
     pub fn show_picture(&mut self, ctx: &egui::Context, key: PictureKey, picture: Option<Picture>) {
         self.asked.remove(&key);
         let load = |name: &str, width: u32, height: u32, rgba: &[u8]| {
@@ -315,6 +321,7 @@ impl GalleryView {
     }
 
     fn bar(&mut self, ui: &mut Ui, screen: Rect, app: &mut App, info: &GalleryInfo<'_>) {
+        let look = look(ui);
         let bar = Rect::from_min_size(screen.min, vec2(screen.width(), BAR));
         shade(
             ui.painter(),
@@ -322,6 +329,7 @@ impl GalleryView {
             [PAGE.gamma_multiply(0.85), Color32::TRANSPARENT],
             false,
         );
+        let narrow_bar = bar.width() < 620.0;
         if bar.width() > 620.0 {
             let mark = Rect::from_center_size(
                 bar.left_center() + vec2(EDGE + 11.0, 0.0),
@@ -333,7 +341,20 @@ impl GalleryView {
             ui.painter()
                 .text(at, Align2::LEFT_CENTER, "iCreate", font, TEXT);
         }
-        let middle = Rect::from_center_size(bar.center(), vec2(3.0 * TAB + 16.0, BUTTON));
+        let tab_w = if look.tablet { 112.0 } else { TAB };
+        let tab_h = if look.tablet { 48.0 } else { 36.0 };
+        let tabs_w = 3.0 * tab_w + 16.0;
+        let middle = if look.tablet && narrow_bar {
+            Rect::from_min_size(
+                pos2(bar.left() + 16.0, bar.center().y - tab_h * 0.5),
+                vec2(tabs_w, tab_h),
+            )
+        } else {
+            Rect::from_center_size(
+                bar.center(),
+                vec2(tabs_w, if look.tablet { 48.0 } else { BUTTON }),
+            )
+        };
         let layout = Layout::left_to_right(Align::Center);
         ui.scope_builder(UiBuilder::new().max_rect(middle).layout(layout), |ui| {
             for (brushes, all, name) in [
@@ -344,7 +365,7 @@ impl GalleryView {
                 let text = RichText::new(name).size(16.0);
                 let on = self.on_brushes == brushes && self.all == all;
                 let button = egui::Button::selectable(on, text);
-                let response = ui.add(button.min_size(vec2(TAB, 36.0)));
+                let response = ui.add(button.min_size(vec2(tab_w, tab_h)));
                 self.rects.push((name.into(), response.rect));
                 if response.clicked() {
                     (self.on_brushes, self.all) = (brushes, all);
@@ -357,13 +378,37 @@ impl GalleryView {
         );
         let layout = Layout::right_to_left(Align::Center);
         ui.scope_builder(UiBuilder::new().max_rect(right).layout(layout), |ui| {
-            let response = icon_button(ui, Icon::Folder, false, true)
-                .on_hover_text("Open a file from somewhere else");
-            if response.clicked() {
-                app.file(FileRequest::ChooseFile);
+            if look.tablet {
+                if !narrow_bar {
+                    let label = if bar.width() < 1000.0 {
+                        "File..."
+                    } else {
+                        "Open file"
+                    };
+                    let response = ui.add(egui::Button::new(label).min_size(vec2(48.0, 48.0)));
+                    self.rects.push(("open file".into(), response.rect));
+                    if response.clicked() {
+                        app.file(FileRequest::ChooseFile);
+                    }
+                }
+            } else {
+                let response = icon_button(ui, Icon::Folder, false, true)
+                    .on_hover_text("Open a file from somewhere else");
+                if response.clicked() {
+                    app.file(FileRequest::ChooseFile);
+                }
             }
-            if (!info.kept || self.on_brushes) && info.open.is_some() {
-                let response = ui.button("Back to the canvas");
+            if info.open.is_some() {
+                let label = if look.tablet && bar.width() < 1000.0 {
+                    "Canvas"
+                } else {
+                    "Back to the canvas"
+                };
+                let response = if look.tablet {
+                    ui.add(egui::Button::new(label).min_size(vec2(48.0, 48.0)))
+                } else {
+                    ui.button(label)
+                };
                 self.rects.push(("back".into(), response.rect));
                 if response.clicked() {
                     match info.open {
@@ -411,10 +456,13 @@ impl GalleryView {
             pos2(page.left() + EDGE, page.top() + BAR),
             pos2(page.left() + EDGE + width, cards.top() - lift),
         );
+        let look = look(ui);
         let layout = Layout::bottom_up(Align::LEFT);
         ui.scope_builder(UiBuilder::new().max_rect(text).layout(layout), |ui| {
             let row = Layout::left_to_right(Align::Center);
-            ui.allocate_ui_with_layout(vec2(width, 46.0), row, |ui| {
+            let row_h = if look.tablet { 50.0 } else { 46.0 };
+            let mut bring_brushes = false;
+            ui.allocate_ui_with_layout(vec2(width, row_h), row, |ui| {
                 if let Some(artwork) = selected {
                     let response = main_button(ui, "Continue painting", 190.0);
                     self.rects.push(("continue".into(), response.rect));
@@ -425,7 +473,7 @@ impl GalleryView {
                 }
                 let text = RichText::new("+  New canvas").size(16.0);
                 let response = if selected.is_some() {
-                    ui.add(egui::Button::new(text).min_size(vec2(120.0, 44.0)))
+                    ui.add(egui::Button::new(text).min_size(vec2(120.0, look.main)))
                 } else {
                     main_button(ui, "+  New canvas", 170.0)
                 };
@@ -433,7 +481,21 @@ impl GalleryView {
                 if response.clicked() {
                     form.open();
                 }
+                if selected.is_none() && look.tablet {
+                    let btn = egui::Button::new(
+                        RichText::new("Bring brushes from another app").size(15.0),
+                    )
+                    .min_size(vec2(0.0, look.main));
+                    let response = ui.add(btn);
+                    self.rects.push(("bring brushes".into(), response.rect));
+                    if response.clicked() {
+                        bring_brushes = true;
+                    }
+                }
             });
+            if bring_brushes {
+                self.show_brushes();
+            }
             ui.add_space(8.0);
             let (title, details) = match selected {
                 Some(artwork) => (artwork.name.as_str(), summary(artwork)),
@@ -522,14 +584,27 @@ impl GalleryView {
         let response = ui.interact(rect, egui::Id::unique("all artworks"), Sense::click());
         let response = response.on_hover_text("All artworks");
         self.rects.push(("all artworks".into(), rect));
+        let look = look(ui);
         let tint = if response.hovered() { 0.95 } else { 0.7 };
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(RADIUS),
             RAISED.gamma_multiply(tint),
         );
-        let icon = Rect::from_center_size(rect.center(), vec2(34.0, 34.0));
-        icons::paint(ui.painter(), icon, Icon::Grid, TEXT);
+        if look.tablet {
+            let icon = Rect::from_center_size(rect.center() - vec2(0.0, 10.0), vec2(32.0, 32.0));
+            icons::paint(ui.painter(), icon, Icon::Grid, TEXT);
+            ui.painter().text(
+                rect.center() + vec2(0.0, 18.0),
+                Align2::CENTER_CENTER,
+                "All",
+                egui::FontId::proportional(13.0),
+                TEXT,
+            );
+        } else {
+            let icon = Rect::from_center_size(rect.center(), vec2(34.0, 34.0));
+            icons::paint(ui.painter(), icon, Icon::Grid, TEXT);
+        }
         if response.clicked() {
             self.all = true;
         }
@@ -573,9 +648,10 @@ impl GalleryView {
             pos2(page.right() - EDGE, page.bottom()),
         );
         if let Some(artwork) = selected {
+            let sheet_h = if look(ui).tablet { 120.0 } else { SHEET };
             let panel = if narrow {
-                let top = content.bottom() - SHEET - 16.0;
-                Rect::from_min_size(pos2(content.left(), top), vec2(content.width(), SHEET))
+                let top = content.bottom() - sheet_h - 16.0;
+                Rect::from_min_size(pos2(content.left(), top), vec2(content.width(), sheet_h))
             } else {
                 Rect::from_min_max(
                     pos2(content.right() - DETAILS, content.top()),
@@ -627,8 +703,15 @@ impl GalleryView {
             } else if self.tab == Tab::Deleted {
                 self.tab = Tab::All;
             }
+            let look = look(ui);
             for (tab, name) in tabs {
-                let response = ui.selectable_label(self.tab == tab, name);
+                let response = if look.tablet {
+                    ui.add(
+                        egui::Button::selectable(self.tab == tab, name).min_size(vec2(48.0, 48.0)),
+                    )
+                } else {
+                    ui.selectable_label(self.tab == tab, name)
+                };
                 self.rects.push((format!("tab {name}"), response.rect));
                 if response.clicked() {
                     self.tab = tab;
@@ -652,16 +735,24 @@ impl GalleryView {
             let search = egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Search")
                 .desired_width(170.0)
-                .margin(vec2(10.0, 8.0));
+                .margin(look(ui).field_margin.unwrap_or(vec2(10.0, 8.0)));
             let response = ui.add(search);
             self.rects.push(("search".into(), response.rect));
+            let look = look(ui);
             for (orientation, name) in [
                 (None, "Any shape"),
                 (Some(Orientation::Portrait), "Portrait"),
                 (Some(Orientation::Landscape), "Landscape"),
                 (Some(Orientation::Square), "Square"),
             ] {
-                let response = ui.selectable_label(self.orientation == orientation, name);
+                let response = if look.tablet {
+                    ui.add(
+                        egui::Button::selectable(self.orientation == orientation, name)
+                            .min_size(vec2(48.0, 48.0)),
+                    )
+                } else {
+                    ui.selectable_label(self.orientation == orientation, name)
+                };
                 self.rects.push((name.into(), response.rect));
                 if response.clicked() {
                     self.orientation = orientation;
@@ -745,7 +836,7 @@ impl GalleryView {
                             left += size.x + GAP;
                             let id = egui::Id::unique(&group[i].path);
                             let response = self.card(ui, rect, id, group[i], 16.0);
-                            self.chosen(app, group[i], &response);
+                            self.chosen(app, group[i], &response, look(ui).tablet);
                         }
                     }
                 }
@@ -764,7 +855,20 @@ impl GalleryView {
         }
     }
 
-    fn chosen(&mut self, app: &mut App, artwork: &Artwork, response: &Response) {
+    fn chosen(&mut self, app: &mut App, artwork: &Artwork, response: &Response, tablet: bool) {
+        if tablet {
+            if response.clicked() {
+                if self.selected.as_ref() == Some(&artwork.path) {
+                    if !artwork.deleted {
+                        open(app, artwork);
+                    }
+                } else {
+                    self.selected = Some(artwork.path.clone());
+                    self.awaited = None;
+                }
+            }
+            return;
+        }
         if response.clicked() {
             self.selected = Some(artwork.path.clone());
             self.awaited = None;
@@ -775,7 +879,9 @@ impl GalleryView {
     }
 
     fn list_row(&mut self, ui: &mut Ui, app: &mut App, artwork: &Artwork, width: f32) {
-        let (rect, _) = ui.allocate_exact_size(vec2(width, LIST_ROW), Sense::hover());
+        let look = look(ui);
+        let row_h = if look.tablet { 64.0 } else { LIST_ROW };
+        let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
         if !ui.is_rect_visible(rect) {
             return;
         }
@@ -791,7 +897,7 @@ impl GalleryView {
         };
         ui.painter()
             .rect_filled(rect, CornerRadius::same(10), color);
-        let room = Rect::from_min_size(rect.min, vec2(84.0, LIST_ROW)).shrink(6.0);
+        let room = Rect::from_min_size(rect.min, vec2(84.0, row_h)).shrink(6.0);
         self.preview(ui.painter(), fit(room, artwork.aspect()), artwork, 4);
         let font = egui::FontId::proportional;
         let left = room.right() + 14.0;
@@ -802,7 +908,7 @@ impl GalleryView {
         painter.text(at, Align2::LEFT_CENTER, &artwork.name, font(16.0), TEXT);
         let at = pos2(left, rect.top() + 42.0);
         painter.text(at, Align2::LEFT_CENTER, summary(artwork), font(13.0), DIM);
-        self.chosen(app, artwork, &response);
+        self.chosen(app, artwork, &response, look.tablet);
     }
 
     /// The picture with the name on it. Its shape is that of the artwork.
@@ -878,17 +984,22 @@ impl GalleryView {
         artwork: &Artwork,
         info: &GalleryInfo<'_>,
     ) {
+        let look = look(ui);
         let inside = panel.shrink(18.0);
         let top = inside.with_max_y(inside.top() + (panel.height() * 0.4).min(300.0));
         let rect = fit(top, artwork.aspect());
         let rect = rect.translate(vec2(0.0, top.top() - rect.top()));
         self.preview(ui.painter(), rect, artwork, 8);
+        let reserve = if look.tablet { 64.0 } else { 58.0 };
         let text = Rect::from_min_max(
             pos2(inside.left(), rect.bottom() + 16.0),
-            inside.max - vec2(0.0, 58.0),
+            inside.max - vec2(0.0, reserve),
         );
         ui.scope_builder(UiBuilder::new().max_rect(text), |ui| {
             ui.set_clip_rect(text.intersect(ui.clip_rect()));
+            if look.tablet {
+                ui.spacing_mut().interact_size.y = 32.0;
+            }
             ui.add(egui::Label::new(RichText::new(&artwork.name).size(24.0)).truncate());
             if let Some(problem) = &artwork.problem {
                 ui.label(RichText::new(problem).color(ACCENT));
@@ -912,7 +1023,8 @@ impl GalleryView {
                 });
             }
         });
-        let buttons = inside.with_min_y(inside.bottom() - 46.0);
+        let btn_h = if look.tablet { 52.0 } else { 46.0 };
+        let buttons = inside.with_min_y(inside.bottom() - btn_h);
         self.buttons(ui, buttons, app, artwork, info);
     }
 
@@ -925,8 +1037,11 @@ impl GalleryView {
         artwork: &Artwork,
         info: &GalleryInfo<'_>,
     ) {
-        let buttons = inside.with_min_x(inside.right() - 230.0);
-        let buttons = Rect::from_center_size(buttons.center(), vec2(230.0, 46.0));
+        let look = look(ui);
+        let btn_w = if look.tablet { 250.0 } else { 230.0 };
+        let btn_h = if look.tablet { 48.0 } else { 46.0 };
+        let buttons = inside.with_min_x(inside.right() - btn_w);
+        let buttons = Rect::from_center_size(buttons.center(), vec2(btn_w, btn_h));
         let room = inside.with_max_x(inside.left() + 100.0);
         self.preview(ui.painter(), fit(room, artwork.aspect()), artwork, 6);
         let text = Rect::from_min_max(
@@ -949,9 +1064,10 @@ impl GalleryView {
         artwork: &Artwork,
         info: &GalleryInfo<'_>,
     ) {
+        let icon_w = look(ui).icon_button.x;
         let layout = Layout::left_to_right(Align::Center);
         ui.scope_builder(UiBuilder::new().max_rect(room).layout(layout), |ui| {
-            let width = room.width() - 2.0 * (ICON_BUTTON + ui.spacing().item_spacing.x);
+            let width = room.width() - 2.0 * (icon_w + ui.spacing().item_spacing.x);
             if artwork.deleted {
                 let response = main_button(ui, "Bring back", width);
                 self.rects.push(("bring back".into(), response.rect));
@@ -985,12 +1101,17 @@ impl GalleryView {
 
     /// A button with a menu of what can be done with an artwork.
     fn options(&mut self, ui: &mut Ui, app: &mut App, artwork: &Artwork, info: &GalleryInfo<'_>) {
+        let look = look(ui);
         let button = icon_button(ui, Icon::More, false, true).on_hover_text("Options");
         self.rects.push(("options".into(), button.rect));
         Popup::menu(&button).show(|ui| {
-            ui.set_min_width(190.0);
+            let menu_w = if look.tablet { 220.0 } else { 190.0 };
+            ui.set_min_width(menu_w);
+            if look.tablet {
+                ui.spacing_mut().item_spacing.y = 2.0;
+            }
             let mut entry = |ui: &mut Ui, name: &str| {
-                let response = ui.add(egui::Button::new(name).min_size(vec2(190.0, 36.0)));
+                let response = ui.add(egui::Button::new(name).min_size(vec2(menu_w, look.entry)));
                 self.rects.push((format!("menu {name}"), response.rect));
                 response.clicked()
             };
@@ -1023,13 +1144,20 @@ impl GalleryView {
             }
             ui.separator();
             ui.label(RichText::new("Move to").color(DIM));
-            if artwork.folder.is_some() && entry(ui, "No folder") {
-                op = Some(GalleryOp::Move(path(), None));
-            }
-            for folder in info.folders {
-                if artwork.folder.as_ref() != Some(folder) && entry(ui, folder) {
-                    op = Some(GalleryOp::Move(path(), Some(folder.clone())));
+            let mut folders = |ui: &mut Ui| {
+                if artwork.folder.is_some() && entry(ui, "No folder") {
+                    op = Some(GalleryOp::Move(path(), None));
                 }
+                for folder in info.folders {
+                    if artwork.folder.as_ref() != Some(folder) && entry(ui, folder) {
+                        op = Some(GalleryOp::Move(path(), Some(folder.clone())));
+                    }
+                }
+            };
+            if look.tablet && (info.folders.len() + usize::from(artwork.folder.is_some())) > 4 {
+                crate::ui::list(ui, "move folders", 240.0, folders);
+            } else {
+                folders(ui);
             }
             if entry(ui, "New folder...") {
                 self.dialog = Some(Dialog::Folder(String::new(), Some(path())));
@@ -1048,6 +1176,7 @@ impl GalleryView {
         let modal = egui::Modal::new(egui::Id::unique("gallery dialog"))
             .frame(crate::ui::surface_frame().inner_margin(20))
             .show(ctx, |ui| {
+                let look = look(ui);
                 ui.set_width(300.0);
                 ui.spacing_mut().item_spacing.y = 10.0;
                 let title = match &dialog {
@@ -1060,7 +1189,7 @@ impl GalleryView {
                     Dialog::Rename(_, name) | Dialog::Folder(name, _) => {
                         let field = egui::TextEdit::singleline(name)
                             .desired_width(f32::INFINITY)
-                            .margin(vec2(10.0, 9.0));
+                            .margin(look.field_margin.unwrap_or(vec2(10.0, 9.0)));
                         let response = ui.add(field);
                         self.rects.push(("name".into(), response.rect));
                         if response.lost_focus() {
@@ -1083,7 +1212,7 @@ impl GalleryView {
                     self.rects.push(("confirm".into(), response.rect));
                     done = (done || response.clicked()) && valid;
                     if ui
-                        .add(egui::Button::new("Cancel").min_size(vec2(90.0, 44.0)))
+                        .add(egui::Button::new("Cancel").min_size(vec2(90.0, look.main)))
                         .clicked()
                     {
                         ui.close();
@@ -1119,7 +1248,7 @@ pub fn main_button(ui: &mut Ui, text: &str, width: f32) -> Response {
     let button = egui::Button::new(text)
         .fill(ACCENT)
         .corner_radius(12)
-        .min_size(vec2(width, 44.0));
+        .min_size(vec2(width, look(ui).main));
     ui.add(button)
 }
 

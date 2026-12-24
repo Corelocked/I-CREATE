@@ -129,6 +129,7 @@ pub extern "system" fn Java_dev_icreate_NativeEngine_nativeCreate<'a>(
     let engine = EngineHandle::spawn(
         instance.clone(),
         EngineConfig {
+            interface: app_shell::Interface::Tablet,
             canvas: app_shell::CanvasSize::new(2048, 2048),
             budget: TileBudget {
                 gpu_tiles,

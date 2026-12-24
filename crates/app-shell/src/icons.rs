@@ -24,6 +24,9 @@ pub enum Icon {
     Star,
     Folder,
     More,
+    Pin,
+    Close,
+    Minus,
 }
 
 /// Draw an icon into the middle of `rect`. The shapes are laid out on a 20 by 20 grid.
@@ -187,5 +190,20 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Up => line(&[(4.5, 12.5), (10.0, 7.0), (15.5, 12.5)]),
         Icon::Down => line(&[(4.5, 7.5), (10.0, 13.0), (15.5, 7.5)]),
+        Icon::Pin => {
+            // Upright pushpin: cap, body, flange, and needle.
+            line(&[(7.0, 3.5), (13.0, 3.5)]);
+            line(&[(8.0, 3.5), (7.5, 9.5)]);
+            line(&[(12.0, 3.5), (12.5, 9.5)]);
+            line(&[(5.5, 11.5), (14.5, 11.5)]);
+            line(&[(7.5, 9.5), (5.5, 11.5)]);
+            line(&[(12.5, 9.5), (14.5, 11.5)]);
+            line(&[(10.0, 11.5), (10.0, 17.5)]);
+        }
+        Icon::Close => {
+            line(&[(5.0, 5.0), (15.0, 15.0)]);
+            line(&[(15.0, 5.0), (5.0, 15.0)]);
+        }
+        Icon::Minus => line(&[(3.5, 10.0), (16.5, 10.0)]),
     }
 }

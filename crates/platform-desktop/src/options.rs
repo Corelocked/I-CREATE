@@ -7,6 +7,7 @@ pub const USAGE: &str = "\
 usage: icreate [options] [file]
 
   --fullscreen           cover the whole display
+  --tablet               the interface for tablets, to try it with a mouse
   --present fifo|mailbox swapchain mode (default: fifo)
   --latency 1|2          frames queued for display (default: 2)
   --bench SECONDS        play a scene, print frame timing, then exit
@@ -17,6 +18,7 @@ usage: icreate [options] [file]
 #[derive(Debug)]
 pub struct Options {
     pub fullscreen: bool,
+    pub tablet: bool,
     pub present: PresentPreference,
     pub latency: u32,
     pub bench: Option<Duration>,
@@ -30,6 +32,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             fullscreen: false,
+            tablet: false,
             present: PresentPreference::Fifo,
             // Depth 1 drops the odd frame even when the CPU needs under 2 ms.
             latency: 2,
@@ -54,6 +57,7 @@ impl Options {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--fullscreen" => options.fullscreen = true,
+                "--tablet" => options.tablet = true,
                 "--present" => {
                     options.present = match args.next()?.as_str() {
                         "fifo" => PresentPreference::Fifo,
@@ -103,9 +107,11 @@ mod tests {
 
     #[test]
     fn parses_and_rejects() {
-        let o = parse("--fullscreen --present mailbox --latency 1 --bench 5 --cycle-surface 20")
-            .unwrap();
-        assert!(o.fullscreen);
+        let o = parse(
+            "--fullscreen --tablet --present mailbox --latency 1 --bench 5 --cycle-surface 20",
+        )
+        .unwrap();
+        assert!(o.fullscreen && o.tablet);
         assert_eq!(o.present, PresentPreference::Mailbox);
         assert_eq!(o.latency, 1);
         assert_eq!((o.bench, o.cycles), (Some(Duration::from_secs(5)), 20));

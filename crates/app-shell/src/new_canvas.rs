@@ -1,4 +1,5 @@
-use crate::ui::{ACCENT, RAISED, TEXT, color32, surface_frame};
+use crate::gallery_view::DIM;
+use crate::ui::{ACCENT, RAISED, TEXT, color32, look, surface_frame, toggle_button};
 use core_engine::{Background, CanvasSize};
 use egui::{
     Align, Align2, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
@@ -284,6 +285,10 @@ impl CanvasForm {
         Some(rect.center())
     }
 
+    pub(crate) fn targets(&self) -> Vec<(String, Rect)> {
+        self.rects.clone()
+    }
+
     fn mark(&mut self, name: impl Into<String>, rect: Rect) {
         self.rects.push((name.into(), rect));
     }
@@ -295,31 +300,42 @@ impl CanvasForm {
             return None;
         }
         let screen = ctx.content_rect();
-        let wide = screen.width() >= 2.0 * COLUMN + 100.0;
         let mut done = false;
         let modal = egui::Modal::new(egui::Id::unique("new canvas"))
             .frame(surface_frame().inner_margin(20))
             .show(ctx, |ui| {
+                let look = look(ui);
+                let col_w = if look.tablet { 340.0 } else { COLUMN };
+                let wide = screen.width() >= 2.0 * col_w + 100.0;
+                if look.tablet {
+                    ui.spacing_mut().button_padding.x = 10.0;
+                }
                 ui.label(RichText::new("New canvas").size(22.0));
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical()
+                let max_h = (screen.height() - 170.0).max(120.0);
+                let scroll = egui::ScrollArea::vertical()
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                    .max_height((screen.height() - 170.0).max(120.0))
+                    .max_height(max_h)
                     .show(ui, |ui| {
                         if wide {
                             ui.horizontal_top(|ui| {
-                                column(ui, |ui| self.choose(ui));
+                                column(ui, col_w, |ui| self.choose(ui, col_w));
                                 ui.add_space(20.0);
-                                column(ui, |ui| self.adjust(ui));
+                                column(ui, col_w, |ui| self.adjust(ui, col_w));
                             });
                         } else {
-                            column(ui, |ui| {
-                                self.adjust(ui);
+                            column(ui, col_w, |ui| {
+                                self.adjust(ui, col_w);
                                 ui.separator();
-                                self.choose(ui);
+                                self.choose(ui, col_w);
                             });
                         }
                     });
+                if scroll.content_size.y > scroll.inner_rect.height() + 1.0
+                    && scroll.inner_rect.height() + 1.0 < max_h
+                {
+                    ui.ctx().request_repaint();
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let valid = self.settings.last.size().is_some();
@@ -328,7 +344,8 @@ impl CanvasForm {
                     });
                     self.mark("create", create.inner.rect);
                     done = create.inner.clicked() && valid;
-                    let cancel = ui.add(egui::Button::new("Cancel").min_size(vec2(90.0, 44.0)));
+                    let cancel =
+                        ui.add(egui::Button::new("Cancel").min_size(vec2(90.0, look.main)));
                     self.mark("cancel new canvas", cancel.rect);
                     if cancel.clicked() {
                         ui.close();
@@ -352,7 +369,8 @@ impl CanvasForm {
     }
 
     /// Ready-made sizes.
-    fn choose(&mut self, ui: &mut Ui) {
+    fn choose(&mut self, ui: &mut Ui, col_w: f32) {
+        let look = look(ui);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (group, name) in [
@@ -362,7 +380,14 @@ impl CanvasForm {
                 (Group::Paper, "Paper"),
                 (Group::Online, "Online"),
             ] {
-                let response = ui.selectable_label(self.group == group, name);
+                let response = if look.tablet {
+                    ui.add(
+                        egui::Button::selectable(self.group == group, name)
+                            .min_size(vec2(48.0, 48.0)),
+                    )
+                } else {
+                    ui.selectable_label(self.group == group, name)
+                };
                 self.mark(name, response.rect);
                 if response.clicked() {
                     self.group = group;
@@ -388,7 +413,7 @@ impl CanvasForm {
             } else {
                 self.settings.last.is_same_size(plan)
             };
-            let (clicked, remove) = self.plan_row(ui, plan, chosen, own);
+            let (clicked, remove) = self.plan_row(ui, col_w, plan, chosen, own);
             if remove {
                 removed = Some(index);
             } else if clicked {
@@ -411,10 +436,18 @@ impl CanvasForm {
     }
 
     /// Returns whether it was chosen, and whether it should go.
-    fn plan_row(&mut self, ui: &mut Ui, plan: &Plan, chosen: bool, own: bool) -> (bool, bool) {
-        let (rect, response) = ui.allocate_exact_size(vec2(COLUMN, ROW), Sense::click());
+    fn plan_row(
+        &mut self,
+        ui: &mut Ui,
+        col_w: f32,
+        plan: &Plan,
+        chosen: bool,
+        own: bool,
+    ) -> (bool, bool) {
+        let row_h = if look(ui).tablet { 48.0 } else { ROW };
+        let (rect, response) = ui.allocate_exact_size(vec2(col_w, row_h), Sense::click());
         self.mark(plan.name.clone(), rect);
-        let cross = Rect::from_min_size(rect.right_top() - vec2(ROW, 0.0), vec2(ROW, ROW));
+        let cross = Rect::from_min_size(rect.right_top() - vec2(row_h, 0.0), vec2(row_h, row_h));
         let remove = own.then(|| ui.interact(cross, response.id.with("remove"), Sense::click()));
         let painter = ui.painter();
         if chosen || response.hovered() {
@@ -426,7 +459,7 @@ impl CanvasForm {
             painter.rect_filled(rect, CornerRadius::same(8), fill);
         }
         // Its shape.
-        let room = Rect::from_min_size(rect.min, vec2(ROW, ROW)).shrink(8.0);
+        let room = Rect::from_min_size(rect.min, vec2(row_h, row_h)).shrink(8.0);
         let [width, height] = plan.sides.map(|side| side.max(1.0) as f32);
         let scale = room.width() / width.max(height);
         let shape = vec2(width, height) * scale;
@@ -465,12 +498,13 @@ impl CanvasForm {
         (response.clicked(), gone)
     }
 
-    fn adjust(&mut self, ui: &mut Ui) {
-        self.preview(ui);
+    fn adjust(&mut self, ui: &mut Ui, col_w: f32) {
+        let look = look(ui);
+        self.preview(ui, col_w);
         let name = egui::TextEdit::singleline(&mut self.name)
             .hint_text("Name, if you have one already")
             .desired_width(f32::INFINITY)
-            .margin(vec2(10.0, 8.0));
+            .margin(look.field_margin.unwrap_or(vec2(10.0, 8.0)));
         let response = ui.add(name);
         self.mark("artwork name", response.rect);
 
@@ -485,6 +519,11 @@ impl CanvasForm {
                 Unit::Centimeters => 3,
                 Unit::Inches => 4,
             };
+            let field_size = if look.tablet {
+                vec2(84.0, 48.0)
+            } else {
+                vec2(78.0, 36.0)
+            };
             let mut marks = Vec::new();
             for (i, (side, name)) in plan.sides.iter_mut().zip(["width", "height"]).enumerate() {
                 if i > 0 {
@@ -498,13 +537,13 @@ impl CanvasForm {
                     .max_decimals(decimals)
                     // Otherwise typing 1000 would start with 16.
                     .update_while_editing(false);
-                let response = ui.add_sized(vec2(78.0, 36.0), field);
+                let response = ui.add_sized(field_size, field);
                 marks.push((name, response.on_hover_text(name).rect));
             }
             let mut unit = plan.unit;
             let menu = egui::ComboBox::from_id_salt("unit")
                 .selected_text(unit.name())
-                .width(84.0)
+                .width(if look.tablet { 96.0 } else { 84.0 })
                 .show_ui(ui, |ui| {
                     for other in Unit::ALL {
                         let response = ui.selectable_value(&mut unit, other, other.name());
@@ -524,12 +563,24 @@ impl CanvasForm {
                     .range(DPI)
                     .suffix(" dpi")
                     .update_while_editing(false);
-                let field = ui.add_sized(vec2(78.0, 32.0), field);
+                let dpi_size = if look.tablet {
+                    vec2(84.0, 48.0)
+                } else {
+                    vec2(78.0, 32.0)
+                };
+                let field = ui.add_sized(dpi_size, field);
                 for usual in [72, 150, 300, 600] {
-                    if ui
-                        .selectable_label(*dpi == usual, usual.to_string())
+                    let clicked = if look.tablet {
+                        ui.add(
+                            egui::Button::selectable(*dpi == usual, usual.to_string())
+                                .min_size(vec2(48.0, 48.0)),
+                        )
                         .clicked()
-                    {
+                    } else {
+                        ui.selectable_label(*dpi == usual, usual.to_string())
+                            .clicked()
+                    };
+                    if clicked {
                         *dpi = usual;
                     }
                 }
@@ -538,9 +589,9 @@ impl CanvasForm {
         }
         ui.horizontal(|ui| {
             let [width, height] = self.settings.last.pixels();
+            let orient_h = if look.tablet { 48.0 } else { 34.0 };
             for (name, on) in [("Upright", height > width), ("Sideways", width > height)] {
-                let button = egui::Button::selectable(on, name).min_size(vec2(92.0, 34.0));
-                let response = ui.add(button);
+                let response = toggle_button(ui, on, name, vec2(92.0, orient_h));
                 self.mark(name, response.rect);
                 if response.clicked() && !on {
                     self.settings.last.sides.swap(0, 1);
@@ -588,11 +639,19 @@ impl CanvasForm {
             self.group = Group::Own;
             self.changed = true;
         }
+        if look.tablet {
+            ui.label(
+                RichText::new("They will be under \"Mine\".")
+                    .size(13.0)
+                    .color(DIM),
+            );
+        }
     }
 
     /// What it will look like.
-    fn preview(&self, ui: &mut Ui) {
-        let (room, _) = ui.allocate_exact_size(vec2(COLUMN, 120.0), Sense::hover());
+    fn preview(&self, ui: &mut Ui, col_w: f32) {
+        let h = if look(ui).tablet { 96.0 } else { 120.0 };
+        let (room, _) = ui.allocate_exact_size(vec2(col_w, h), Sense::hover());
         let plan = &self.settings.last;
         let [width, height] = plan.pixels().map(|side| side.max(1) as f32);
         let scale = (room.width() / width).min(room.height() / height);
@@ -620,8 +679,10 @@ impl CanvasForm {
     }
 
     fn background(&mut self, ui: &mut Ui) {
+        let look = look(ui);
         ui.label("Paper colour");
-        ui.horizontal(|ui| {
+        let cell = if look.tablet { 48.0 } else { 32.0 };
+        let draw_row = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for (name, color) in [
                 ("White", [255, 255, 255]),
@@ -631,7 +692,7 @@ impl CanvasForm {
             ] {
                 let plan = &self.settings.last;
                 let chosen = !plan.transparent && plan.color == color;
-                let (rect, response) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                let (rect, response) = ui.allocate_exact_size(vec2(cell, cell), Sense::click());
                 let line = if chosen {
                     Stroke::new(2.5, ACCENT)
                 } else {
@@ -649,27 +710,42 @@ impl CanvasForm {
                     (self.settings.last.color, self.settings.last.transparent) = (color, false);
                 }
             }
-            ui.label("or");
+            if !look.tablet {
+                ui.label("or");
+            }
             let mut color = self.settings.last.color;
+            if look.tablet {
+                ui.spacing_mut().interact_size = vec2(48.0, 48.0);
+            }
             let any = ui.color_edit_button_srgb(&mut color);
             self.mark("any colour", any.rect);
             any.on_hover_text("Any colour");
             if color != self.settings.last.color {
                 (self.settings.last.color, self.settings.last.transparent) = (color, false);
             }
-            let none = ui.selectable_label(self.settings.last.transparent, "None");
+            let none_size = if look.tablet {
+                vec2(48.0, 48.0)
+            } else {
+                egui::Vec2::ZERO
+            };
+            let none = toggle_button(ui, self.settings.last.transparent, "None", none_size);
             self.mark("no paper", none.rect);
             if none.on_hover_text("See-through").clicked() {
                 self.settings.last.transparent = !self.settings.last.transparent;
             }
-        });
+        };
+        if look.tablet {
+            ui.horizontal_wrapped(draw_row);
+        } else {
+            ui.horizontal(draw_row);
+        }
     }
 }
 
-fn column(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+fn column(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
     let layout = Layout::top_down(Align::LEFT);
-    ui.allocate_ui_with_layout(vec2(COLUMN, 0.0), layout, |ui| {
-        ui.set_width(COLUMN);
+    ui.allocate_ui_with_layout(vec2(width, 0.0), layout, |ui| {
+        ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 10.0;
         content(ui);
     });

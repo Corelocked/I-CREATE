@@ -5,10 +5,11 @@ use core_engine::{
     ViewTransform,
 };
 use glam::Vec2;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// A palm often lands just before the pen comes into range or just after it leaves.
-const PALM_GUARD: Duration = Duration::from_millis(300);
+pub(crate) const PALM_GUARD: Duration = Duration::from_millis(300);
 /// All fingers of a tap must be up again within this time.
 const TAP_TIME: Duration = Duration::from_millis(300);
 /// A second finger this soon after the first means a gesture, not a stroke.
@@ -117,6 +118,16 @@ pub enum ToolMode {
     Pick,
 }
 
+/// Whether single fingers paint on the canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FingerPaint {
+    /// Fingers paint until a pen has been seen in this run.
+    #[default]
+    UntilPen,
+    Always,
+    Never,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PenStatus {
     pub last_seen: Option<Duration>,
@@ -167,6 +178,9 @@ pub struct App {
     pub layer_visible: bool,
     pub pen: PenStatus,
     pub shelf: Shelf,
+    pub finger_paint: FingerPaint,
+    /// Pixels left clear around the fitted canvas: left, top, right, bottom.
+    pub fit_inset: [f32; 4],
     eraser: Brush,
     erasing: bool,
     color: Hsv,
@@ -185,6 +199,8 @@ pub struct App {
     touch: Option<TouchGesture>,
     navigation: Option<Navigation>,
     drawing: Option<Drawing>,
+    /// Something was painted since the last check.
+    painted: bool,
     ops: Vec<CanvasOp>,
     /// Keep fitting the canvas on resize until the user moves the view.
     auto_fit: bool,
@@ -202,6 +218,8 @@ impl App {
             layer_visible: true,
             pen: PenStatus::default(),
             shelf: Shelf::default(),
+            finger_paint: FingerPaint::default(),
+            fit_inset: [0.0; 4],
             eraser: Brush::eraser(),
             erasing: false,
             color: Hsv {
@@ -221,6 +239,7 @@ impl App {
             touch: None,
             navigation: None,
             drawing: None,
+            painted: false,
             ops: Vec::new(),
             auto_fit: true,
         }
@@ -236,12 +255,33 @@ impl App {
 
     pub fn set_viewport(&mut self, size: Vec2, pixels_per_point: f32) {
         if self.auto_fit {
-            self.view = ViewTransform::fit(self.canvas, size);
+            self.view = self.fitted(size);
         } else {
             self.view.pan += (size - self.viewport) * 0.5;
         }
         self.viewport = size;
         self.pixels_per_point = pixels_per_point;
+    }
+
+    /// Update the clear margins around the fitted canvas. Refits if the user has not moved it.
+    pub fn set_fit_inset(&mut self, inset: [f32; 4]) {
+        if self.fit_inset != inset {
+            self.fit_inset = inset;
+            if self.auto_fit {
+                self.view = self.fitted(self.viewport);
+            }
+        }
+    }
+
+    fn fitted(&self, viewport: Vec2) -> ViewTransform {
+        let [left, top, right, bottom] = self.fit_inset;
+        if self.fit_inset == [0.0; 4] {
+            return ViewTransform::fit(self.canvas, viewport);
+        }
+        let room = (viewport - Vec2::new(left + right, top + bottom)).max(Vec2::ONE);
+        let mut view = ViewTransform::fit(self.canvas, room);
+        view.pan += Vec2::new(left, top);
+        view
     }
 
     pub fn active_brush(&self) -> &Brush {
@@ -342,6 +382,11 @@ impl App {
         self.drawing.is_some()
     }
 
+    /// Whether a stroke started or finished since the last call.
+    pub fn take_painted(&mut self) -> bool {
+        std::mem::take(&mut self.painted)
+    }
+
     /// Canvas work since the last call.
     pub fn take_ops(&mut self) -> Vec<CanvasOp> {
         std::mem::take(&mut self.ops)
@@ -415,7 +460,7 @@ impl App {
         match action {
             Action::FitView => {
                 self.auto_fit = true;
-                self.view = ViewTransform::fit(self.canvas, self.viewport);
+                self.view = self.fitted(self.viewport);
             }
             Action::ActualSize => self.navigate(center, Vec2::ZERO, 1.0 / self.view.zoom, 0.0),
             Action::ResetRotation => self.navigate(center, Vec2::ZERO, 1.0, -self.view.rotation),
@@ -608,8 +653,12 @@ impl App {
             moved: false,
         });
         touch.most_fingers = touch.most_fingers.max(count);
-        // Once there is a pen, fingers only navigate.
-        if touch.most_fingers == 1 && self.pen.last_seen.is_none() {
+        let finger_paints = match self.finger_paint {
+            FingerPaint::UntilPen => self.pen.last_seen.is_none(),
+            FingerPaint::Always => true,
+            FingerPaint::Never => false,
+        };
+        if touch.most_fingers == 1 && finger_paints {
             redraw |= self.draw(s);
         }
         redraw
@@ -681,6 +730,9 @@ impl App {
                 self.notice = Some("This layer is hidden");
                 return true;
             }
+            if s.tool != Tool::Finger {
+                self.painted = true;
+            }
             let erase = self.erasing || s.tool == Tool::Eraser;
             let brush = if erase {
                 self.eraser.clone()
@@ -749,6 +801,7 @@ impl App {
 
     fn end_stroke(&mut self) {
         if let Some(drawing) = self.drawing.take() {
+            self.painted = true;
             let mut dabs = Vec::new();
             drawing.stroke.finish(&mut dabs);
             if !dabs.is_empty() {
@@ -1058,5 +1111,48 @@ mod tests {
             app.handle(InputEvent::Action(Action::BiggerBrush));
         }
         assert_eq!(app.active_brush().size, Brush::MAX_SIZE);
+    }
+
+    #[test]
+    fn finger_paint_settings_and_take_painted() {
+        let mut app = app();
+        // UntilPen: finger draws before pen, stops after pen.
+        assert_eq!(app.finger_paint, FingerPaint::UntilPen);
+        app.handle(touch(1, Phase::Down, 300.0, 500.0, 0));
+        assert!(!app.take_painted(), "finger Down waits for stroke end");
+        app.handle(touch(1, Phase::Cancel, 300.0, 500.0, 10));
+        assert!(!app.take_painted(), "cancelled stroke never painted");
+
+        app.handle(touch(1, Phase::Down, 300.0, 500.0, 20));
+        app.handle(touch(1, Phase::Up, 300.0, 500.0, 30));
+        assert!(app.take_painted(), "completed finger dot painted");
+        assert!(!app.take_painted());
+
+        // Pen sets painted on Down immediately.
+        app.handle(sample(Tool::Pen, 9, Phase::Down, 400.0, 400.0, 100));
+        assert!(app.take_painted());
+        app.handle(sample(Tool::Pen, 9, Phase::Up, 410.0, 400.0, 110));
+        assert!(app.take_painted());
+        app.take_ops();
+
+        // After pen was seen, UntilPen ignores single finger.
+        app.handle(touch(2, Phase::Down, 300.0, 500.0, 600));
+        app.handle(touch(2, Phase::Up, 300.0, 500.0, 620));
+        assert!(ops(&mut app).is_empty());
+
+        // Always allows finger even after pen was seen.
+        app.finger_paint = FingerPaint::Always;
+        app.handle(touch(3, Phase::Down, 300.0, 500.0, 700));
+        app.handle(touch(3, Phase::Up, 300.0, 500.0, 720));
+        assert_eq!(ops(&mut app), ["begin", "end"]);
+        assert!(app.take_painted());
+
+        // Never blocks finger even before any pen was seen.
+        let mut fresh = self::app();
+        fresh.finger_paint = FingerPaint::Never;
+        fresh.handle(touch(1, Phase::Down, 300.0, 500.0, 0));
+        fresh.handle(touch(1, Phase::Up, 300.0, 500.0, 20));
+        assert!(ops(&mut fresh).is_empty());
+        assert!(!fresh.take_painted());
     }
 }
