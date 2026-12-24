@@ -1,10 +1,12 @@
-use crate::{FileRequest, Shelf};
+use crate::tools::{Grip, shape_dabs, striped};
+use crate::{FileRequest, Placement, SelectionOp, Shelf, ToolMode};
 use brush_engine::{Brush, Dab, Paint, Stroke, StrokePoint, predict};
 use core_engine::{
-    Background, CanvasSize, Hsv, InputSample, Layer, LayerId, Phase, PointerButton, Tool,
+    Background, CanvasSize, Combine, Hsv, InputSample, Layer, LayerId, Phase, PointerButton, Tool,
     ViewTransform,
 };
-use glam::Vec2;
+use glam::{Affine2, Vec2};
+use gpu_renderer::Mark;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -17,6 +19,12 @@ const GESTURE_GRACE: Duration = Duration::from_millis(250);
 /// Movement, in points, before fingers count as dragging rather than tapping.
 const SLOP: f32 = 10.0;
 const RECENT_COLORS: usize = 14;
+/// Points on the outline of a selection are at least this far apart, in pixels of the screen.
+const LASSO_STEP: f32 = 2.0;
+/// Selecting less than this, in points, was a tap.
+const LEAST_SELECTION: f32 = 5.0;
+/// Width of the lines around selections, in points.
+const OUTLINE: f32 = 1.5;
 
 #[derive(Clone, Copy, Debug)]
 pub enum InputEvent {
@@ -78,6 +86,14 @@ pub enum Action {
     Export,
     BiggerBrush,
     SmallerBrush,
+    UseTool(ToolMode),
+    Selection(SelectionOp),
+    /// See the canvas as in a mirror, without changing it.
+    MirrorView,
+    /// Put down what is being moved.
+    Confirm,
+    /// Put it back to where it was.
+    Abandon,
 }
 
 /// Work for the canvas, in order.
@@ -92,6 +108,32 @@ pub enum CanvasOp {
     /// Read the colour at a canvas position and pass it to [`App::set_rgb`].
     Pick(Vec2),
     Layer(LayerOp),
+    /// What is inside a line that ends where it began.
+    Select {
+        around: Vec<Vec2>,
+        how: Combine,
+    },
+    /// The area of one colour around a position.
+    SelectColor {
+        at: Vec2,
+        tolerance: f32,
+        how: Combine,
+    },
+    FillColor {
+        at: Vec2,
+        tolerance: f32,
+        paint: Paint,
+    },
+    /// Fill all that is selected.
+    FillSelected(Paint),
+    /// Anything but filling.
+    Selection(SelectionOp),
+    /// Pick up paint to move it, and pass where it is to [`App::lifted`].
+    Lift,
+    /// Put it down where it is now.
+    Place,
+    /// Put it back to where it was.
+    PutBack,
 }
 
 /// Changes to the layers. Those without an id are about the active one.
@@ -107,15 +149,12 @@ pub enum LayerOp {
     /// Replace the settings of the layer with the same id.
     Update(Layer),
     Background(Background),
+    /// Mirror the whole canvas, left to right or upside down.
+    Flip {
+        vertical: bool,
+    },
     /// The changes since the last one of these are a single undo step.
     Commit,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolMode {
-    Paint,
-    Erase,
-    Pick,
 }
 
 /// Whether single fingers paint on the canvas.
@@ -161,9 +200,33 @@ struct Drawing {
     pointer_id: u64,
     tool: Tool,
     started: Duration,
-    stroke: Stroke,
+    work: Work,
     /// Recent samples, for prediction.
     recent: Vec<StrokePoint>,
+}
+
+/// What a pointer on the canvas is doing. Positions are on the canvas.
+enum Work {
+    Stroke(Stroke),
+    Shape {
+        tool: ToolMode,
+        brush: Brush,
+        seed: u64,
+        from: Vec2,
+        to: Vec2,
+    },
+    Lasso(Vec<Vec2>),
+    Box {
+        from: Vec2,
+        to: Vec2,
+    },
+    /// Filling, or selecting a colour, once it is up again.
+    Tap(ToolMode, Vec2),
+    Move {
+        grip: Grip,
+        from: Vec2,
+        start: Placement,
+    },
 }
 
 /// Application state. Owns no GPU or platform resources.
@@ -181,8 +244,18 @@ pub struct App {
     pub finger_paint: FingerPaint,
     /// Pixels left clear around the fitted canvas: left, top, right, bottom.
     pub fit_inset: [f32; 4],
-    eraser: Brush,
-    erasing: bool,
+    /// Smooths out a shaky hand with every brush, 0..=1. Brushes can have more of their own.
+    pub stabilizer: f32,
+    /// How a new selection changes the one before.
+    pub combine: Combine,
+    /// How different a colour may be to count as the same, 0..=1.
+    pub tolerance: f32,
+    /// Whether anything is selected.
+    pub has_selection: bool,
+    /// Never `Pick`.
+    tool: ToolMode,
+    /// Paint that was picked up.
+    moving: Option<Placement>,
     color: Hsv,
     /// Newest first.
     recent_colors: Vec<[f32; 3]>,
@@ -220,8 +293,12 @@ impl App {
             shelf: Shelf::default(),
             finger_paint: FingerPaint::default(),
             fit_inset: [0.0; 4],
-            eraser: Brush::eraser(),
-            erasing: false,
+            stabilizer: 0.0,
+            combine: Combine::Replace,
+            tolerance: 0.1,
+            has_selection: false,
+            tool: ToolMode::Paint,
+            moving: None,
             color: Hsv {
                 h: 0.64,
                 s: 0.44,
@@ -275,26 +352,26 @@ impl App {
 
     fn fitted(&self, viewport: Vec2) -> ViewTransform {
         let [left, top, right, bottom] = self.fit_inset;
-        if self.fit_inset == [0.0; 4] {
-            return ViewTransform::fit(self.canvas, viewport);
-        }
         let room = (viewport - Vec2::new(left + right, top + bottom)).max(Vec2::ONE);
         let mut view = ViewTransform::fit(self.canvas, room);
+        if self.view.mirrored {
+            view.mirror(room);
+        }
         view.pan += Vec2::new(left, top);
         view
     }
 
     pub fn active_brush(&self) -> &Brush {
-        if self.erasing {
-            &self.eraser
+        if self.tool == ToolMode::Erase {
+            &self.shelf.eraser
         } else {
             self.shelf.brush()
         }
     }
 
     pub fn active_brush_mut(&mut self) -> &mut Brush {
-        if self.erasing {
-            &mut self.eraser
+        if self.tool == ToolMode::Erase {
+            &mut self.shelf.eraser
         } else {
             self.shelf.brush_mut()
         }
@@ -308,17 +385,98 @@ impl App {
     pub fn mode(&self) -> ToolMode {
         if self.picking || self.holding_picker {
             ToolMode::Pick
-        } else if self.erasing {
-            ToolMode::Erase
         } else {
-            ToolMode::Paint
+            self.tool
         }
     }
 
     pub fn set_mode(&mut self, mode: ToolMode) {
         self.picking = mode == ToolMode::Pick;
-        if !self.picking {
-            self.erasing = mode == ToolMode::Erase;
+        if self.picking || self.tool == mode {
+            return;
+        }
+        if mode == ToolMode::Move && !self.layer_visible {
+            self.notice = Some("This layer is hidden");
+            return;
+        }
+        self.place();
+        self.tool = mode;
+        if mode == ToolMode::Move {
+            self.ops.push(CanvasOp::Lift);
+        }
+    }
+
+    /// The answer to [`CanvasOp::Lift`]: the box around the paint, or why there is none.
+    pub fn lifted(&mut self, result: Result<[Vec2; 2], &'static str>) {
+        match result {
+            Ok(bounds) => self.moving = Some(Placement::new(bounds)),
+            Err(notice) => {
+                self.notice = Some(notice);
+                self.put_down();
+            }
+        }
+    }
+
+    /// Finish moving, and go on painting.
+    pub fn place(&mut self) {
+        if self.tool == ToolMode::Move {
+            self.put_down();
+            self.ops.push(CanvasOp::Place);
+        }
+    }
+
+    /// Take the move back.
+    pub fn put_back(&mut self) {
+        if self.tool == ToolMode::Move {
+            self.put_down();
+            self.ops.push(CanvasOp::PutBack);
+        }
+    }
+
+    /// Nothing is being moved any more.
+    pub(crate) fn put_down(&mut self) {
+        self.drawing
+            .take_if(|d| matches!(d.work, Work::Move { .. }));
+        self.moving = None;
+        if self.tool == ToolMode::Move {
+            self.tool = ToolMode::Paint;
+        }
+    }
+
+    pub fn moving(&self) -> Option<&Placement> {
+        self.moving.as_ref()
+    }
+
+    pub fn moving_mut(&mut self) -> Option<&mut Placement> {
+        self.moving.as_mut()
+    }
+
+    /// From where the paint was to where it is.
+    pub(crate) fn change(&self) -> Option<Affine2> {
+        self.moving.as_ref().map(Placement::change)
+    }
+
+    /// Of the edge of the selection, in pixels.
+    pub(crate) fn outline_width(&self) -> f32 {
+        OUTLINE * self.pixels_per_point
+    }
+
+    /// What the tools show on top of the canvas.
+    pub fn marks(&self) -> Vec<Mark> {
+        let width = self.outline_width();
+        match self.drawing.as_ref().map(|d| &d.work) {
+            Some(Work::Lasso(points)) => {
+                let mut points = points.clone();
+                points.push(points[0]);
+                striped(&points, width)
+            }
+            Some(&Work::Box { from, to }) => {
+                let (a, b) = (Vec2::new(to.x, from.y), Vec2::new(from.x, to.y));
+                striped(&[from, a, to, b, from], width)
+            }
+            _ => self.moving.as_ref().map_or_else(Vec::new, |moving| {
+                moving.marks(&self.view, self.pixels_per_point)
+            }),
         }
     }
 
@@ -354,6 +512,7 @@ impl App {
     pub fn set_canvas(&mut self, size: CanvasSize) {
         self.release_pointers();
         self.ops.clear();
+        self.put_down();
         self.canvas = size;
         self.act(Action::FitView);
     }
@@ -374,6 +533,7 @@ impl App {
     /// Ignored during a stroke, like undo.
     pub fn layer(&mut self, op: LayerOp) {
         if self.drawing.is_none() {
+            self.place();
             self.ops.push(CanvasOp::Layer(op));
         }
     }
@@ -397,11 +557,23 @@ impl App {
     pub fn tail(&self, ahead: Duration) -> Vec<Dab> {
         let mut dabs = Vec::new();
         if let Some(drawing) = &self.drawing {
-            let mut stroke = drawing.stroke.clone();
-            if let Some(point) = predict(&drawing.recent, ahead.as_secs_f64()) {
-                stroke.push(point, &mut dabs);
+            match &drawing.work {
+                Work::Stroke(stroke) => {
+                    let mut stroke = stroke.clone();
+                    if let Some(point) = predict(&drawing.recent, ahead.as_secs_f64()) {
+                        stroke.push(point, &mut dabs);
+                    }
+                    stroke.finish(&mut dabs);
+                }
+                Work::Shape {
+                    tool,
+                    brush,
+                    seed,
+                    from,
+                    to,
+                } if from != to => dabs = shape_dabs(*tool, brush, *seed, *from, *to),
+                _ => {}
             }
-            stroke.finish(&mut dabs);
         }
         dabs
     }
@@ -467,6 +639,9 @@ impl App {
             Action::ToggleStats => self.show_stats = !self.show_stats,
             Action::ToggleUi => self.show_ui = !self.show_ui,
             // Undoing under a moving pen would only confuse.
+            Action::Undo if self.drawing.is_none() && self.tool == ToolMode::Move => {
+                self.put_back();
+            }
             Action::Undo if self.drawing.is_none() => self.ops.push(CanvasOp::Undo),
             Action::Redo if self.drawing.is_none() => self.ops.push(CanvasOp::Redo),
             Action::Undo | Action::Redo => {}
@@ -485,6 +660,44 @@ impl App {
             Action::Export => self.file(FileRequest::Export),
             Action::BiggerBrush => self.scale_brush(1.15),
             Action::SmallerBrush => self.scale_brush(1.0 / 1.15),
+            Action::UseTool(tool) => self.set_mode(tool),
+            Action::Selection(op) => self.selection(op),
+            Action::MirrorView => self.view.mirror(self.viewport),
+            Action::Confirm => self.place(),
+            Action::Abandon => self.put_back(),
+        }
+    }
+
+    /// Ignored during a stroke, like undo.
+    pub fn selection(&mut self, op: SelectionOp) {
+        if self.drawing.is_some() || !(self.has_selection || op == SelectionOp::All) {
+            return;
+        }
+        self.place();
+        let changes_paint = matches!(
+            op,
+            SelectionOp::Fill | SelectionOp::Erase | SelectionOp::Cut
+        );
+        if changes_paint && !self.layer_visible {
+            self.notice = Some("This layer is hidden");
+            return;
+        }
+        if op == SelectionOp::Fill {
+            self.remember_color();
+            let paint = self.plain_paint();
+            self.ops.push(CanvasOp::FillSelected(paint));
+        } else {
+            self.ops.push(CanvasOp::Selection(op));
+        }
+    }
+
+    /// The colour, as strong as the brush paints.
+    fn plain_paint(&self) -> Paint {
+        Paint {
+            color: self.color(),
+            opacity: self.shelf.brush().opacity,
+            erase: false,
+            tip: None,
         }
     }
 
@@ -719,41 +932,62 @@ impl App {
             pos: self.view.to_canvas(s.pos),
             pressure: s.pressure,
             tilt: s.tilt,
-            azimuth: s.azimuth - self.view.rotation,
+            azimuth: self.view.canvas_angle(s.azimuth),
             time: s.timestamp.as_secs_f64(),
         };
         if s.phase == Phase::Down {
             if self.drawing.is_some() {
                 return false;
             }
-            if !self.layer_visible {
+            let tool = if s.tool == Tool::Eraser {
+                // Not what the move was for.
+                self.place();
+                ToolMode::Erase
+            } else {
+                self.tool
+            };
+            if !self.layer_visible && !tool.selects() {
                 self.notice = Some("This layer is hidden");
                 return true;
             }
+            // Any number will do, as long as no two strokes scatter alike.
+            let seed = s.timestamp.as_nanos() as u64;
+            let (from, to) = (point.pos, point.pos);
+            let work = match tool {
+                ToolMode::Lasso => Work::Lasso(vec![from]),
+                ToolMode::Box => Work::Box { from, to },
+                ToolMode::Wand | ToolMode::Fill => Work::Tap(tool, from),
+                ToolMode::Move => {
+                    // Not picked up yet.
+                    let Some(start) = self.moving else {
+                        return true;
+                    };
+                    let grip = start.grip(&self.view, s.pos, self.pixels_per_point);
+                    Work::Move { grip, from, start }
+                }
+                ToolMode::Line | ToolMode::Rectangle | ToolMode::Ellipse => {
+                    let brush = self.begin(false);
+                    Work::Shape {
+                        tool,
+                        brush,
+                        seed,
+                        from,
+                        to,
+                    }
+                }
+                ToolMode::Paint | ToolMode::Erase | ToolMode::Pick => {
+                    let brush = self.begin(tool == ToolMode::Erase);
+                    Work::Stroke(Stroke::new(brush, seed))
+                }
+            };
             if s.tool != Tool::Finger {
                 self.painted = true;
             }
-            let erase = self.erasing || s.tool == Tool::Eraser;
-            let brush = if erase {
-                self.eraser.clone()
-            } else {
-                self.active_brush().clone()
-            };
-            if !erase {
-                self.remember_color();
-            }
-            self.ops.push(CanvasOp::Begin(Paint {
-                color: self.color(),
-                opacity: brush.opacity,
-                erase,
-                tip: brush.tip.clone(),
-            }));
             self.drawing = Some(Drawing {
                 pointer_id: s.pointer_id,
                 tool: s.tool,
                 started: s.timestamp,
-                // Any number will do, as long as no two strokes scatter alike.
-                stroke: Stroke::new(brush, s.timestamp.as_nanos() as u64),
+                work,
                 recent: Vec::new(),
             });
             self.extend_stroke(point);
@@ -776,12 +1010,70 @@ impl App {
                     .and_then(|d| d.recent.last())
                     .map_or(point.pressure, |last| last.pressure);
                 self.extend_stroke(StrokePoint { pressure, ..point });
+                self.tap();
                 self.end_stroke();
             }
             Phase::Cancel => self.cancel_stroke(),
             Phase::Down | Phase::Hover => return false,
         }
         true
+    }
+
+    /// Start a stroke or a shape on the canvas. Returns the brush for it.
+    fn begin(&mut self, erase: bool) -> Brush {
+        let mut brush = if erase {
+            self.shelf.eraser.clone()
+        } else {
+            self.shelf.brush().clone()
+        };
+        brush.stabilizer = brush.stabilizer.max(self.stabilizer);
+        if !erase {
+            self.remember_color();
+        }
+        self.ops.push(CanvasOp::Begin(Paint {
+            color: self.color(),
+            opacity: brush.opacity,
+            erase,
+            tip: brush.tip.clone(),
+        }));
+        brush
+    }
+
+    /// Fill, or select a colour, where the pointer was lifted.
+    fn tap(&mut self) {
+        let Some(&Work::Tap(tool, at)) = self.drawing.as_ref().map(|d| &d.work) else {
+            return;
+        };
+        let tolerance = self.tolerance;
+        if tool == ToolMode::Fill {
+            self.remember_color();
+            let paint = self.plain_paint();
+            self.ops.push(CanvasOp::FillColor {
+                at,
+                tolerance,
+                paint,
+            });
+        } else {
+            self.ops.push(CanvasOp::SelectColor {
+                at,
+                tolerance,
+                how: self.combine,
+            });
+        }
+    }
+
+    /// `around` is a line on the canvas.
+    fn select(&mut self, around: Vec<Vec2>) {
+        let lo = around.iter().copied().reduce(Vec2::min).unwrap_or_default();
+        let hi = around.iter().copied().reduce(Vec2::max).unwrap_or_default();
+        let least = LEAST_SELECTION * self.pixels_per_point / self.view.zoom;
+        if (hi - lo).max_element() >= least {
+            let how = self.combine;
+            self.ops.push(CanvasOp::Select { around, how });
+        } else if self.combine == Combine::Replace && self.has_selection {
+            // A tap somewhere else.
+            self.ops.push(CanvasOp::Selection(SelectionOp::Nothing));
+        }
     }
 
     fn extend_stroke(&mut self, point: StrokePoint) {
@@ -792,10 +1084,24 @@ impl App {
             drawing.recent.drain(..32);
         }
         drawing.recent.push(point);
-        let mut dabs = Vec::new();
-        drawing.stroke.push(point, &mut dabs);
-        if !dabs.is_empty() {
-            self.ops.push(CanvasOp::Dabs(dabs));
+        match &mut drawing.work {
+            Work::Stroke(stroke) => {
+                let mut dabs = Vec::new();
+                stroke.push(point, &mut dabs);
+                if !dabs.is_empty() {
+                    self.ops.push(CanvasOp::Dabs(dabs));
+                }
+            }
+            Work::Lasso(points) => {
+                let last = points.last().expect("it starts with one");
+                if last.distance(point.pos) * self.view.zoom >= LASSO_STEP {
+                    points.push(point.pos);
+                }
+            }
+            Work::Shape { to, .. } | Work::Box { to, .. } | Work::Tap(_, to) => *to = point.pos,
+            Work::Move { grip, from, start } => {
+                self.moving = Some(start.dragged(*grip, *from, point.pos));
+            }
         }
     }
 
@@ -803,7 +1109,26 @@ impl App {
         if let Some(drawing) = self.drawing.take() {
             self.painted = true;
             let mut dabs = Vec::new();
-            drawing.stroke.finish(&mut dabs);
+            match drawing.work {
+                Work::Stroke(stroke) => stroke.finish(&mut dabs),
+                Work::Shape { from, to, .. } if from == to => {
+                    self.ops.push(CanvasOp::Cancel);
+                    return;
+                }
+                Work::Shape {
+                    tool,
+                    brush,
+                    seed,
+                    from,
+                    to,
+                } => dabs = shape_dabs(tool, &brush, seed, from, to),
+                Work::Lasso(points) => return self.select(points),
+                Work::Box { from, to } => {
+                    let (a, b) = (Vec2::new(to.x, from.y), Vec2::new(from.x, to.y));
+                    return self.select(vec![from, a, to, b]);
+                }
+                Work::Tap(..) | Work::Move { .. } => return,
+            }
             if !dabs.is_empty() {
                 self.ops.push(CanvasOp::Dabs(dabs));
             }
@@ -812,8 +1137,10 @@ impl App {
     }
 
     fn cancel_stroke(&mut self) {
-        if self.drawing.take().is_some() {
-            self.ops.push(CanvasOp::Cancel);
+        match self.drawing.take().map(|d| d.work) {
+            Some(Work::Stroke(_) | Work::Shape { .. }) => self.ops.push(CanvasOp::Cancel),
+            Some(Work::Move { start, .. }) => self.moving = Some(start),
+            _ => {}
         }
     }
 }
@@ -866,6 +1193,14 @@ mod tests {
                 CanvasOp::Redo => Some("redo"),
                 CanvasOp::Pick(_) => Some("pick"),
                 CanvasOp::Layer(_) => Some("layer"),
+                CanvasOp::Select { .. } => Some("select"),
+                CanvasOp::SelectColor { .. } => Some("select colour"),
+                CanvasOp::FillColor { .. } => Some("fill"),
+                CanvasOp::FillSelected(_) => Some("fill selected"),
+                CanvasOp::Selection(_) => Some("selection"),
+                CanvasOp::Lift => Some("lift"),
+                CanvasOp::Place => Some("place"),
+                CanvasOp::PutBack => Some("put back"),
             })
             .collect()
     }
@@ -1016,6 +1351,135 @@ mod tests {
         assert_eq!(picked(&mut app), Vec2::new(600.0, 400.0));
         app.handle(sample(Tool::Pen, 9, Phase::Up, 600.0, 400.0, 150));
         assert_eq!(app.mode(), ToolMode::Paint);
+    }
+
+    /// Press, move and lift with the pen.
+    fn drag(app: &mut App, points: &[(f32, f32)]) {
+        let last = points.len() - 1;
+        for (i, &(x, y)) in points.iter().enumerate() {
+            let ms = 1000 + 10 * i as u64;
+            let phase = if i == 0 { Phase::Down } else { Phase::Move };
+            app.handle(sample(Tool::Pen, 9, phase, x, y, ms));
+            if i == last {
+                app.handle(sample(Tool::Pen, 9, Phase::Up, x, y, ms + 5));
+            }
+        }
+    }
+
+    #[test]
+    fn a_lasso_selects_and_a_tap_deselects() {
+        let mut app = app();
+        app.set_mode(ToolMode::Lasso);
+        app.handle(sample(Tool::Pen, 9, Phase::Down, 500.0, 300.0, 0));
+        app.handle(sample(Tool::Pen, 9, Phase::Move, 600.0, 400.0, 10));
+        assert_eq!(app.marks().len(), 2, "there and back");
+        app.handle(sample(Tool::Pen, 9, Phase::Cancel, 600.0, 400.0, 20));
+        assert!(ops(&mut app).is_empty() && app.marks().is_empty());
+
+        app.combine = Combine::Add;
+        let path = [(500.0, 300.0), (700.0, 300.0), (700.0, 500.0)];
+        drag(&mut app, &path);
+        match app.take_ops().as_slice() {
+            [CanvasOp::Select { around, how }] => {
+                assert_eq!(*how, Combine::Add);
+                let on_screen: Vec<_> = around.iter().map(|p| app.view.to_screen(*p)).collect();
+                assert_eq!(on_screen.len(), 3);
+                assert!(on_screen[1].distance(Vec2::new(700.0, 300.0)) < 0.1);
+            }
+            other => panic!("{other:?}"),
+        }
+        app.has_selection = true;
+        drag(&mut app, &[(500.0, 300.0), (501.0, 300.0)]);
+        assert!(ops(&mut app).is_empty(), "nothing to add");
+        app.combine = Combine::Replace;
+        app.set_mode(ToolMode::Box);
+        drag(&mut app, &[(500.0, 300.0), (501.0, 300.0)]);
+        let nothing = CanvasOp::Selection(SelectionOp::Nothing);
+        assert_eq!(app.take_ops(), [nothing]);
+        // It can be painted inside of it after that.
+        app.set_mode(ToolMode::Paint);
+        assert!(ops(&mut app).is_empty());
+    }
+
+    #[test]
+    fn a_pinch_does_not_fill() {
+        let mut app = app();
+        app.set_mode(ToolMode::Fill);
+        app.handle(touch(1, Phase::Down, 600.0, 500.0, 0));
+        app.handle(touch(2, Phase::Down, 900.0, 500.0, 10));
+        app.handle(touch(2, Phase::Up, 900.0, 500.0, 500));
+        app.handle(touch(1, Phase::Up, 600.0, 500.0, 510));
+        assert!(ops(&mut app).is_empty());
+        app.handle(touch(1, Phase::Down, 600.0, 500.0, 1000));
+        app.handle(touch(1, Phase::Up, 600.0, 500.0, 1100));
+        assert_eq!(ops(&mut app), ["fill"]);
+    }
+
+    #[test]
+    fn moving_ends_with_the_next_tool_or_is_taken_back() {
+        let mut app = app();
+        app.set_mode(ToolMode::Move);
+        assert_eq!(ops(&mut app), ["lift"]);
+        app.lifted(Ok([Vec2::splat(1000.0), Vec2::splat(3000.0)]));
+        let middle = app.view.to_screen(Vec2::splat(2000.0));
+        let zoom = app.view.zoom;
+        let drag_right = |app: &mut App| {
+            drag(
+                app,
+                &[(middle.x, middle.y), (middle.x + 200.0 * zoom, middle.y)],
+            );
+        };
+        drag_right(&mut app);
+        let moved = app.change().unwrap().translation;
+        assert!(moved.distance(Vec2::new(200.0, 0.0)) <= 1.0, "{moved}");
+        // The layers are about to change, which has to wait for this.
+        app.layer(LayerOp::Add);
+        assert_eq!(ops(&mut app), ["place", "layer"]);
+        assert_eq!((app.mode(), app.moving()), (ToolMode::Paint, None));
+
+        app.set_mode(ToolMode::Move);
+        app.lifted(Ok([Vec2::splat(1000.0), Vec2::splat(3000.0)]));
+        drag_right(&mut app);
+        app.act(Action::Undo);
+        assert_eq!(ops(&mut app), ["lift", "put back"]);
+
+        app.set_mode(ToolMode::Move);
+        app.lifted(Err("Nothing there"));
+        assert_eq!(app.mode(), ToolMode::Paint);
+        assert_eq!(app.take_notice(), Some("Nothing there"));
+        app.layer_visible = false;
+        app.set_mode(ToolMode::Move);
+        assert_eq!(app.mode(), ToolMode::Paint);
+    }
+
+    #[test]
+    fn shapes_follow_the_pointer_until_it_is_lifted() {
+        let mut app = app();
+        app.set_mode(ToolMode::Line);
+        app.handle(sample(Tool::Pen, 9, Phase::Down, 500.0, 300.0, 0));
+        assert!(app.tail(Duration::ZERO).is_empty());
+        for (x, y) in [(900.0, 700.0), (700.0, 300.0)] {
+            app.handle(sample(Tool::Pen, 9, Phase::Move, x, y, 10));
+            let tail = app.tail(Duration::from_millis(8));
+            let end = app.view.to_screen(tail.last().unwrap().pos);
+            assert!(end.distance(Vec2::new(x, y)) < 3.0, "{end}");
+        }
+        app.handle(sample(Tool::Pen, 9, Phase::Up, 700.0, 300.0, 20));
+        assert_eq!(ops(&mut app), ["begin", "end"]);
+        drag(&mut app, &[(500.0, 300.0)]);
+        assert_eq!(ops(&mut app), ["begin", "cancel"], "that was a tap");
+    }
+
+    #[test]
+    fn a_mirrored_view_stays_mirrored_when_it_is_fitted() {
+        let mut app = app();
+        app.set_fit_inset([100.0, 0.0, 0.0, 0.0]);
+        let left = app.view.to_screen(Vec2::ZERO).x;
+        app.act(Action::MirrorView);
+        app.act(Action::FitView);
+        let right = app.view.to_screen(Vec2::ZERO).x;
+        let other = app.view.to_screen(Vec2::new(4096.0, 0.0)).x;
+        assert!((other - left).abs() < 0.1 && right > left, "{left} {other}");
     }
 
     #[test]

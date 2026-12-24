@@ -59,6 +59,7 @@ fn tap(size: f32, angle: f32, tip: &Arc<TipImage>) -> Vec<u8> {
         pan: Vec2::ZERO,
         zoom: 1.0,
         rotation: 0.0,
+        mirrored: false,
     };
     let pixels = r.render_to_pixels((SIDE, SIDE), &view, false);
     // The outermost pixels blend the canvas with what surrounds it.

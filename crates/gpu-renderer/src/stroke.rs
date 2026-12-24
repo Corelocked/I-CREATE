@@ -1,9 +1,11 @@
 use crate::GpuContext;
+use crate::history::History;
 use crate::layer_tiles::LayerTiles;
-use crate::tile_pool::{TILE_FORMAT, TilePool, TileSlot};
+use crate::masks::Masks;
+use crate::tile_pool::{PoolFull, TILE_FORMAT, TilePool, TileSlot};
 use brush_engine::{Dab, Paint, TipImage};
 use bytemuck::{Pod, Zeroable};
-use core_engine::{CanvasSize, Layer, LayerId, TILE_SIZE, TileCoord, TileId};
+use core_engine::{CanvasSize, Coverage, Layer, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -67,6 +69,8 @@ struct Active {
     tip: BindGroup,
     /// Whether tiles without paint stay that way.
     existing_only: bool,
+    /// Nothing else can be painted on.
+    selection: Option<Arc<Selection>>,
     tiles: HashMap<TileCoord, StrokeTile>,
     queued: Vec<Dab>,
     tail: Vec<Dab>,
@@ -83,6 +87,7 @@ struct StrokeTile {
     mask: TextureView,
     mask_cleared: bool,
     tail_mask: Option<TextureView>,
+    selection: TextureView,
     /// Valid until `tail_mask` appears or disappears.
     composite: Option<BindGroup>,
     /// Whether anything but a provisional tail was ever drawn here.
@@ -158,8 +163,7 @@ impl StrokePass {
         }
     }
 
-    pub fn begin(&mut self, gpu: &GpuContext, paint: Paint, layer: &Layer) {
-        debug_assert!(self.active.is_none());
+    fn set_paint(&self, gpu: &GpuContext, paint: &Paint, lock_alpha: bool) {
         gpu.queue.write_buffer(
             &self.paint_buffer,
             0,
@@ -167,10 +171,21 @@ impl StrokePass {
                 color: paint.color,
                 opacity: paint.opacity,
                 erase: paint.erase as u32,
-                lock_alpha: layer.lock_alpha as u32,
+                lock_alpha: lock_alpha as u32,
                 _pad: [0; 2],
             }),
         );
+    }
+
+    pub fn begin(
+        &mut self,
+        gpu: &GpuContext,
+        paint: Paint,
+        layer: &Layer,
+        selection: Option<Arc<Selection>>,
+    ) {
+        debug_assert!(self.active.is_none());
+        self.set_paint(gpu, &paint, layer.lock_alpha);
         let tip = match &paint.tip {
             Some(image) => self.tip(gpu, image),
             None => self.no_tip.clone(),
@@ -179,6 +194,7 @@ impl StrokePass {
             layer: layer.id,
             tip,
             existing_only: paint.erase || layer.lock_alpha,
+            selection,
             tiles: HashMap::new(),
             queued: Vec::new(),
             tail: Vec::new(),
@@ -237,7 +253,7 @@ impl StrokePass {
             .iter()
             .chain(&active.tail)
             .flat_map(|dab| touched_tiles(dab, size))
-            .filter(|coord| !active.tiles.contains_key(coord))
+            .filter(|coord| !active.tiles.contains_key(coord) && active.can_paint(*coord))
             .collect::<HashSet<_>>()
             .len()
     }
@@ -246,6 +262,7 @@ impl StrokePass {
         &mut self,
         gpu: &GpuContext,
         size: CanvasSize,
+        masks: &mut Masks,
         pool: &mut TilePool,
         tiles: &mut LayerTiles,
     ) {
@@ -281,6 +298,13 @@ impl StrokePass {
                 coord,
             };
             if !active.tiles.contains_key(&coord) {
+                let selection = match &active.selection {
+                    None => masks.full.clone(),
+                    Some(selection) => match masks.view(gpu, selection, coord) {
+                        Some(view) => view,
+                        None => continue,
+                    },
+                };
                 let base = tiles.get(id);
                 if active.existing_only && base.is_none() {
                     continue;
@@ -300,6 +324,7 @@ impl StrokePass {
                         mask: take_mask(&mut self.spare_masks, &gpu.device),
                         mask_cleared: false,
                         tail_mask: None,
+                        selection,
                         composite: None,
                         marked: false,
                     },
@@ -340,32 +365,92 @@ impl StrokePass {
             }
 
             let bind_group = tile.composite.get_or_insert_with(|| {
-                gpu.device.create_bind_group(&BindGroupDescriptor {
-                    label: Some("composite"),
-                    layout: &self.composite_layout,
-                    entries: &[
-                        BindGroupEntry {
-                            binding: 0,
-                            resource: self.paint_buffer.as_entire_binding(),
-                        },
-                        view_entry(1, tile.base_view.as_ref().unwrap_or(&self.blank_base)),
-                        view_entry(2, &tile.mask),
-                        view_entry(3, tile.tail_mask.as_ref().unwrap_or(&self.blank_mask)),
+                composite_group(
+                    &gpu.device,
+                    &self.composite_layout,
+                    &self.paint_buffer,
+                    [
+                        tile.base_view.as_ref().unwrap_or(&self.blank_base),
+                        &tile.mask,
+                        tile.tail_mask.as_ref().unwrap_or(&self.blank_mask),
+                        &tile.selection,
                     ],
-                })
+                )
             });
-            let mut pass = begin_pass(
+            composite(
                 &mut encoder,
-                "composite",
+                &self.composite_pipeline,
+                bind_group,
                 &tile.live_view,
-                LoadOp::Clear(Color::TRANSPARENT),
             );
-            pass.set_pipeline(&self.composite_pipeline);
-            pass.set_bind_group(0, &*bind_group, &[]);
-            pass.draw(0..3, 0..1);
             tiles.repainted(id, tile.live);
         }
         gpu.queue.submit([encoder.finish()]);
+    }
+
+    /// Paint evenly on a whole region. Returns what each changed tile held before, or changes
+    /// nothing if there is no memory for it.
+    #[expect(clippy::too_many_arguments)]
+    pub fn fill(
+        &self,
+        gpu: &GpuContext,
+        paint: &Paint,
+        lock_alpha: bool,
+        layer: LayerId,
+        region: &Arc<Selection>,
+        masks: &mut Masks,
+        pool: &mut TilePool,
+        tiles: &mut LayerTiles,
+        history: &mut History,
+    ) -> Result<Vec<(TileId, Option<TileSlot>)>, PoolFull> {
+        debug_assert!(self.active.is_none());
+        self.set_paint(gpu, paint, lock_alpha);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let mut painted = Vec::new();
+        for (coord, coverage) in region.tiles() {
+            let id = TileId { layer, coord };
+            let base = tiles.get(id);
+            if base.is_none() && (paint.erase || lock_alpha) {
+                continue;
+            }
+            if paint.erase && paint.opacity >= 1.0 && !lock_alpha && *coverage == Coverage::Full {
+                painted.push((id, None));
+                continue;
+            }
+            let slot = match history.alloc(gpu, pool) {
+                Ok(slot) => slot,
+                Err(full) => {
+                    let slots = painted.into_iter().filter_map(|(_, slot)| slot);
+                    slots.for_each(|slot| pool.release(slot));
+                    return Err(full);
+                }
+            };
+            let base_view = base.map(|slot| pool.level_view(slot, 0));
+            let selection = masks.view(gpu, region, coord).expect("it is in the region");
+            let group = composite_group(
+                &gpu.device,
+                &self.composite_layout,
+                &self.paint_buffer,
+                [
+                    base_view.as_ref().unwrap_or(&self.blank_base),
+                    &masks.full,
+                    &self.blank_mask,
+                    &selection,
+                ],
+            );
+            let target = pool.level_view(slot, 0);
+            composite(&mut encoder, &self.composite_pipeline, &group, &target);
+            painted.push((id, Some(slot)));
+        }
+        gpu.queue.submit([encoder.finish()]);
+        let replaced = painted.into_iter().map(|(id, slot)| {
+            let old = tiles.set(id, slot);
+            if let Some(slot) = slot {
+                tiles.repainted(id, slot);
+            }
+            (id, old)
+        });
+        Ok(replaced.collect())
     }
 
     /// End the stroke. When keeping it, returns what each changed tile held before.
@@ -395,6 +480,50 @@ impl StrokePass {
         }
         replaced
     }
+}
+
+impl Active {
+    fn can_paint(&self, coord: TileCoord) -> bool {
+        let selection = self.selection.as_ref();
+        selection.is_none_or(|s| s.coverage(coord).is_some())
+    }
+}
+
+/// `views` are the base, the mask, the tail and the selection.
+fn composite_group(
+    device: &Device,
+    layout: &BindGroupLayout,
+    paint: &Buffer,
+    views: [&TextureView; 4],
+) -> BindGroup {
+    let [base, mask, tail, selection] = views;
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("composite"),
+        layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: paint.as_entire_binding(),
+            },
+            view_entry(1, base),
+            view_entry(2, mask),
+            view_entry(3, tail),
+            view_entry(4, selection),
+        ],
+    })
+}
+
+fn composite(
+    encoder: &mut CommandEncoder,
+    pipeline: &RenderPipeline,
+    group: &BindGroup,
+    target: &TextureView,
+) {
+    let clear = LoadOp::Clear(Color::TRANSPARENT);
+    let mut pass = begin_pass(encoder, "composite", target, clear);
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 /// Tiles whose pixels the dab can reach.

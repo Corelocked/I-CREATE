@@ -1,5 +1,5 @@
 struct View {
-    // Canvas -> clip space, as the two rows of an affine matrix.
+    // Canvas -> clip space, as the two rows of an affine matrix. The last number is something else.
     row_x: vec4f,
     row_y: vec4f,
     canvas_size: vec2f,

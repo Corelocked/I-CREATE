@@ -5,15 +5,16 @@ use crate::import::{self, Imported, import};
 use crate::shelf::ShelfKeeper;
 use crate::{
     App, AppUi, BrushPreviews, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent,
-    Interface, LayerOp, Leave, ShellRequest, StatsInfo, Summary, ToolMode, UiInfo,
+    Interface, LayerOp, Leave, SelectionOp, ShellRequest, StatsInfo, Summary, ToolMode, UiInfo,
     fill_test_layers,
 };
 use brush_io::BrushId;
-use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Tool};
+use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Selection, Tool};
 use document_io::Picture;
 use glam::Vec2;
 use gpu_renderer::{
-    Acquired, GpuCanvas, GpuContext, PresentPreference, Renderer, TileBudget, WindowSurface, wgpu,
+    Acquired, GpuCanvas, GpuContext, LiftError, PresentPreference, Renderer, TileBudget,
+    WindowSurface, wgpu,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -238,6 +239,8 @@ struct Engine {
     bench: Option<Bench>,
     document: Document,
     gallery: Option<Gallery>,
+    /// The setting for all brushes that is on disk.
+    stabilizer: f32,
     /// Once there was something to show.
     previews: Option<BrushPreviews>,
     /// The user asked for the save that is going on.
@@ -301,6 +304,7 @@ impl Engine {
             config,
             document: Document::default(),
             gallery: None,
+            stabilizer: 0.0,
             previews: None,
             announce: false,
             last_stroke: None,
@@ -429,6 +433,7 @@ impl Engine {
             }
             Message::Pause => {
                 self.app.release_pointers();
+                self.app.place();
                 self.update_canvas(Duration::ZERO);
                 self.keep_shelf();
                 self.save_everything();
@@ -523,6 +528,7 @@ impl Engine {
     fn destroy_surface(&mut self) -> u64 {
         let frames = self.active.take().map_or(0, |active| active.frames);
         self.app.release_pointers();
+        self.app.place();
         self.update_canvas(Duration::ZERO);
         if let Some(renderer) = &self.renderer {
             renderer.gpu.wait_idle();
@@ -672,12 +678,36 @@ impl Engine {
                 CanvasOp::Layer(op) => {
                     warning = change_layers(gpu, canvas, op).err().or(warning);
                 }
+                CanvasOp::Lift => {
+                    let lifted = canvas.begin_move(gpu).map_err(|e| match e {
+                        LiftError::Empty => "There is no paint to move on this layer",
+                        LiftError::TooLarge => "This is too large to be moved in one piece",
+                    });
+                    self.app.lifted(lifted);
+                }
+                CanvasOp::Place => canvas.end_move(gpu, true),
+                CanvasOp::PutBack => canvas.end_move(gpu, false),
+                op => warning = use_selection(gpu, canvas, op).err().or(warning),
+            }
+            // Before the next one puts it down.
+            if let Some(change) = self.app.change() {
+                canvas.set_move(change);
             }
         }
+        if let Some(change) = self.app.change() {
+            canvas.set_move(change);
+        }
+        canvas.flush_move(gpu);
+        if self.app.moving().is_some() && !canvas.is_moving() {
+            // Saving, for example, puts it down.
+            self.app.put_down();
+        }
+        canvas.set_marks(gpu, &self.app.marks(), self.app.outline_width());
         canvas.set_tail(self.app.tail(ahead));
         canvas.flush_stroke(gpu);
         canvas.maintain(gpu);
         self.app.layer_visible = canvas.layers().active().visible;
+        self.app.has_selection = canvas.selection().is_some();
         if canvas.take_ran_out() {
             warning = Some("Out of graphics memory. Merge or delete layers to go on");
         }
@@ -772,6 +802,11 @@ impl Engine {
             if let Some(tablet) = self.ui.take_tablet_changes() {
                 gallery.set_tablet(tablet);
             }
+            // Not for every step of a slider.
+            if !self.ui.is_holding() && self.app.stabilizer != self.stabilizer {
+                self.stabilizer = self.app.stabilizer;
+                gallery.set_stabilizer(self.stabilizer);
+            }
         }
         self.ui_lost = false;
         if show_stats {
@@ -829,6 +864,9 @@ impl Engine {
     }
 
     fn file_request(&mut self, request: FileRequest) {
+        // What is being moved belongs to the document where it is now.
+        self.app.place();
+        self.update_canvas(Duration::ZERO);
         self.after_save = None;
         let name = self.document.name();
         match request {
@@ -919,6 +957,9 @@ impl Engine {
             && self.app.is_drawing()
         {
             return;
+        }
+        if command != FileCommand::Back {
+            self.app.place();
         }
         // Whatever is still on its way to the canvas belongs to the document.
         if self.app.is_drawing() {
@@ -1200,6 +1241,7 @@ impl Engine {
         if let Some(renderer) = &self.renderer {
             self.app.set_canvas(renderer.canvas.size());
             self.app.layer_visible = renderer.canvas.layers().active().visible;
+            self.app.has_selection = renderer.canvas.selection().is_some();
         }
         self.ui.invalidate();
         self.dirty = true;
@@ -1357,6 +1399,8 @@ impl Engine {
             Ok(gallery) => {
                 self.ui.new_canvas.set_settings(gallery.canvases().clone());
                 self.ui.set_tablet_settings(gallery.tablet().clone());
+                self.stabilizer = gallery.stabilizer();
+                self.app.stabilizer = self.stabilizer;
                 self.gallery = Some(gallery);
             }
             Err(e) => {
@@ -1492,7 +1536,8 @@ impl Engine {
         } else {
             self.needs_session()
         };
-        (due && !self.app.is_drawing()).then(|| {
+        // Saving would put down what is being moved.
+        (due && !self.app.is_drawing() && self.app.moving().is_none()).then(|| {
             let pause = self.last_input + AUTOSAVE_PAUSE;
             pause.max(self.last_autosave + AUTOSAVE_INTERVAL)
         })
@@ -1705,6 +1750,60 @@ fn change_layers(
         }),
         LayerOp::Background(new) => canvas.edit_layers(gpu, |layers| layers.background = new),
         LayerOp::Commit => canvas.commit_edit(),
+        LayerOp::Flip { vertical } => {
+            let flipped = canvas.flip(gpu, vertical);
+            flipped.map_err(|_| "Not enough graphics memory to flip this canvas")?;
+        }
+    }
+    Ok(())
+}
+
+/// Everything about selections, and filling.
+fn use_selection(
+    gpu: &GpuContext,
+    canvas: &mut GpuCanvas,
+    op: CanvasOp,
+) -> Result<(), &'static str> {
+    let full = |_| "Not enough graphics memory for this";
+    let size = canvas.size();
+    let old = canvas.selection().cloned();
+    let old = old.as_deref();
+    match op {
+        CanvasOp::Select { around, how } => {
+            let new = Selection::polygon(size, &around);
+            canvas.select(gpu, Selection::combine(old, new.as_ref(), how));
+        }
+        CanvasOp::SelectColor { at, tolerance, how } => {
+            let new = canvas.flood(gpu, at, tolerance).map_err(full)?;
+            canvas.select(gpu, Selection::combine(old, new.as_ref(), how));
+        }
+        CanvasOp::FillColor {
+            at,
+            tolerance,
+            paint,
+        } => {
+            if let Some(area) = canvas.flood(gpu, at, tolerance).map_err(full)? {
+                canvas.fill(gpu, &paint, area).map_err(full)?;
+            }
+        }
+        CanvasOp::FillSelected(paint) => {
+            let everything = Selection::all(size);
+            canvas.fill(gpu, &paint, everything).map_err(full)?;
+        }
+        CanvasOp::Selection(op) => match op {
+            SelectionOp::All => canvas.select(gpu, Some(Selection::all(size))),
+            SelectionOp::Nothing => canvas.select(gpu, None),
+            SelectionOp::Invert => canvas.select(gpu, old.and_then(Selection::inverted)),
+            SelectionOp::Erase => canvas.erase_selected(gpu).map_err(full)?,
+            SelectionOp::Copy | SelectionOp::Cut => {
+                let cut = op == SelectionOp::Cut;
+                if !canvas.copy_selected(gpu, cut).map_err(full)? {
+                    return Err("There is nothing to copy here, or no room for more layers");
+                }
+            }
+            SelectionOp::Fill => unreachable!("that comes with its paint"),
+        },
+        _ => unreachable!("handled before"),
     }
     Ok(())
 }
@@ -1712,7 +1811,7 @@ fn change_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NewCanvas;
+    use crate::{Action, NewCanvas};
     use core_engine::Background;
 
     struct Folder(PathBuf);
@@ -2039,6 +2138,104 @@ mod tests {
     }
 
     /// Impatient users do not wait for anything to be saved.
+    impl Engine {
+        fn drag(&mut self, points: &[(f32, f32)]) {
+            let last = points.len();
+            let ends = points.iter().chain(points.last());
+            for (i, &(x, y)) in ends.enumerate() {
+                self.app.handle(InputEvent::Pointer(InputSample {
+                    pointer_id: 1,
+                    tool: Tool::Mouse,
+                    phase: match i {
+                        0 => Phase::Down,
+                        i if i == last => Phase::Up,
+                        _ => Phase::Move,
+                    },
+                    button: PointerButton::Primary,
+                    pos: Vec2::new(x, y),
+                    pressure: 1.0,
+                    tilt: 0.0,
+                    azimuth: 0.0,
+                    timestamp: Duration::ZERO,
+                }));
+                self.update_canvas(Duration::ZERO);
+            }
+        }
+
+        fn act(&mut self, action: Action) {
+            self.app.act(action);
+            self.update_canvas(Duration::ZERO);
+        }
+
+        fn pixels(&mut self) -> Vec<u8> {
+            let renderer = self.renderer.as_mut().unwrap();
+            renderer.canvas.flat_pixels(&renderer.gpu).unwrap()
+        }
+    }
+
+    #[test]
+    fn tools_work_on_the_canvas_and_a_move_is_saved_where_it_is() {
+        use crate::{SelectionOp, ToolMode};
+        let folder = folder("tools");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        let (line, count) = (e.pixels(), e.paint());
+
+        // Only what is inside the lasso is erased.
+        e.act(Action::UseTool(ToolMode::Lasso));
+        e.drag(&[(150.0, 50.0), (260.0, 50.0), (260.0, 150.0), (150.0, 150.0)]);
+        assert!(e.app.has_selection);
+        e.act(Action::UseEraser);
+        e.app.shelf.eraser.size = 100.0;
+        e.drag(&[(100.0, 100.0), (200.0, 100.0)]);
+        let half = e.paint();
+        assert!(
+            (count / 3..count * 2 / 3).contains(&half),
+            "{half} of {count}"
+        );
+        e.act(Action::Undo);
+        assert_eq!(e.pixels(), line);
+        e.act(Action::Selection(SelectionOp::Nothing));
+        assert!(!e.app.has_selection);
+
+        // Picked up, moved, and taken back.
+        e.act(Action::UseTool(ToolMode::Move));
+        assert!(e.app.moving().is_some());
+        e.drag(&[(130.0, 100.0), (130.0, 120.0), (130.0, 150.0)]);
+        assert!(e.autosave_due().is_none(), "not while it is in the air");
+        e.act(Action::Abandon);
+        assert!(e.app.moving().is_none());
+        assert_eq!(e.pixels(), line);
+
+        // Leaving puts it down where it is.
+        e.act(Action::UseTool(ToolMode::Move));
+        e.drag(&[(130.0, 100.0), (130.0, 120.0), (130.0, 150.0)]);
+        e.ask(FileRequest::ShowGallery);
+        let moved = e.pixels();
+        assert_ne!(moved, line);
+        let path = e.document.path.clone().unwrap();
+        e.finish_saving();
+        drop(e);
+        let mut e = engine(&folder, true);
+        e.ask(FileRequest::Leave(Leave::Open(path)));
+        assert_eq!(e.pixels(), moved);
+
+        // Twice is as before.
+        for vertical in [false, true] {
+            e.app.layer(LayerOp::Flip { vertical });
+            e.update_canvas(Duration::ZERO);
+            assert_ne!(e.pixels(), moved);
+            e.act(Action::Undo);
+            assert_eq!(e.pixels(), moved);
+        }
+
+        e.app.set_rgb([0.0, 0.0, 1.0]);
+        e.act(Action::UseTool(ToolMode::Fill));
+        e.drag(&[(150.0, 50.0)]);
+        assert!(e.paint() > 40_000, "the background is filled");
+    }
+
     #[test]
     fn nothing_is_overwritten_while_saving() {
         let folder = folder("hurry");

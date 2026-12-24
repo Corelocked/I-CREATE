@@ -1,8 +1,9 @@
 use crate::layer_tiles::LayerTiles;
 use crate::tile_pool::{PoolFull, TILE_BYTES, TilePool, TileSlot};
 use crate::{GpuContext, MemoryUse};
-use core_engine::{LayerStack, TileId};
+use core_engine::{LayerStack, Selection, TileId};
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use wgpu::*;
 
@@ -29,11 +30,21 @@ pub struct History {
     compressed: Receiver<(TileKey, Box<[u8]>)>,
 }
 
+/// What a step changes besides tiles, as it was before.
+#[derive(Default)]
+pub struct Before {
+    pub stack: Option<LayerStack>,
+    pub selection: Option<Option<Arc<Selection>>>,
+    /// The whole canvas was mirrored, upside down if true. Takes no tiles, as doing it again is
+    /// the way back. Whoever undoes the step has to do that.
+    pub flip: Option<bool>,
+}
+
 struct Step {
     id: u64,
     tiles: Vec<(TileId, Saved)>,
-    /// The other version of the layer stack, if the step changes it.
-    stack: Option<LayerStack>,
+    /// The other version of these, if the step changes them.
+    before: Before,
 }
 
 /// The other version of a tile: before the step for undo, after it for redo.
@@ -89,7 +100,7 @@ impl History {
     pub fn push(
         &mut self,
         tiles: Vec<(TileId, Option<TileSlot>)>,
-        stack: Option<LayerStack>,
+        before: Before,
         pool: &mut TilePool,
     ) {
         for step in self.redo.drain(..) {
@@ -102,7 +113,7 @@ impl History {
                 .into_iter()
                 .map(|(tile, slot)| (tile, slot.map_or(Saved::Empty, Saved::Gpu)))
                 .collect(),
-            stack,
+            before,
         });
         if self.undo.len() > MAX_STEPS {
             forget(self.undo.pop_front().unwrap(), pool);
@@ -118,6 +129,16 @@ impl History {
     fn new_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Whether the next undo, or redo, has to mirror the canvas, and which way.
+    pub fn next_flip(&self, redo: bool) -> Option<bool> {
+        let step = if redo {
+            self.redo.last()
+        } else {
+            self.undo.back()
+        };
+        step?.before.flip
     }
 
     /// How many tiles the next undo, or redo, has to bring back to the GPU.
@@ -140,11 +161,12 @@ impl History {
         pool: &mut TilePool,
         tiles: &mut LayerTiles,
         stack: &mut LayerStack,
+        selection: &mut Option<Arc<Selection>>,
     ) -> bool {
         let Some(step) = self.undo.pop_back() else {
             return false;
         };
-        match self.swap(step, gpu, pool, tiles, stack) {
+        match self.swap(step, gpu, pool, tiles, stack, selection) {
             Ok(step) => self.redo.push(step),
             Err(step) => {
                 self.undo.push_back(step);
@@ -161,11 +183,12 @@ impl History {
         pool: &mut TilePool,
         tiles: &mut LayerTiles,
         stack: &mut LayerStack,
+        selection: &mut Option<Arc<Selection>>,
     ) -> bool {
         let Some(step) = self.redo.pop() else {
             return false;
         };
-        match self.swap(step, gpu, pool, tiles, stack) {
+        match self.swap(step, gpu, pool, tiles, stack, selection) {
             Ok(step) => self.undo.push_back(step),
             Err(step) => {
                 self.redo.push(step);
@@ -183,6 +206,7 @@ impl History {
         pool: &mut TilePool,
         tiles: &mut LayerTiles,
         stack: &mut LayerStack,
+        selection: &mut Option<Arc<Selection>>,
     ) -> Result<Step, Step> {
         let in_ram = |(_, saved): &&(TileId, Saved)| matches!(saved, Saved::Ram(_));
         let needed = step.tiles.iter().filter(in_ram).count();
@@ -209,8 +233,11 @@ impl History {
             let outgoing = tiles.set(*tile, incoming);
             *saved = outgoing.map_or(Saved::Empty, Saved::Gpu);
         }
-        if let Some(other) = &mut step.stack {
+        if let Some(other) = &mut step.before.stack {
             std::mem::swap(other, stack);
+        }
+        if let Some(other) = &mut step.before.selection {
+            std::mem::swap(other, selection);
         }
         // The saved tiles are different ones now, so results still on their way are stale.
         step.id = self.new_id();

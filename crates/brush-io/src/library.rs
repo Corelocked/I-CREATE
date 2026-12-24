@@ -24,12 +24,16 @@ pub struct Opened {
     /// For the next brush. Not used by any file, readable or not.
     pub next: u64,
     pub palettes: Vec<Palette>,
+    /// `None` if there was never another than the plain one.
+    pub eraser: Option<Brush>,
     /// One for each file that could not be read. Those files are left alone.
     pub problems: Vec<Error>,
 }
 
 const ORDER: &str = "order.json";
 const PALETTES: &str = "palettes.json";
+/// A brush file whose name is no number.
+const ERASER: &str = "eraser.icbrushes";
 
 impl Library {
     pub fn open(folder: &Path) -> Result<Opened, Error> {
@@ -47,14 +51,7 @@ impl Library {
                 continue;
             };
             next = next.max(id + 1);
-            let brush = std::fs::read(&path)
-                .map_err(Error::from)
-                .and_then(|bytes| read_brushes(&bytes))
-                .and_then(|brushes| {
-                    let first = brushes.into_iter().next();
-                    first.ok_or_else(|| Error::Invalid("no brush in it".into()))
-                });
-            match brush {
+            match read_one(&path) {
                 Ok(brush) => _ = found.insert(BrushId(id), brush),
                 Err(e) => problems.push(e),
             }
@@ -73,12 +70,16 @@ impl Library {
             }),
             Err(_) => Vec::new(),
         };
+        let eraser = folder.join(ERASER);
+        let eraser = eraser.exists().then(|| read_one(&eraser));
+        let eraser = eraser.and_then(|brush| brush.map_err(|e| problems.push(e)).ok());
         if order.is_none() && next == 1 {
             return Ok(Opened {
                 library,
                 brushes: None,
                 next,
                 palettes,
+                eraser,
                 problems,
             });
         }
@@ -94,12 +95,17 @@ impl Library {
             brushes: Some(brushes),
             next,
             palettes,
+            eraser,
             problems,
         })
     }
 
     pub fn save(&self, id: BrushId, brush: &Brush) -> Result<(), Error> {
         self.replace(&file_name(id), &write_brushes([brush])?)
+    }
+
+    pub fn save_eraser(&self, brush: &Brush) -> Result<(), Error> {
+        self.replace(ERASER, &write_brushes([brush])?)
     }
 
     pub fn remove(&self, id: BrushId) -> Result<(), Error> {
@@ -134,6 +140,12 @@ impl Library {
         }
         Ok(saved?)
     }
+}
+
+fn read_one(path: &Path) -> Result<Brush, Error> {
+    let brushes = read_brushes(&std::fs::read(path)?)?;
+    let first = brushes.into_iter().next();
+    first.ok_or_else(|| Error::Invalid("no brush in it".into()))
 }
 
 fn file_name(id: BrushId) -> String {

@@ -2,8 +2,8 @@
 //! Saves images for a human to look at.
 
 use app_shell::{
-    Action, App, AppUi, CanvasOp, EditKey, FileRequest, KeyPress, LayerOp, Leave, StatsInfo,
-    Summary, ToolMode, UiInfo,
+    Action, App, AppUi, CanvasOp, EditKey, FileRequest, KeyPress, LayerOp, Leave, SelectionOp,
+    StatsInfo, Summary, ToolMode, UiInfo,
 };
 use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Tool};
 use glam::Vec2;
@@ -481,4 +481,30 @@ fn every_preset_draws() {
         assert!(changed > 1500, "brush {index} changed {changed} px");
         before = after;
     }
+}
+
+#[test]
+fn tools_and_the_eraser_have_panels() {
+    let mut s = Screen::new();
+    s.click("tools");
+    s.shot("tools-panel");
+    s.click("tool box");
+    assert_eq!(s.app.mode(), ToolMode::Box);
+    assert_eq!(s.ui.find("tool box"), None);
+    s.app.has_selection = true;
+    s.run();
+    s.run();
+    s.shot("tools-selected");
+    let ops = s.click("invert");
+    assert_eq!(ops, [CanvasOp::Selection(SelectionOp::Invert)]);
+    let ops = s.click("deselect");
+    assert_eq!(ops, [CanvasOp::Selection(SelectionOp::Nothing)]);
+    s.app.has_selection = false;
+
+    s.click("eraser");
+    assert_eq!(s.app.mode(), ToolMode::Erase);
+    s.click("eraser");
+    s.run();
+    s.shot("eraser-panel");
+    assert_eq!(s.ui.find("tip"), None, "that is for the shelf");
 }

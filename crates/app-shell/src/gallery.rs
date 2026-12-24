@@ -102,6 +102,8 @@ struct Notes {
     favorites: BTreeSet<String>,
     canvases: CanvasSettings,
     tablet: TabletSettings,
+    /// Out of 100, for all brushes.
+    stabilizer: u8,
 }
 
 /// Which picture of an artwork.
@@ -123,6 +125,8 @@ pub struct Gallery {
     plans_found: bool,
     /// `set_tablet` was called in this run, so late-read notes must not overwrite it.
     tablet_set: bool,
+    /// The same for the stabilizer.
+    stabilizer_set: bool,
     /// Latest first.
     pub artworks: Vec<Artwork>,
     pub folders: Vec<String>,
@@ -152,6 +156,7 @@ impl Gallery {
             notes_missing: notes.is_err(),
             plans_found: false,
             tablet_set: false,
+            stabilizer_set: false,
             notes: notes.unwrap_or_default(),
             artworks: Vec::new(),
             folders: Vec::new(),
@@ -184,6 +189,21 @@ impl Gallery {
         self.notes.tablet = settings;
         self.tablet_set = true;
         self.try_save_notes();
+    }
+
+    /// For all brushes, 0..=1.
+    pub fn stabilizer(&self) -> f32 {
+        self.notes.stabilizer.min(100) as f32 / 100.0
+    }
+
+    /// Only writes it down if it is different.
+    pub fn set_stabilizer(&mut self, share: f32) {
+        let stabilizer = (share.clamp(0.0, 1.0) * 100.0).round() as u8;
+        if self.notes.stabilizer != stabilizer {
+            self.notes.stabilizer = stabilizer;
+            self.stabilizer_set = true;
+            self.try_save_notes();
+        }
     }
 
     /// All plans of the user, if some of them only turned up after the start.
@@ -415,6 +435,9 @@ impl Gallery {
             }
             if !self.tablet_set {
                 self.notes.tablet = found.tablet;
+            }
+            if !self.stabilizer_set {
+                self.notes.stabilizer = found.stabilizer;
             }
             self.notes_missing = false;
             self.plans_found = true;
@@ -687,6 +710,8 @@ mod tests {
         std::fs::write(&notes, br#"{"favorites": []}"#).unwrap();
         let mut gallery = Gallery::open(&folder.0, |_, _| ()).unwrap();
         assert_eq!(gallery.tablet(), &TabletSettings::default());
+        assert_eq!(gallery.stabilizer(), 0.0);
+        gallery.set_stabilizer(0.35);
 
         let custom = TabletSettings {
             hand: Some(Hand::Left),
@@ -696,6 +721,7 @@ mod tests {
         gallery.set_tablet(custom.clone());
         let again = Gallery::open(&folder.0, |_, _| ()).unwrap();
         assert_eq!(again.tablet(), &custom);
+        assert_eq!(again.stabilizer(), 0.35);
 
         // Unreadable notes on startup must not overwrite saved tablet settings when saving
         // something else later (unless `set_tablet` was called in this run).
@@ -708,5 +734,6 @@ mod tests {
         std::fs::write(&notes, &backup).unwrap();
         gallery.set_canvases(Default::default());
         assert_eq!(gallery.tablet(), &custom);
+        assert_eq!(gallery.stabilizer(), 0.35);
     }
 }

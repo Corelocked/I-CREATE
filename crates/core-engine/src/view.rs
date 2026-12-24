@@ -4,7 +4,8 @@ use glam::Vec2;
 pub const MIN_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 64.0;
 
-/// Maps canvas pixels to screen pixels: `screen = pan + rotate(canvas * zoom)`.
+/// Maps canvas pixels to screen pixels: `screen = pan + rotate(canvas * zoom)`, where `canvas`
+/// is mirrored left to right first if the view is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewTransform {
     /// Screen position of the canvas origin.
@@ -13,6 +14,8 @@ pub struct ViewTransform {
     pub zoom: f32,
     /// Radians, clockwise on screen (y points down).
     pub rotation: f32,
+    /// Only looks like it: the picture stays as it is.
+    pub mirrored: bool,
 }
 
 impl ViewTransform {
@@ -24,15 +27,39 @@ impl ViewTransform {
             pan: (viewport - size * zoom) * 0.5,
             zoom,
             rotation: 0.0,
+            mirrored: false,
         }
     }
 
+    /// Canvas pixels to screen pixels along the canvas axes, before turning.
+    pub fn scale(&self) -> Vec2 {
+        let x = if self.mirrored { -self.zoom } else { self.zoom };
+        Vec2::new(x, self.zoom)
+    }
+
     pub fn to_screen(&self, canvas: Vec2) -> Vec2 {
-        self.pan + Vec2::from_angle(self.rotation).rotate(canvas * self.zoom)
+        self.pan + Vec2::from_angle(self.rotation).rotate(canvas * self.scale())
     }
 
     pub fn to_canvas(&self, screen: Vec2) -> Vec2 {
-        Vec2::from_angle(-self.rotation).rotate(screen - self.pan) / self.zoom
+        Vec2::from_angle(-self.rotation).rotate(screen - self.pan) / self.scale()
+    }
+
+    /// Like holding the screen up to a mirror.
+    pub fn mirror(&mut self, viewport: Vec2) {
+        self.mirrored = !self.mirrored;
+        self.rotation = -self.rotation;
+        self.pan.x = viewport.x - self.pan.x;
+    }
+
+    /// The direction on the canvas of one on the screen, in radians.
+    pub fn canvas_angle(&self, screen: f32) -> f32 {
+        let angle = screen - self.rotation;
+        if self.mirrored {
+            std::f32::consts::PI - angle
+        } else {
+            angle
+        }
     }
 
     /// Scale and rotate about `pivot` (screen space), then translate.
@@ -92,13 +119,36 @@ mod tests {
 
     #[test]
     fn screen_and_canvas_are_inverses() {
-        let view = ViewTransform {
+        let mut view = ViewTransform {
             pan: Vec2::new(120.0, -340.0),
             zoom: 2.5,
             rotation: 0.7,
+            mirrored: false,
         };
         let p = Vec2::new(1234.5, 987.25);
         close(view.to_canvas(view.to_screen(p)), p, 0.01);
+        view.mirrored = true;
+        close(view.to_canvas(view.to_screen(p)), p, 0.01);
+    }
+
+    #[test]
+    fn mirroring_swaps_left_and_right_on_screen() {
+        let mut view = ViewTransform::fit(CANVAS, VIEWPORT);
+        view.apply_gesture(Vec2::new(100.0, 900.0), Vec2::splat(30.0), 1.4, 0.6);
+        let (before, p) = (view, Vec2::new(900.0, 300.0));
+        view.mirror(VIEWPORT);
+        let there = before.to_screen(p);
+        close(
+            view.to_screen(p),
+            Vec2::new(VIEWPORT.x - there.x, there.y),
+            0.01,
+        );
+        // To the right on screen, wherever that is on the canvas.
+        let way = view.to_canvas(Vec2::new(501.0, 500.0)) - view.to_canvas(Vec2::splat(500.0));
+        let expected = Vec2::from_angle(view.canvas_angle(0.0));
+        close(way.normalize(), expected, 0.01);
+        view.mirror(VIEWPORT);
+        close(view.to_screen(p), there, 0.01);
     }
 
     #[test]
@@ -164,6 +214,7 @@ mod tests {
             pan: Vec2::splat(-50_000.0),
             zoom: 1.0,
             rotation: 0.0,
+            mirrored: false,
         };
         assert_eq!(view.visible_tiles(CANVAS, VIEWPORT).count(), 0);
     }

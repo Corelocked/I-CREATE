@@ -36,6 +36,7 @@ fn pixels(r: &mut Renderer) -> Vec<u8> {
         pan: Vec2::ZERO,
         zoom: 1.0,
         rotation: 0.0,
+        mirrored: false,
     };
     r.render_to_pixels((SIZE.width, SIZE.height), &view, false)
 }

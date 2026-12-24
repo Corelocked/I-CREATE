@@ -144,6 +144,7 @@ fn mips_average_fine_detail_instead_of_aliasing() {
             pan: Vec2::new(10.0, 10.0),
             zoom,
             rotation: 0.3,
+            mirrored: false,
         };
         let pixels = r.render_to_pixels(VIEWPORT, &view, false);
         for (at, got) in interior(&pixels, &view, size, 2.0) {
@@ -174,6 +175,7 @@ fn unwritten_tiles_show_paper_and_cost_nothing() {
         pan: Vec2::ZERO,
         zoom: 0.5,
         rotation: 0.0,
+        mirrored: false,
     };
     let pixels = r.render_to_pixels(VIEWPORT, &view, false);
     let pixel = |x: usize, y: usize| {

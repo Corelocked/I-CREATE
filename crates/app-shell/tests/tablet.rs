@@ -2,9 +2,12 @@
 
 use app_shell::{
     App, AppUi, BrushPreviews, CanvasOp, FileRequest, Gallery, GalleryInfo, Hand, InputEvent,
-    Interface, LayerOp, PictureKey, StatsInfo, Summary, TabletSettings, ToolMode, UiInfo,
+    Interface, LayerOp, PictureKey, SelectionOp, StatsInfo, Summary, TabletSettings, ToolMode,
+    UiInfo,
 };
-use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Tool};
+use core_engine::{
+    CanvasSize, Combine, InputSample, LayerStack, Phase, PointerButton, Selection, Tool,
+};
 use document_io::{DocumentWriter, Meta, Picture};
 use glam::Vec2;
 use gpu_renderer::{GpuContext, Renderer, TileBudget, wgpu};
@@ -413,7 +416,7 @@ fn the_drawing_side_stays_free() {
         let right = Screen::new(size, Some(Hand::Right));
         for (name, _, max) in right.ui.targets() {
             assert!(
-                max.x <= 328.5,
+                max.x <= 388.5,
                 "right-hand {size:?}: '{name}' extends to x={}",
                 max.x
             );
@@ -421,7 +424,7 @@ fn the_drawing_side_stays_free() {
         let left = Screen::new(size, Some(Hand::Left));
         for (name, min, _) in left.ui.targets() {
             assert!(
-                min.x >= size.0 as f32 - 328.5,
+                min.x >= size.0 as f32 - 388.5,
                 "left-hand {size:?}: '{name}' extends to x={}",
                 min.x
             );
@@ -523,6 +526,20 @@ fn sliding_changes_size_and_opacity() {
         160,
     );
     assert!((s.app.active_brush().opacity - 0.80).abs() < 0.01);
+
+    // Stabilizer slide: 8 dead zone + 60 = 6 steps, for whichever brush is in use.
+    assert_eq!(s.app.stabilizer, 0.0);
+    let pos = s.ui.find("stabilizer").unwrap();
+    s.touch(Tool::Finger, 1, Phase::Down, pos, 170);
+    let up = pos - Vec2::new(0.0, 68.0);
+    s.touch(Tool::Finger, 1, Phase::Move, up, 180);
+    s.shot("tablet-bubble-stabilizer");
+    s.touch(Tool::Finger, 1, Phase::Up, up, 190);
+    assert!((s.app.stabilizer - 0.3).abs() < 1e-4);
+    s.app.shelf.choose_next();
+    assert!((s.app.stabilizer - 0.3).abs() < 1e-4);
+    s.app.shelf.choose(0);
+    s.run();
 
     // Eraser keeps its own size.
     s.tap("eraser");
@@ -844,4 +861,171 @@ fn the_hand_is_asked_once() {
     s.touch(Tool::Pen, 9, Phase::Up, Vec2::new(900.0, 700.0), 20);
     assert!(s.ui.find("left hand").is_none());
     assert_eq!(s.ui.take_tablet_changes().unwrap().hand, Some(Hand::Right));
+}
+
+impl Screen {
+    /// Do to the canvas what the engine would do.
+    fn work(&mut self) -> Vec<CanvasOp> {
+        let ops = self.app.take_ops();
+        let Renderer { gpu, canvas, .. } = &mut self.renderer;
+        for op in &ops {
+            match op {
+                CanvasOp::Begin(paint) => canvas.begin_stroke(gpu, paint.clone()),
+                CanvasOp::Dabs(dabs) => canvas.add_dabs(dabs),
+                CanvasOp::End => canvas.end_stroke(gpu),
+                CanvasOp::Select { around, how } => {
+                    let new = Selection::polygon(canvas.size(), around);
+                    let old = canvas.selection().cloned();
+                    let new = Selection::combine(old.as_deref(), new.as_ref(), *how);
+                    canvas.select(gpu, new);
+                }
+                CanvasOp::Selection(SelectionOp::Nothing) => canvas.select(gpu, None),
+                CanvasOp::Lift => {
+                    let lifted = canvas.begin_move(gpu).map_err(|_| "nothing");
+                    self.app.lifted(lifted);
+                }
+                CanvasOp::Place => canvas.end_move(gpu, true),
+                CanvasOp::PutBack => canvas.end_move(gpu, false),
+                _ => {}
+            }
+            canvas.flush_stroke(gpu);
+        }
+        self.app.has_selection = canvas.selection().is_some();
+        canvas.set_marks(gpu, &self.app.marks(), 2.0);
+        self.run();
+        self.run();
+        ops
+    }
+
+    fn drag(&mut self, points: &[Vec2]) {
+        for (i, pos) in points.iter().enumerate() {
+            let phase = if i == 0 { Phase::Down } else { Phase::Move };
+            self.now_ms += 16;
+            assert!(!self.touch(Tool::Pen, 9, phase, *pos, self.now_ms));
+        }
+        self.now_ms += 16;
+        let last = points[points.len() - 1];
+        self.touch(Tool::Pen, 9, Phase::Up, last, self.now_ms);
+        // Fingers are taken for a palm right after the pen.
+        self.now_ms += 2000;
+    }
+}
+
+#[test]
+fn tools_can_be_reached_and_used() {
+    for (size, suffix) in [((1280, 800), ""), ((800, 1280), "-upright")] {
+        for hand in [Hand::Right, Hand::Left] {
+            let at =
+                |x: f32, y: f32| Vec2::new(size.0 as f32, size.1 as f32) * 0.5 + Vec2::new(x, y);
+            let show = |s: &mut Screen, what: &str| {
+                s.check_targets_min_48(&format!("{what} {size:?} {hand:?}"));
+                for (name, min, max) in s.ui.targets() {
+                    let fits = min.x >= 0.0 && max.x <= size.0 as f32 && max.y <= size.1 as f32;
+                    assert!(fits, "{what} {size:?} {hand:?}: {name} is off the screen");
+                }
+                if hand == Hand::Right {
+                    s.shot(&format!("tablet-{what}{suffix}"));
+                }
+            };
+            let mut s = Screen::new(size, Some(hand));
+            s.app.active_brush_mut().size = 60.0;
+            s.drag(&[at(-150.0, -100.0), at(0.0, 60.0), at(150.0, -100.0)]);
+            s.work();
+
+            s.tap("tools");
+            show(&mut s, "tools");
+            s.tap("mirror view");
+            assert!(s.app.view.mirrored);
+            s.tap("mirror view");
+            assert_eq!(
+                s.tap("flip canvas over"),
+                [CanvasOp::Layer(LayerOp::Flip { vertical: true })]
+            );
+            s.tap("tool lasso");
+            assert_eq!(s.app.mode(), ToolMode::Lasso);
+            assert_eq!(s.ui.find("tool lasso"), None, "the panel closes");
+            s.drag(&[
+                at(-200.0, -160.0),
+                at(200.0, -160.0),
+                at(120.0, 60.0),
+                at(-60.0, 100.0),
+            ]);
+            assert!(matches!(
+                s.work()[..],
+                [CanvasOp::Select {
+                    how: Combine::Replace,
+                    ..
+                }]
+            ));
+            assert!(s.app.has_selection);
+            show(&mut s, "selected");
+            s.tap("select less");
+            assert_eq!(s.app.combine, Combine::Subtract);
+            for (name, op) in [
+                ("invert", SelectionOp::Invert),
+                ("copy selected", SelectionOp::Copy),
+                ("cut selected", SelectionOp::Cut),
+                ("delete selected", SelectionOp::Erase),
+            ] {
+                assert_eq!(s.tap(name), [CanvasOp::Selection(op)], "{name}");
+            }
+            assert!(matches!(
+                s.tap("fill selected")[..],
+                [CanvasOp::FillSelected(_)]
+            ));
+
+            // Painting goes on inside the selection.
+            s.tap("brush");
+            assert_eq!(s.app.mode(), ToolMode::Paint);
+            show(&mut s, "paint-selected");
+            s.tap("edit selection");
+            assert_eq!(s.app.mode(), ToolMode::Lasso);
+
+            let pos = s.ui.find("move selected").unwrap();
+            s.touch(Tool::Finger, 1, Phase::Down, pos, s.now_ms + 500);
+            s.touch(Tool::Finger, 1, Phase::Up, pos, s.now_ms + 40);
+            assert_eq!(s.work(), [CanvasOp::Lift]);
+            assert!(s.app.moving().is_some());
+            s.tap("turn");
+            s.work();
+            show(&mut s, "moving");
+            assert_eq!(s.tap("confirm"), [CanvasOp::Place]);
+            assert_eq!(s.app.mode(), ToolMode::Paint);
+
+            for tool in ["tool wand", "tool fill"] {
+                s.tap("tools");
+                s.tap(tool);
+                show(&mut s, &tool.replace(' ', "-"));
+            }
+        }
+    }
+}
+
+#[test]
+fn any_brush_can_erase() {
+    let mut s = Screen::new((1280, 800), Some(Hand::Right));
+    let painting = s.app.shelf.brush().clone();
+    s.tap("brush");
+    s.tap("erase tab");
+    assert_eq!(s.app.mode(), ToolMode::Erase);
+    assert_eq!(s.app.shelf.eraser_index(), None);
+    s.check_targets_min_48("eraser brushes");
+    s.shot("tablet-eraser-brushes");
+    let name = s.app.shelf.brushes()[2].1.name.clone();
+    s.app.shelf.choose_eraser(Some(2));
+    s.run();
+    assert_eq!(s.app.active_brush().name, name);
+    s.tap("adjust tab");
+    s.check_targets_min_48("eraser settings");
+    s.shot("tablet-eraser-settings");
+    s.app.active_brush_mut().size = 77.0;
+    s.tap("paint tab");
+    assert_eq!(s.app.active_brush(), &painting);
+    s.tap("close panel");
+    s.tap("eraser");
+    s.tap("size");
+    s.check_targets_min_48("eraser stroke");
+    s.shot("tablet-eraser-stroke");
+    s.tap("eraser brush");
+    assert!(s.ui.find("erase tab").is_some());
 }

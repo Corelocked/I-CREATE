@@ -2,6 +2,7 @@
 //! the free hand's side.
 
 use crate::icons::{self, Icon};
+use crate::tool_view::{tool_bar, tools, tools_face};
 use crate::ui::{
     ACCENT, AppUi, Panel, RAISED, SURFACE, TEXT, brush_settings, choose_brush, color32, colors,
     files, icon_button, labelled_icon, layer_actions, layer_list, layer_settings, list, look,
@@ -18,19 +19,21 @@ use std::time::Duration;
 
 const EDGE: f32 = 16.0;
 const PAD: f32 = 8.0;
-const TAG_WIDTH: f32 = 312.0;
+/// Six cells, less if there is no room for them.
+const TAG_WIDTH: f32 = 372.0;
 const TAG_HEIGHT: f32 = 72.0;
 const STRIP_WIDTH: f32 = 72.0;
-const STRIP_HEIGHT: f32 = 344.0;
+const STRIP_HEIGHT: f32 = 416.0;
 const COMPACT_STRIP_WIDTH: f32 = 64.0;
-const COMPACT_STRIP_HEIGHT: f32 = 272.0;
+const COMPACT_STRIP_HEIGHT: f32 = 324.0;
 const TINY_STRIP_HEIGHT: f32 = 168.0;
 const PANEL_OUTER: f32 = 368.0;
 const PANEL_TOP: f32 = 100.0;
 const PANEL_MAX_HEIGHT: f32 = 720.0;
 const NARROW_WIDTH: f32 = 488.0;
-const COMPACT_HEIGHT: f32 = 460.0;
-const TINY_HEIGHT: f32 = 388.0;
+/// Below these there is no room for the whole strip under the tag.
+const COMPACT_HEIGHT: f32 = PANEL_TOP + STRIP_HEIGHT + EDGE;
+const TINY_HEIGHT: f32 = PANEL_TOP + COMPACT_STRIP_HEIGHT + EDGE;
 
 /// Clear margin on the free side when fitting the canvas, in points (16 + 72).
 const FIT_MARGIN: f32 = EDGE + STRIP_WIDTH;
@@ -39,6 +42,9 @@ const FIT_MARGIN: f32 = EDGE + STRIP_WIDTH;
 const SCRUB_DEAD_ZONE: f32 = 8.0;
 const SIZE_POINTS_PER_DOUBLE: f32 = 56.0;
 const OPACITY_POINTS_PER_PERCENT: f32 = 2.0;
+/// Finer steps make no difference anyone could feel.
+const STABILIZER_STEP: f32 = 0.05;
+const STABILIZER_POINTS_PER_STEP: f32 = 10.0;
 /// A non-mouse press held longer than this without moving clicks nothing.
 pub(crate) const LONG_PRESS: Duration = Duration::from_secs(1);
 /// A resting palm beside or below the nib on the tag or strip is rejected.
@@ -88,6 +94,7 @@ pub struct TabletSettings {
 pub(crate) enum Dial {
     Size,
     Opacity,
+    Stabilizer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +266,19 @@ fn round_size(size: f32) -> f32 {
     }
 }
 
+fn stabilizer_step(from: f32, steps: f32) -> f32 {
+    let now = (from / STABILIZER_STEP).round() + steps;
+    (now * STABILIZER_STEP).clamp(0.0, 1.0)
+}
+
+fn format_stabilizer(share: f32) -> String {
+    if share < 0.005 {
+        "Off".into()
+    } else {
+        percent(share)
+    }
+}
+
 impl AppUi {
     pub fn set_tablet_settings(&mut self, settings: TabletSettings) {
         self.tablet.settings = settings;
@@ -278,6 +298,12 @@ impl AppUi {
             Some(Dial::Size)
         } else if self.rects.get("opacity").is_some_and(|r| r.contains(pos)) {
             Some(Dial::Opacity)
+        } else if self
+            .rects
+            .get("stabilizer")
+            .is_some_and(|r| r.contains(pos))
+        {
+            Some(Dial::Stabilizer)
         } else {
             None
         }
@@ -345,6 +371,9 @@ impl AppUi {
             self.tablet_bubble(ctx, app, strip_rect, screen, hand);
         }
         self.tablet_panel(ctx, app, info, places.panel);
+        // Beside an open panel, not under it.
+        let center = places.free_x.center() - screen.center().x;
+        tool_bar(ctx, app, center, places.free_x.span(), &mut self.rects);
 
         if self.tablet.settings.hand.is_none() {
             self.hand_card(ctx, screen);
@@ -385,10 +414,10 @@ impl AppUi {
         let Some(scrub) = &mut self.tablet.scrub else {
             return;
         };
-        let brush = app.active_brush_mut();
         let from = *scrub.from.get_or_insert(match scrub.dial {
-            Dial::Size => brush.size,
-            Dial::Opacity => brush.opacity,
+            Dial::Size => app.active_brush().size,
+            Dial::Opacity => app.active_brush().opacity,
+            Dial::Stabilizer => app.stabilizer,
         });
         let dy = scrub.origin.y - scrub.pos.y;
         if dy.abs() >= SCRUB_DEAD_ZONE {
@@ -398,20 +427,26 @@ impl AppUi {
             let eff = dy.signum() * (dy.abs() - SCRUB_DEAD_ZONE).max(0.0);
             match scrub.dial {
                 Dial::Size => {
-                    brush.size = round_size(from * 2.0f32.powf(eff / SIZE_POINTS_PER_DOUBLE));
+                    app.active_brush_mut().size =
+                        round_size(from * 2.0f32.powf(eff / SIZE_POINTS_PER_DOUBLE));
                 }
                 Dial::Opacity => {
                     let pct = ((from * 100.0).round() + (eff / OPACITY_POINTS_PER_PERCENT).round())
                         .clamp(1.0, 100.0);
-                    brush.opacity = pct / 100.0;
+                    app.active_brush_mut().opacity = pct / 100.0;
+                }
+                Dial::Stabilizer => {
+                    let steps = (eff / STABILIZER_POINTS_PER_STEP).round();
+                    app.stabilizer = stabilizer_step(from, steps);
                 }
             }
         }
         match scrub.end {
             Some(End::Cancel) => {
                 match scrub.dial {
-                    Dial::Size => brush.size = from,
-                    Dial::Opacity => brush.opacity = from,
+                    Dial::Size => app.active_brush_mut().size = from,
+                    Dial::Opacity => app.active_brush_mut().opacity = from,
+                    Dial::Stabilizer => app.stabilizer = from,
                 }
                 self.tablet.scrub = None;
             }
@@ -441,6 +476,7 @@ impl AppUi {
         enum Cell {
             Menu,
             Brush,
+            Tools,
             Color,
             Layers,
             Pick,
@@ -448,6 +484,7 @@ impl AppUi {
         let mut cells = [
             Cell::Menu,
             Cell::Brush,
+            Cell::Tools,
             Cell::Color,
             Cell::Layers,
             Cell::Pick,
@@ -465,7 +502,8 @@ impl AppUi {
                 surface_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let cell_size = vec2(56.0, 56.0);
+                        let width = (rect.width() - 2.0 * PAD - 5.0 * 4.0) / 6.0;
+                        let cell_size = vec2(width, 56.0);
                         for cell in cells {
                             match cell {
                                 Cell::Menu => {
@@ -494,6 +532,14 @@ impl AppUi {
                                         } else {
                                             app.set_mode(ToolMode::Paint);
                                         }
+                                    }
+                                }
+                                Cell::Tools => {
+                                    let (icon, word, on) = tools_face(app);
+                                    let r = labelled_icon(ui, icon, word, cell_size, on, true);
+                                    self.rects.insert("tools", r.rect);
+                                    if r.clicked() {
+                                        toggled = Some(Panel::Tools);
                                     }
                                 }
                                 Cell::Color => {
@@ -609,6 +655,15 @@ impl AppUi {
                                 self.open == Some(Panel::Stroke),
                             );
                             self.rects.insert("opacity", op_r.rect);
+
+                            let r = stabilizer_tile(
+                                ui,
+                                app.stabilizer,
+                                vec2(cell_w, tile_h),
+                                !compact,
+                                self.open == Some(Panel::Stroke),
+                            );
+                            self.rects.insert("stabilizer", r.rect);
                         }
 
                         let word = if compact { "" } else { "Undo" };
@@ -655,6 +710,7 @@ impl AppUi {
         let tile = match scrub.dial {
             Dial::Size => self.rects.get("size"),
             Dial::Opacity => self.rects.get("opacity"),
+            Dial::Stabilizer => self.rects.get("stabilizer"),
         };
         let center_y = tile.map_or(strip.center().y, |r| r.center().y);
         let size = vec2(132.0, 160.0);
@@ -728,6 +784,24 @@ impl AppUi {
                                 TEXT,
                             );
                         }
+                        Dial::Stabilizer => {
+                            painter.text(
+                                pos2(rect.center().x, rect.top() + 22.0),
+                                Align2::CENTER_CENTER,
+                                "Stabilizer",
+                                egui::FontId::proportional(14.0),
+                                DIM,
+                            );
+                            let room = Rect::from_center_size(rect.center(), vec2(100.0, 40.0));
+                            paint_steadied_line(painter, room, app.stabilizer, 3.0);
+                            painter.text(
+                                pos2(rect.center().x, rect.bottom() - 20.0),
+                                Align2::CENTER_CENTER,
+                                format_stabilizer(app.stabilizer),
+                                egui::FontId::proportional(20.0),
+                                TEXT,
+                            );
+                        }
                     }
                 });
             });
@@ -739,19 +813,11 @@ impl AppUi {
         };
         let (area_name, title, pinnable, fixed_height) = match panel {
             Panel::File => ("tablet menu", "Menu", false, true),
-            Panel::Brushes => (
-                "tablet brushes",
-                if app.mode() == ToolMode::Erase {
-                    "Eraser"
-                } else {
-                    "Brushes"
-                },
-                true,
-                true,
-            ),
+            Panel::Brushes => ("tablet brushes", "Brushes", true, true),
             Panel::Color => ("tablet colors", "Colour", true, true),
             Panel::Layers => ("tablet layers", "Layers", true, true),
             Panel::Stroke => ("tablet stroke", "Stroke", false, false),
+            Panel::Tools => ("tablet tools", "Tools", false, false),
         };
         let inside_w = (rect.width() - 2.0 * PAD).max(1.0);
         let inside_h = (rect.height() - 2.0 * PAD).max(1.0);
@@ -801,6 +867,9 @@ impl AppUi {
                     let room = (panel_bottom - content_top).max(64.0);
 
                     match panel {
+                        Panel::Tools => {
+                            menu_done = tools(ui, app, inside_w, &mut self.rects);
+                        }
                         Panel::Stroke => {
                             self.stroke_panel(ui, app, inside_w);
                         }
@@ -840,6 +909,15 @@ impl AppUi {
     fn stroke_panel(&mut self, ui: &mut Ui, app: &mut App, width: f32) {
         let slider_w = (width - 2.0 * 48.0 - 16.0).max(80.0);
 
+        if app.mode() == ToolMode::Erase {
+            let text = format!("Erases like: {}", app.shelf.eraser.name);
+            let r = ui.add(egui::Button::new(text).min_size(vec2(width, 48.0)));
+            self.rects.insert("eraser brush", r.rect);
+            if r.clicked() {
+                self.open = Some(Panel::Brushes);
+                self.tablet.adjust = false;
+            }
+        }
         // Size block
         let size = app.active_brush().size;
         stroke_heading(ui, "Size", &format_size(size));
@@ -865,7 +943,8 @@ impl AppUi {
         });
         // Six size presets: 2, 6, 12, 24, 60, 200
         ui.horizontal(|ui| {
-            let gap = ((width - 6.0 * 48.0) / 5.0).max(4.0);
+            // "200" is a little wider.
+            let gap = ((width - 6.0 * 48.0 - 8.0) / 5.0).max(4.0);
             ui.spacing_mut().item_spacing.x = gap;
             let current = app.active_brush().size;
             for preset in SIZE_PRESETS {
@@ -907,32 +986,36 @@ impl AppUi {
         });
 
         ui.add_space(4.0);
-        // Steady block
-        let steady = app.active_brush().stabilizer;
-        stroke_heading(ui, "Steady", &percent(steady));
+        // Stabilizer block
+        stroke_heading(ui, "Stabilizer", &format_stabilizer(app.stabilizer));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let less = icon_button(ui, Icon::Minus, false, true);
-            self.rects.insert("steady less", less.rect);
+            self.rects.insert("stabilizer less", less.rect);
             if less.clicked() {
-                let b = app.active_brush_mut();
-                b.stabilizer = (b.stabilizer - 0.05).clamp(0.0, 1.0);
+                app.stabilizer = stabilizer_step(app.stabilizer, -1.0);
             }
             let slider = tablet_wide_slider(
                 ui,
-                "steady slider",
-                &mut app.active_brush_mut().stabilizer,
+                "stabilizer slider",
+                &mut app.stabilizer,
                 0.0..=1.0,
                 slider_w,
             );
-            self.rects.insert("steady slider", slider.rect);
+            self.rects.insert("stabilizer slider", slider.rect);
             let more = icon_button(ui, Icon::Add, false, true);
-            self.rects.insert("steady more", more.rect);
+            self.rects.insert("stabilizer more", more.rect);
             if more.clicked() {
-                let b = app.active_brush_mut();
-                b.stabilizer = (b.stabilizer + 0.05).clamp(0.0, 1.0);
+                app.stabilizer = stabilizer_step(app.stabilizer, 1.0);
             }
         });
+        let own = app.active_brush().stabilizer;
+        let note = if own > app.stabilizer {
+            format!("This brush always uses at least {}.", percent(own))
+        } else {
+            "Calms shaky lines, with every brush.".into()
+        };
+        ui.label(RichText::new(note).size(13.0).color(DIM));
     }
 
     fn tablet_brushes(
@@ -943,13 +1026,23 @@ impl AppUi {
         width: f32,
         room: f32,
     ) {
-        if app.mode() == ToolMode::Erase {
-            list(ui, "tablet eraser settings", room, |ui| {
-                brush_settings(ui, app.active_brush_mut(), &mut self.rects);
-            });
-            return;
-        }
         let tab_w = ((width - 8.0) * 0.5).max(48.0);
+        let erasing = app.mode() == ToolMode::Erase;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (mode, name, text) in [
+                (ToolMode::Paint, "paint tab", "To paint"),
+                (ToolMode::Erase, "erase tab", "To erase"),
+            ] {
+                let on = erasing == (mode == ToolMode::Erase);
+                let r = toggle_button(ui, on, text, vec2(tab_w, 48.0));
+                self.rects.insert(name, r.rect);
+                if r.clicked() {
+                    app.set_mode(mode);
+                }
+            }
+        });
+        let room = room - 56.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let choose = toggle_button(ui, !self.tablet.adjust, "Choose", vec2(tab_w, 48.0));
@@ -996,7 +1089,9 @@ impl AppUi {
             }
         } else {
             list(ui, "tablet brush settings", left_h, |ui| {
-                tip_settings(ui, app, &mut self.rects);
+                if !erasing {
+                    tip_settings(ui, app, &mut self.rects);
+                }
                 brush_settings(ui, app.active_brush_mut(), &mut self.rects);
             });
         }
@@ -1143,7 +1238,7 @@ impl AppUi {
                         }
                     });
                     for line in [
-                        "Drag Size or Opacity up and down, or tap them for sliders.",
+                        "Drag Size, Opacity or Stabilizer up and down, or tap for sliders.",
                         "Tap with two fingers to undo, with three to redo.",
                         "Everything else is under Menu.",
                     ] {
@@ -1329,6 +1424,69 @@ fn opacity_tile(
         );
     }
     response
+}
+
+/// Looks like the settings above it, with a line that gets calmer.
+fn stabilizer_tile(
+    ui: &mut Ui,
+    share: f32,
+    cell: egui::Vec2,
+    show_word: bool,
+    open: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(cell, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), RAISED);
+    if open {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.5, ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+    let text = |y, text: String, size, color| {
+        let font = egui::FontId::proportional(size);
+        painter.text(
+            pos2(rect.center().x, y),
+            Align2::CENTER_CENTER,
+            text,
+            font,
+            color,
+        );
+    };
+    let center = if show_word {
+        text(rect.bottom() - 25.0, "Stabilizer".into(), 11.0, DIM);
+        text(rect.bottom() - 11.0, format_stabilizer(share), 12.5, TEXT);
+        pos2(rect.center().x, rect.top() + 16.0)
+    } else {
+        rect.center()
+    };
+    paint_steadied_line(
+        painter,
+        Rect::from_center_size(center, vec2(38.0, 16.0)),
+        share,
+        2.0,
+    );
+    response
+}
+
+/// What the stabilizer does: shaky at 0, smooth at 1.
+fn paint_steadied_line(painter: &egui::Painter, room: Rect, share: f32, width: f32) {
+    let points = (0..=48).map(|i| {
+        let t = i as f32 / 48.0;
+        let sweep = (t * std::f32::consts::TAU).sin() * 0.28;
+        let shake = (t * 41.0).sin() * 0.14 + (t * 67.0).sin() * 0.08;
+        let y = sweep + shake * (1.0 - share.clamp(0.0, 1.0));
+        pos2(
+            egui::lerp(room.x_range(), t),
+            room.center().y - y * room.height(),
+        )
+    });
+    painter.add(egui::Shape::line(
+        points.collect(),
+        Stroke::new(width, TEXT),
+    ));
 }
 
 fn paint_checker_disc(painter: &egui::Painter, rect: Rect, radius: f32) {

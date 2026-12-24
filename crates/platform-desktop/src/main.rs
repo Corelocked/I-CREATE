@@ -7,7 +7,7 @@ mod pen;
 
 use app_shell::{
     Action, BenchReport, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent, Interface,
-    KeyPress, ShellRequest, SurfaceInfo,
+    KeyPress, SelectionOp, ShellRequest, SurfaceInfo, ToolMode,
 };
 use core_engine::{CanvasSize, InputSample, Phase, PointerButton, Tool};
 use glam::Vec2;
@@ -482,7 +482,18 @@ fn shortcut(code: KeyCode, modifiers: ModifiersState, repeat: bool) -> Option<Ac
         KeyCode::KeyS if ctrl => Action::Save,
         KeyCode::KeyO if ctrl => Action::OpenFile,
         KeyCode::KeyE if ctrl => Action::Export,
+        KeyCode::KeyA if ctrl => Action::Selection(SelectionOp::All),
+        KeyCode::KeyD if ctrl => Action::Selection(SelectionOp::Nothing),
+        KeyCode::KeyI if ctrl && shift => Action::Selection(SelectionOp::Invert),
         _ if ctrl => return None,
+        KeyCode::Delete => Action::Selection(SelectionOp::Erase),
+        KeyCode::Enter => Action::Confirm,
+        KeyCode::KeyL => Action::UseTool(ToolMode::Lasso),
+        KeyCode::KeyW => Action::UseTool(ToolMode::Wand),
+        KeyCode::KeyG => Action::UseTool(ToolMode::Fill),
+        KeyCode::KeyV => Action::UseTool(ToolMode::Move),
+        KeyCode::KeyM => Action::MirrorView,
+        KeyCode::Escape => Action::Abandon,
         KeyCode::Digit0 => Action::FitView,
         KeyCode::Digit1 => Action::ActualSize,
         KeyCode::KeyR => Action::ResetRotation,

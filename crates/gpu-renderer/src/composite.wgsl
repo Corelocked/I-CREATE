@@ -10,6 +10,7 @@ struct Paint {
 @group(0) @binding(1) var base: texture_2d<f32>;
 @group(0) @binding(2) var mask: texture_2d<f32>;
 @group(0) @binding(3) var tail: texture_2d<f32>;
+@group(0) @binding(4) var selection: texture_2d<f32>;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -17,12 +18,18 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     return vec4f(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
+// A single pixel stands for the whole tile.
+fn stretched(t: texture_2d<f32>, p: vec2i) -> f32 {
+    return textureLoad(t, min(p, vec2i(textureDimensions(t)) - 1), 0).r;
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let p = vec2i(pos.xy);
     let below = textureLoad(base, p, 0);
-    let m = textureLoad(mask, p, 0).r;
-    let a = (m + textureLoad(tail, p, 0).r * (1.0 - m)) * paint.opacity;
+    let m = stretched(mask, p);
+    let coverage = m + textureLoad(tail, p, 0).r * (1.0 - m);
+    let a = coverage * paint.opacity * stretched(selection, p);
     if (paint.lock_alpha != 0u) {
         // Recolour what is there. That leaves nothing for an eraser to do.
         let color = select(vec4f(paint.color, 1.0) * below.a, below, paint.erase != 0u);

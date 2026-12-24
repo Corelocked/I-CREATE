@@ -1,7 +1,7 @@
 //! Blend modes. The functions here are the definition; the shader has to match them.
 
-/// The usual set, with the formulas of the W3C compositing specification, which Photoshop and
-/// most painting apps share.
+/// The usual set. Where the W3C compositing specification has a formula, it is that one, which
+/// Photoshop and most painting apps share. The shader knows them by their order here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BlendMode {
     #[default]
@@ -22,24 +22,42 @@ pub enum BlendMode {
     Saturation,
     Color,
     Luminosity,
+    LinearBurn,
+    DarkerColor,
+    LighterColor,
+    VividLight,
+    LinearLight,
+    PinLight,
+    HardMix,
+    Subtract,
+    Divide,
 }
 
 impl BlendMode {
     /// In menu order.
-    pub const ALL: [BlendMode; 17] = [
+    pub const ALL: [BlendMode; 26] = [
         BlendMode::Normal,
         BlendMode::Darken,
         BlendMode::Multiply,
         BlendMode::ColorBurn,
+        BlendMode::LinearBurn,
+        BlendMode::DarkerColor,
         BlendMode::Lighten,
         BlendMode::Screen,
         BlendMode::ColorDodge,
         BlendMode::Add,
+        BlendMode::LighterColor,
         BlendMode::Overlay,
         BlendMode::SoftLight,
         BlendMode::HardLight,
+        BlendMode::VividLight,
+        BlendMode::LinearLight,
+        BlendMode::PinLight,
+        BlendMode::HardMix,
         BlendMode::Difference,
         BlendMode::Exclusion,
+        BlendMode::Subtract,
+        BlendMode::Divide,
         BlendMode::Hue,
         BlendMode::Saturation,
         BlendMode::Color,
@@ -71,6 +89,15 @@ impl BlendMode {
             BlendMode::Saturation => "saturation",
             BlendMode::Color => "color",
             BlendMode::Luminosity => "luminosity",
+            BlendMode::LinearBurn => "linear-burn",
+            BlendMode::DarkerColor => "darker-color",
+            BlendMode::LighterColor => "lighter-color",
+            BlendMode::VividLight => "vivid-light",
+            BlendMode::LinearLight => "linear-light",
+            BlendMode::PinLight => "pin-light",
+            BlendMode::HardMix => "hard-mix",
+            BlendMode::Subtract => "subtract",
+            BlendMode::Divide => "divide",
         }
     }
 
@@ -85,26 +112,10 @@ impl BlendMode {
             BlendMode::Normal => s,
             BlendMode::Darken => each(f32::min),
             BlendMode::Multiply => each(|b, s| b * s),
-            BlendMode::ColorBurn => each(|b, s| {
-                if b >= 0.9999 {
-                    1.0
-                } else if s <= 0.0 {
-                    0.0
-                } else {
-                    1.0 - ((1.0 - b) / s).min(1.0)
-                }
-            }),
+            BlendMode::ColorBurn => each(burn),
             BlendMode::Lighten => each(f32::max),
             BlendMode::Screen => each(screen),
-            BlendMode::ColorDodge => each(|b, s| {
-                if b <= 0.0 {
-                    0.0
-                } else if s >= 1.0 {
-                    1.0
-                } else {
-                    (b / (1.0 - s)).min(1.0)
-                }
-            }),
+            BlendMode::ColorDodge => each(dodge),
             BlendMode::Add => each(|b, s| (b + s).min(1.0)),
             BlendMode::Overlay => each(|b, s| hard_light(s, b)),
             BlendMode::SoftLight => each(|b, s| {
@@ -126,6 +137,23 @@ impl BlendMode {
             BlendMode::Saturation => set_lum(set_sat(b, sat(s)), lum(b)),
             BlendMode::Color => set_lum(s, lum(b)),
             BlendMode::Luminosity => set_lum(b, lum(s)),
+            BlendMode::LinearBurn => each(|b, s| (b + s - 1.0).max(0.0)),
+            BlendMode::DarkerColor if lum(s) < lum(b) => s,
+            BlendMode::LighterColor if lum(s) > lum(b) => s,
+            BlendMode::DarkerColor | BlendMode::LighterColor => b,
+            BlendMode::VividLight => each(|b, s| {
+                if s <= 0.5 {
+                    burn(b, 2.0 * s)
+                } else {
+                    dodge(b, 2.0 * s - 1.0)
+                }
+            }),
+            BlendMode::LinearLight => each(|b, s| (b + 2.0 * s - 1.0).clamp(0.0, 1.0)),
+            BlendMode::PinLight => each(|b, s| b.min(2.0 * s).max(2.0 * s - 1.0)),
+            // Leaves room for rounding: colours that add up to 1 are white.
+            BlendMode::HardMix => each(|b, s| if b + s >= 0.999 { 1.0 } else { 0.0 }),
+            BlendMode::Subtract => each(|b, s| (b - s).max(0.0)),
+            BlendMode::Divide => each(|b, s| (b / s.max(1e-6)).min(1.0)),
         }
     }
 
@@ -149,6 +177,26 @@ impl BlendMode {
         let color = |i: usize| s[i] * outside + backdrop[i] * (1.0 - a_s) + a_s * ab * mixed[i];
         let alpha = if clip { ab } else { a_s + ab - a_s * ab };
         [color(0), color(1), color(2), alpha]
+    }
+}
+
+fn burn(b: f32, s: f32) -> f32 {
+    if b >= 0.9999 {
+        1.0
+    } else if s <= 0.0 {
+        0.0
+    } else {
+        1.0 - ((1.0 - b) / s).min(1.0)
+    }
+}
+
+fn dodge(b: f32, s: f32) -> f32 {
+    if b <= 0.0 {
+        0.0
+    } else if s >= 1.0 {
+        1.0
+    } else {
+        (b / (1.0 - s)).min(1.0)
     }
 }
 
@@ -226,6 +274,19 @@ mod tests {
             [0.25, 0.75, 1.0],
         );
         check(BlendMode::Add, GREY, [0.7, 0.2, 0.0], [1.0, 0.7, 0.5]);
+        let pale = [1.0, 0.8, 0.3];
+        check(
+            BlendMode::LinearBurn,
+            pale,
+            [0.6, 0.7, 0.2],
+            [0.6, 0.5, 0.0],
+        );
+        let mixed = [0.9, 0.6, 0.1];
+        check(BlendMode::LinearLight, GREY, mixed, [1.0, 0.7, 0.0]);
+        check(BlendMode::PinLight, GREY, mixed, [0.8, 0.5, 0.2]);
+        check(BlendMode::HardMix, GREY, mixed, [1.0, 1.0, 0.0]);
+        check(BlendMode::Divide, GREY, [1.0, 0.5, 0.0], [0.5, 1.0, 1.0]);
+        check(BlendMode::Subtract, GREY, mixed, [0.0, 0.0, 0.4]);
         check(BlendMode::Color, GREY, GREY, GREY);
         check(BlendMode::Luminosity, [1.0, 0.0, 0.0], [1.0; 3], [1.0; 3]);
     }

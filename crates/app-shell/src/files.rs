@@ -448,6 +448,7 @@ fn preview(renderer: &mut Renderer, side: f32) -> Picture {
         pan: Vec2::ZERO,
         zoom,
         rotation: 0.0,
+        mirrored: false,
     };
     Picture {
         width,
@@ -552,7 +553,7 @@ mod tests {
             r.canvas.edit_layers(&r.gpu, |layers| {
                 let layer = layers.get_mut(id).unwrap();
                 layer.opacity = 1.0 - i as f32 * 0.03;
-                layer.blend = BlendMode::ALL[i % 17];
+                layer.blend = BlendMode::ALL[i % BlendMode::ALL.len()];
                 layer.clip = i % 5 == 4;
             });
         }

@@ -1,15 +1,22 @@
 use crate::GpuContext;
 use crate::compositor::Compositor;
-use crate::history::{History, mapped_tiles, read_out};
+use crate::history::{Before, History, mapped_tiles, read_out};
 use crate::layer_tiles::LayerTiles;
+use crate::marks::{Mark, MarkPass};
+use crate::masks::Masks;
 use crate::snapshot::Snapshot;
 use crate::stroke::StrokePass;
 use crate::tile_pool::{MIP_LEVELS, PoolFull, TILE_BYTES, TilePool, TileSlot};
+use crate::transform::{LiftError, TransformPass, flip_sources};
 use brush_engine::{Dab, Paint};
 use bytemuck::{Pod, Zeroable};
-use core_engine::{CanvasSize, LayerId, LayerStack, TILE_SIZE, TileCoord, TileId, ViewTransform};
-use glam::Vec2;
+use core_engine::{
+    CanvasSize, Coverage, LayerId, LayerStack, Selection, TILE_SIZE, TileCoord, TileId,
+    ViewTransform, flood,
+};
+use glam::{Affine2, Vec2};
 use std::collections::HashMap;
+use std::sync::Arc;
 use wgpu::*;
 
 #[repr(C)]
@@ -65,6 +72,14 @@ pub struct GpuCanvas {
     /// The tiles in view when the last frame was drawn.
     visible: Vec<TileCoord>,
     stroke: StrokePass,
+    /// Only this can be painted on.
+    selection: Option<Arc<Selection>>,
+    /// The one whose edge is on the GPU, and how wide it is drawn.
+    outlined: Option<Arc<Selection>>,
+    outline_width: f32,
+    masks: Masks,
+    transform: TransformPass,
+    marks: MarkPass,
     history: History,
     view_buffer: Buffer,
     view_layout: BindGroupLayout,
@@ -98,6 +113,13 @@ fn flatten_line(source: Option<&[u8]>, paper: [f32; 4], target: &mut [u8]) {
         *out = [sum[0] * scale, sum[1] * scale, sum[2] * scale, sum[3]].map(|v| v.round() as u8);
     }
 }
+
+const ERASER: Paint = Paint {
+    color: [0.0; 3],
+    opacity: 1.0,
+    erase: true,
+    tip: None,
+};
 
 impl GpuCanvas {
     pub fn new(gpu: &GpuContext, size: CanvasSize, budget: TileBudget) -> Self {
@@ -141,6 +163,12 @@ impl GpuCanvas {
             size,
             pool: TilePool::new(device, budget.gpu_tiles),
             stroke: StrokePass::new(gpu),
+            selection: None,
+            outlined: None,
+            outline_width: 1.5,
+            masks: Masks::new(gpu),
+            transform: TransformPass::new(gpu),
+            marks: MarkPass::new(device),
             history: History::new(budget.undo_gpu_tiles, budget.undo_ram_bytes),
             layers: LayerStack::default(),
             before_edit: None,
@@ -173,7 +201,7 @@ impl GpuCanvas {
 
     /// Choose the layer to draw on. Not an undo step.
     pub fn select_layer(&mut self, gpu: &GpuContext, id: LayerId) -> bool {
-        self.end_stroke(gpu);
+        self.finish(gpu);
         self.revision += 1;
         self.layers.select(id)
     }
@@ -186,7 +214,7 @@ impl GpuCanvas {
         gpu: &GpuContext,
         edit: impl FnOnce(&mut LayerStack) -> R,
     ) -> R {
-        self.end_stroke(gpu);
+        self.finish(gpu);
         self.revision += 1;
         self.before_edit.get_or_insert_with(|| self.layers.clone());
         edit(&mut self.layers)
@@ -200,9 +228,15 @@ impl GpuCanvas {
         }
     }
 
+    /// End a stroke, or put down what is being moved.
+    fn finish(&mut self, gpu: &GpuContext) {
+        self.end_stroke(gpu);
+        self.end_move(gpu, true);
+    }
+
     /// Finish whatever is in progress, so that a new undo step can start.
     fn settle(&mut self, gpu: &GpuContext) {
-        self.end_stroke(gpu);
+        self.finish(gpu);
         self.commit_edit();
     }
 
@@ -326,6 +360,16 @@ impl GpuCanvas {
     }
 
     fn record(&mut self, replaced: Vec<(TileId, Option<TileSlot>)>, before: Option<LayerStack>) {
+        self.record_step(
+            replaced,
+            Before {
+                stack: before,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn record_step(&mut self, replaced: Vec<(TileId, Option<TileSlot>)>, before: Before) {
         self.revision += 1;
         self.history.push(replaced, before, &mut self.pool);
     }
@@ -497,7 +541,9 @@ impl GpuCanvas {
     /// Draws on the active layer. Any stroke still in progress is committed first.
     pub fn begin_stroke(&mut self, gpu: &GpuContext, paint: Paint) {
         self.settle(gpu);
-        self.stroke.begin(gpu, paint, self.layers.active());
+        let selection = self.selection.clone();
+        self.stroke
+            .begin(gpu, paint, self.layers.active(), selection);
     }
 
     /// Queue dabs for the next [`flush_stroke`](Self::flush_stroke).
@@ -519,8 +565,13 @@ impl GpuCanvas {
                 .release_hidden(&self.visible, &mut self.pool);
         }
         while self.pool.available() < needed && self.history.evict(gpu, &mut self.pool) {}
-        self.stroke
-            .flush(gpu, self.size, &mut self.pool, &mut self.tiles);
+        self.stroke.flush(
+            gpu,
+            self.size,
+            &mut self.masks,
+            &mut self.pool,
+            &mut self.tiles,
+        );
     }
 
     /// Make the stroke permanent and undoable.
@@ -537,21 +588,339 @@ impl GpuCanvas {
         self.stroke.finish(false, &mut self.pool, &mut self.tiles);
     }
 
+    pub fn selection(&self) -> Option<&Arc<Selection>> {
+        self.selection.as_ref()
+    }
+
+    /// Choose what can be painted on. `None` is everything.
+    pub fn select(&mut self, gpu: &GpuContext, new: Option<Selection>) {
+        self.settle(gpu);
+        if self.selection.as_deref() == new.as_ref() {
+            return;
+        }
+        let old = std::mem::replace(&mut self.selection, new.map(Arc::new));
+        let before = Before {
+            selection: Some(old),
+            ..Default::default()
+        };
+        // The document itself is still the same.
+        self.history.push(Vec::new(), before, &mut self.pool);
+    }
+
+    /// The area around a position where the picture has about the same colour.
+    pub fn flood(
+        &mut self,
+        gpu: &GpuContext,
+        start: Vec2,
+        tolerance: f32,
+    ) -> Result<Option<Selection>, PoolFull> {
+        let size = Vec2::new(self.size.width as f32, self.size.height as f32);
+        if start.cmplt(Vec2::ZERO).any() || start.cmpge(size).any() {
+            return Ok(None);
+        }
+        let pixels = self.flat_pixels(gpu)?;
+        Ok(flood(self.size, &pixels, start, tolerance))
+    }
+
+    /// Paint evenly on a region of the active layer, as far as it is selected.
+    pub fn fill(
+        &mut self,
+        gpu: &GpuContext,
+        paint: &Paint,
+        region: Selection,
+    ) -> Result<(), PoolFull> {
+        self.settle(gpu);
+        let region = match &self.selection {
+            None => Some(region),
+            Some(selection) => Selection::combine(
+                Some(selection),
+                Some(&region),
+                core_engine::Combine::Intersect,
+            ),
+        };
+        let Some(region) = region else { return Ok(()) };
+        let layer = self.layers.active();
+        let (id, lock_alpha) = (layer.id, layer.lock_alpha);
+        let replaced = self.fill_layer(gpu, paint, lock_alpha, id, &Arc::new(region))?;
+        if !replaced.is_empty() {
+            self.record(replaced, None);
+        }
+        Ok(())
+    }
+
+    /// Returns what each changed tile held before.
+    fn fill_layer(
+        &mut self,
+        gpu: &GpuContext,
+        paint: &Paint,
+        lock_alpha: bool,
+        layer: LayerId,
+        region: &Arc<Selection>,
+    ) -> Result<Vec<(TileId, Option<TileSlot>)>, PoolFull> {
+        self.make_room(region.tiles().count());
+        self.stroke.fill(
+            gpu,
+            paint,
+            lock_alpha,
+            layer,
+            region,
+            &mut self.masks,
+            &mut self.pool,
+            &mut self.tiles,
+            &mut self.history,
+        )
+    }
+
+    /// Remove the paint that is selected on the active layer.
+    pub fn erase_selected(&mut self, gpu: &GpuContext) -> Result<(), PoolFull> {
+        self.settle(gpu);
+        if let Some(selection) = self.selection.clone() {
+            let layer = self.layers.active().id;
+            let replaced = self.fill_layer(gpu, &ERASER, false, layer, &selection)?;
+            if !replaced.is_empty() {
+                self.record(replaced, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Put a copy of what is selected on a layer of its own, and with `cut` take it off the
+    /// active one. `Ok(false)` if there is no paint, or no room for another layer.
+    pub fn copy_selected(&mut self, gpu: &GpuContext, cut: bool) -> Result<bool, PoolFull> {
+        self.settle(gpu);
+        let Some(selection) = self.selection.clone() else {
+            return Ok(false);
+        };
+        let from = self.layers.active().id;
+        let shared: Vec<_> = self
+            .layer_tiles(from)
+            .into_iter()
+            .filter(|(tile, _)| selection.coverage(tile.coord).is_some())
+            .collect();
+        if shared.is_empty() {
+            return Ok(false);
+        }
+        let before = self.layers.clone();
+        let Some(copy) = self.layers.duplicate(from) else {
+            return Ok(false);
+        };
+        for (tile, slot) in shared {
+            let slot = self.pool.share(slot);
+            let tile = TileId {
+                layer: copy,
+                ..tile
+            };
+            self.tiles.set(tile, Some(slot));
+        }
+        let result = self.cut_out(gpu, copy, &selection).and_then(|()| {
+            if cut {
+                self.fill_layer(gpu, &ERASER, false, from, &selection)
+            } else {
+                Ok(Vec::new())
+            }
+        });
+        let mut replaced = match result {
+            Ok(replaced) => replaced,
+            Err(full) => {
+                for (_, slot) in self.take_layer_tiles(copy) {
+                    slot.into_iter().for_each(|slot| self.pool.release(slot));
+                }
+                self.layers = before;
+                return Err(full);
+            }
+        };
+        let added = self.layer_tiles(copy).into_iter();
+        replaced.extend(added.map(|(tile, _)| (tile, None)));
+        self.record(replaced, Some(before));
+        Ok(true)
+    }
+
+    /// Remove what is not selected, on a layer that only has paint in selected tiles.
+    fn cut_out(
+        &mut self,
+        gpu: &GpuContext,
+        layer: LayerId,
+        selection: &Selection,
+    ) -> Result<(), PoolFull> {
+        let Some(outside) = selection.inverted() else {
+            return Ok(());
+        };
+        let outside = outside.within(|coord| {
+            let part = selection.coverage(coord);
+            part.is_some_and(|c| *c != Coverage::Full)
+        });
+        let Some(outside) = outside else {
+            return Ok(());
+        };
+        for (_, slot) in self.fill_layer(gpu, &ERASER, false, layer, &Arc::new(outside))? {
+            slot.into_iter().for_each(|slot| self.pool.release(slot));
+        }
+        Ok(())
+    }
+
+    /// Pick up what is selected on the active layer, or all of it. Returns where the paint is.
+    /// It stays in place until [`set_move`](Self::set_move).
+    pub fn begin_move(&mut self, gpu: &GpuContext) -> Result<[Vec2; 2], LiftError> {
+        self.settle(gpu);
+        self.transform.lift(
+            gpu,
+            self.size,
+            self.layers.active().id,
+            self.selection.clone(),
+            &mut self.masks,
+            &self.pool,
+            &self.tiles,
+        )
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.transform.is_moving()
+    }
+
+    /// Where to put the paint, counted from where it was picked up.
+    pub fn set_move(&mut self, change: Affine2) {
+        self.transform.set_change(change);
+    }
+
+    /// Bring the canvas up to date with the move. Call once per frame.
+    pub fn flush_move(&mut self, gpu: &GpuContext) {
+        self.transform.show(
+            gpu,
+            self.size,
+            &mut self.masks,
+            &mut self.pool,
+            &mut self.tiles,
+            &mut self.history,
+        );
+    }
+
+    /// Put the paint down, or back where it was. Nothing is selected after moving it, as that
+    /// is no longer where the paint is.
+    pub fn end_move(&mut self, gpu: &GpuContext, keep: bool) {
+        if !self.is_moving() {
+            return;
+        }
+        if keep {
+            self.flush_move(gpu);
+        }
+        let replaced = self.transform.finish(keep, &mut self.pool, &mut self.tiles);
+        if !replaced.is_empty() {
+            let selection = self.selection.take().map(Some);
+            self.record_step(
+                replaced,
+                Before {
+                    selection,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    /// Mirror the whole canvas left to right, or upside down.
+    pub fn flip(&mut self, gpu: &GpuContext, vertical: bool) -> Result<(), PoolFull> {
+        self.settle(gpu);
+        self.flip_tiles(gpu, vertical)?;
+        self.record_step(
+            Vec::new(),
+            Before {
+                flip: Some(vertical),
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    fn flip_tiles(&mut self, gpu: &GpuContext, vertical: bool) -> Result<(), PoolFull> {
+        let ids: Vec<_> = self.layers.layers().iter().map(|l| l.id).collect();
+        let plans: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                let old = self.layer_tiles(id);
+                let sources = old.iter().map(|(tile, slot)| (tile.coord, *slot));
+                (id, old.len(), flip_sources(self.size, vertical, sources))
+            })
+            .collect();
+        // One layer at a time, so that each can use the memory of the one before. Paint can
+        // reach into more tiles than before.
+        let most = plans.iter().map(|(_, _, new)| new.len()).max().unwrap_or(0);
+        let growth = plans
+            .iter()
+            .map(|(_, old, new)| new.len().saturating_sub(*old));
+        let needed = most + growth.sum::<usize>();
+        loop {
+            // Those are not free once this layer no longer uses them.
+            let shared = self.tiles.iter().filter(|(_, s)| self.pool.is_shared(*s));
+            let needed = needed + shared.count();
+            self.make_room(needed);
+            if self.pool.available() >= needed {
+                break;
+            }
+            if !self.history.evict(gpu, &mut self.pool) {
+                self.pool.ran_out = true;
+                return Err(PoolFull);
+            }
+        }
+        for (layer, _, sources) in plans {
+            let mut work = Vec::with_capacity(sources.len());
+            for (coord, sources) in sources {
+                let slot = self.pool.alloc(&gpu.device).expect("counted above");
+                work.push((coord, sources, slot));
+            }
+            self.transform
+                .flip(gpu, self.size, vertical, &self.pool, &work);
+            let old = self.take_layer_tiles(layer);
+            old.into_iter()
+                .filter_map(|(_, slot)| slot)
+                .for_each(|slot| self.pool.release(slot));
+            for (coord, _, slot) in work {
+                let tile = TileId { layer, coord };
+                self.tiles.set(tile, Some(slot));
+                self.tiles.repainted(tile, slot);
+            }
+        }
+        if let Some(selection) = &mut self.selection {
+            *selection = Arc::new(selection.flipped(vertical));
+        }
+        Ok(())
+    }
+
+    /// Lines to show on top of the canvas, and how wide the edge of the selection is, in pixels
+    /// of the screen.
+    pub fn set_marks(&mut self, gpu: &GpuContext, marks: &[Mark], outline_width: f32) {
+        self.marks.set_marks(gpu, marks);
+        if self.outline_width != outline_width {
+            self.outline_width = outline_width;
+            self.outlined = None;
+        }
+    }
+
     /// Returns whether anything was undone. If there is no memory for it, nothing changes.
     pub fn undo(&mut self, gpu: &GpuContext) -> bool {
         self.settle(gpu);
+        if let Some(vertical) = self.history.next_flip(false)
+            && self.flip_tiles(gpu, vertical).is_err()
+        {
+            return false;
+        }
         self.make_room(self.history.tiles_needed(false));
         let (pool, tiles, layers) = (&mut self.pool, &mut self.tiles, &mut self.layers);
-        let done = self.history.undo(gpu, pool, tiles, layers);
+        let selection = &mut self.selection;
+        let done = self.history.undo(gpu, pool, tiles, layers, selection);
         self.revision += done as u64;
         done
     }
 
     pub fn redo(&mut self, gpu: &GpuContext) -> bool {
         self.settle(gpu);
+        if let Some(vertical) = self.history.next_flip(true)
+            && self.flip_tiles(gpu, vertical).is_err()
+        {
+            return false;
+        }
         self.make_room(self.history.tiles_needed(true));
         let (pool, tiles, layers) = (&mut self.pool, &mut self.tiles, &mut self.layers);
-        let done = self.history.redo(gpu, pool, tiles, layers);
+        let selection = &mut self.selection;
+        let done = self.history.redo(gpu, pool, tiles, layers, selection);
         self.revision += done as u64;
         done
     }
@@ -621,21 +990,22 @@ impl GpuCanvas {
             self.pipelines = Some(self.create_pipelines(&gpu.device, format));
         }
         let (sin, cos) = view.rotation.sin_cos();
+        let scale = view.scale();
         let (sx, sy) = (2.0 / viewport.x, -2.0 / viewport.y);
         let background = self.layers.background;
         let [r, g, b] = background.color;
         let uniform = ViewUniform {
             row_x: [
-                cos * view.zoom * sx,
-                -sin * view.zoom * sx,
+                cos * scale.x * sx,
+                -sin * scale.y * sx,
                 view.pan.x * sx - 1.0,
-                0.0,
+                viewport.x,
             ],
             row_y: [
-                sin * view.zoom * sy,
-                cos * view.zoom * sy,
+                sin * scale.x * sy,
+                cos * scale.y * sy,
                 view.pan.y * sy + 1.0,
-                0.0,
+                viewport.y,
             ],
             canvas_size: [self.size.width as f32, self.size.height as f32],
             zoom: view.zoom,
@@ -655,7 +1025,7 @@ impl GpuCanvas {
             gpu,
             encoder,
             &self.layers,
-            self.stroke.is_active(),
+            self.stroke.is_active() || self.transform.is_moving(),
             &mut self.tiles,
             &mut self.pool,
             &mut self.history,
@@ -700,6 +1070,20 @@ impl GpuCanvas {
         }
         gpu.queue
             .write_buffer(&self.instances, 0, bytemuck::cast_slice(&quads));
+
+        self.marks.prepare(&gpu.device, format, &self.view_layout);
+        let same = match (&self.selection, &self.outlined) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            let lines = self.selection.as_ref().map(|s| s.outline());
+            self.marks
+                .set_outline(gpu, &lines.unwrap_or_default(), self.outline_width);
+            self.outlined.clone_from(&self.selection);
+        }
+        self.marks.show_outline(!self.transform.is_moving());
     }
 
     pub(crate) fn draw(&self, pass: &mut RenderPass<'_>) {
@@ -713,6 +1097,7 @@ impl GpuCanvas {
             pass.set_bind_group(1, self.pool.bind_group(*slab), &[]);
             pass.draw(0..4, range.clone());
         }
+        self.marks.draw(pass);
     }
 
     fn create_pipelines(&self, device: &Device, format: TextureFormat) -> Pipelines {

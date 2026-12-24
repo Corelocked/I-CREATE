@@ -5,6 +5,7 @@ use crate::gallery_view::{DIM, GalleryInfo, GalleryView};
 use crate::icons::{self, Icon};
 use crate::new_canvas::CanvasForm;
 use crate::tablet::{End, Hand, LONG_PRESS, Scrub, Tablet, is_palm, paint_labelled_icon};
+use crate::tool_view::{has_tool_bar, tool_bar, tools, tools_face};
 use crate::{Action, App, EditKey, FileRequest, KeyPress, LayerOp, Leave, Summary, ToolMode};
 use brush_engine::{Brush, Follow};
 use brush_io::BrushId;
@@ -151,6 +152,7 @@ pub(crate) enum Panel {
     Color,
     Layers,
     Stroke,
+    Tools,
 }
 
 /// A pointer that went down on the interface.
@@ -701,6 +703,8 @@ impl AppUi {
         } else {
             self.gallery.brushes.hide();
             self.tray(ctx, app, info);
+            let width = ctx.content_rect().width();
+            tool_bar(ctx, app, 0.0, width, &mut self.rects);
         }
         if let Some(new) = self.new_canvas.show(ctx) {
             app.file(FileRequest::Leave(Leave::New(new)));
@@ -729,10 +733,20 @@ impl AppUi {
                 Some(Panel::Layers) => self.panel(ctx, Align2::RIGHT_TOP, |ui, rects| {
                     layers(ui, app, info.layers, rects);
                 }),
+                Some(Panel::Tools) => {
+                    let mut chosen = false;
+                    self.panel(ctx, Align2::LEFT_TOP, |ui, rects| {
+                        chosen = tools(ui, app, PANEL_WIDTH, rects);
+                    });
+                    if chosen {
+                        self.open = None;
+                    }
+                }
                 Some(Panel::Stroke) | None => {}
             }
             if let Some(stats) = &info.stats {
-                let left_open = matches!(self.open, Some(Panel::Brushes | Panel::File));
+                let left_open =
+                    matches!(self.open, Some(Panel::Brushes | Panel::File | Panel::Tools));
                 let (align, offset) = if left_open {
                     (Align2::RIGHT_BOTTOM, vec2(-MARGIN, -MARGIN))
                 } else {
@@ -748,7 +762,8 @@ impl AppUi {
         if (self.interface == Interface::Desktop || gallery.is_some())
             && let Some((text, _)) = &self.notice
         {
-            area("notice", Align2::CENTER_BOTTOM, vec2(0.0, -40.0))
+            let above = if has_tool_bar(app) { 150.0 } else { 40.0 };
+            area("notice", Align2::CENTER_BOTTOM, vec2(0.0, -above))
                 .order(egui::Order::Tooltip)
                 .interactable(false)
                 .show(ctx, |ui| surface(ui).show(ui, |ui| ui.label(text)));
@@ -833,8 +848,13 @@ impl AppUi {
                         }
                     }
                     let erasing = mode == ToolMode::Erase;
-                    if button(ui, "eraser", Icon::Eraser, erasing, true, "Eraser") {
-                        app.set_mode(ToolMode::Erase);
+                    let hint = "Eraser. Press again to choose its brush";
+                    if button(ui, "eraser", Icon::Eraser, erasing, true, hint) {
+                        if erasing {
+                            toggled = Some(Panel::Brushes);
+                        } else {
+                            app.set_mode(ToolMode::Erase);
+                        }
                     }
                     let picking = mode == ToolMode::Pick;
                     let hint = "Pick a colour from the canvas";
@@ -845,6 +865,15 @@ impl AppUi {
                             ToolMode::Pick
                         };
                         app.set_mode(next);
+                    }
+                    let (icon, name, on) = tools_face(app);
+                    let hint = if on {
+                        name
+                    } else {
+                        "Select, fill, move, shapes"
+                    };
+                    if button(ui, "tools", icon, on, true, hint) {
+                        toggled = Some(Panel::Tools);
                     }
                     ui.separator();
                     let brush = app.active_brush_mut();
@@ -860,6 +889,9 @@ impl AppUi {
                         false,
                         percent,
                     );
+                    let format = |v: f32| if v < 0.005 { "Off".into() } else { percent(v) };
+                    let stabilizer = &mut app.stabilizer;
+                    tray_slider(ui, "Stabilizer", stabilizer, 0.0..=1.0, false, format);
                     ui.separator();
                     let swatch = swatch(ui, app.color(), vec2(BUTTON, BUTTON), false)
                         .on_hover_text("Colour");
@@ -893,6 +925,7 @@ impl AppUi {
             Some(Panel::File) => "files",
             Some(Panel::Brushes) => "brushes",
             Some(Panel::Color) => "colors",
+            Some(Panel::Tools) => "tools",
             _ => "layer list",
         };
         let x = if side == Align2::LEFT_TOP {
@@ -980,7 +1013,11 @@ fn brushes(
     strokes: &mut Strokes,
     rects: &mut HashMap<&'static str, Rect>,
 ) {
-    ui.horizontal(|ui| {
+    let erasing = app.mode() == ToolMode::Erase;
+    if erasing {
+        ui.label(egui::RichText::new("Erase with").strong());
+    }
+    let actions = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let mut button = |ui: &mut Ui, name, text, hint: &str| {
             let response = ui.button(text).on_hover_text(hint);
@@ -1003,8 +1040,11 @@ fn brushes(
         if confirmed {
             app.shelf.remove();
         }
-    });
-    if info.gallery.is_some() {
+    };
+    if !erasing {
+        ui.horizontal(actions);
+    }
+    if info.gallery.is_some() && !erasing {
         let button = egui::Button::new("All brushes...").min_size(vec2(PANEL_WIDTH, 32.0));
         let response = ui.add(button);
         rects.insert("all brushes", response.rect);
@@ -1038,14 +1078,27 @@ pub(crate) fn list(ui: &mut Ui, name: &'static str, height: f32, content: impl F
         .show(ui, content);
 }
 
+/// Its row in the list. Brushes start at 1.
+const PLAIN_ERASER: BrushId = BrushId(0);
+
+/// The brushes to paint with, or to erase with if that is what the user is doing.
 pub(crate) fn choose_brush(ui: &mut Ui, app: &mut App, strokes: &mut Strokes) {
     let look = look(ui);
     // Scroll there if it was not chosen by hand.
     let shown = egui::Id::unique("shown brush");
-    let chosen = app.shelf.id();
+    let erasing = app.mode() == ToolMode::Erase;
+    let brushes = app.shelf.brushes();
+    let chosen = if erasing {
+        let index = app.shelf.eraser_index();
+        index.map_or(PLAIN_ERASER, |index| brushes[index].0)
+    } else {
+        app.shelf.id()
+    };
     let is_new = ui.data(|d| d.get_temp(shown)) != Some(chosen);
     let mut clicked = None;
-    for (index, (id, brush)) in app.shelf.brushes().iter().enumerate() {
+    let plain = erasing.then(|| (PLAIN_ERASER, Brush::eraser()));
+    let brushes = brushes.iter().enumerate().map(|(i, b)| (Some(i), b));
+    for (index, (id, brush)) in plain.iter().map(|b| (None, b)).chain(brushes) {
         let selected = *id == chosen;
         let (rect, response) = ui.allocate_exact_size(vec2(look.list, look.row), Sense::click());
         if ui.is_rect_visible(rect) {
@@ -1081,8 +1134,10 @@ pub(crate) fn choose_brush(ui: &mut Ui, app: &mut App, strokes: &mut Strokes) {
     if !ui.is_sizing_pass() {
         ui.data_mut(|d| d.insert_temp(shown, chosen));
     }
-    if let Some(index) = clicked {
-        app.choose_brush(index);
+    match clicked {
+        Some(index) if erasing => app.shelf.choose_eraser(index),
+        Some(Some(index)) => app.choose_brush(index),
+        _ => {}
     }
 }
 
@@ -1134,7 +1189,7 @@ pub(crate) fn brush_settings(
             response
         };
     let heading = |ui: &mut Ui, text| ui.label(egui::RichText::new(text).strong());
-    setting(ui, "Steady", &mut brush.stabilizer, 0.0..=1.0, &percent);
+    setting(ui, "Stabilizer", &mut brush.stabilizer, 0.0..=1.0, &percent);
     setting(ui, "Thin start", &mut brush.taper_start, 0.0..=10.0, &times);
     setting(ui, "Thin end", &mut brush.taper_end, 0.0..=10.0, &times);
     setting(ui, "Flow", &mut brush.flow, 0.01..=1.0, &percent);
@@ -1711,7 +1766,7 @@ fn swatch(ui: &mut Ui, color: [f32; 3], size: egui::Vec2, selected: bool) -> Res
 }
 
 /// Label and value above a compact slider.
-fn tray_slider(
+pub(crate) fn tray_slider(
     ui: &mut Ui,
     label: &str,
     value: &mut f32,
@@ -1916,5 +1971,14 @@ fn blend_name(mode: BlendMode) -> &'static str {
         BlendMode::Saturation => "Saturation",
         BlendMode::Color => "Color",
         BlendMode::Luminosity => "Luminosity",
+        BlendMode::LinearBurn => "Linear burn",
+        BlendMode::DarkerColor => "Darker color",
+        BlendMode::LighterColor => "Lighter color",
+        BlendMode::VividLight => "Vivid light",
+        BlendMode::LinearLight => "Linear light",
+        BlendMode::PinLight => "Pin light",
+        BlendMode::HardMix => "Hard mix",
+        BlendMode::Subtract => "Subtract",
+        BlendMode::Divide => "Divide",
     }
 }

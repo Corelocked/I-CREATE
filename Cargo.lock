@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "app-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brush-engine",
  "brush-io",
@@ -261,14 +261,14 @@ dependencies = [
 
 [[package]]
 name = "brush-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam",
 ]
 
 [[package]]
 name = "brush-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brush-engine",
  "png",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "core-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam",
 ]
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "document-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "core-engine",
  "png",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "gpu-renderer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "brush-engine",
  "bytemuck",
@@ -1827,7 +1827,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-android"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "android_logger",
  "app-shell",
@@ -1842,7 +1842,7 @@ dependencies = [
 
 [[package]]
 name = "platform-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "app-shell",
  "core-engine",
@@ -2374,7 +2374,7 @@ checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
 
 [[package]]
 name = "switch-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "image",

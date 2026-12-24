@@ -55,6 +55,15 @@ fn mix_colors(b: vec3f, s: vec3f) -> vec3f {
         case 14u: { return set_lum(set_sat(b, sat(s)), lum(b)); }
         case 15u: { return set_lum(s, lum(b)); }
         case 16u: { return set_lum(b, lum(s)); }
+        case 17u: { return max(b + s - 1.0, vec3f(0.0)); }
+        case 18u: { return select(b, s, lum(s) < lum(b)); }
+        case 19u: { return select(b, s, lum(s) > lum(b)); }
+        case 20u: { return vec3f(vivid(b.r, s.r), vivid(b.g, s.g), vivid(b.b, s.b)); }
+        case 21u: { return clamp(b + 2.0 * s - 1.0, vec3f(0.0), vec3f(1.0)); }
+        case 22u: { return max(min(b, 2.0 * s), 2.0 * s - 1.0); }
+        case 23u: { return select(vec3f(0.0), vec3f(1.0), b + s >= vec3f(0.999)); }
+        case 24u: { return max(b - s, vec3f(0.0)); }
+        case 25u: { return min(b / max(s, vec3f(1e-6)), vec3f(1.0)); }
         default: { return s; }
     }
 }
@@ -70,6 +79,11 @@ fn dodge(b: f32, s: f32) -> f32 {
     if (b <= 0.0) { return 0.0; }
     if (s >= 1.0) { return 1.0; }
     return min(b / (1.0 - s), 1.0);
+}
+
+fn vivid(b: f32, s: f32) -> f32 {
+    if (s <= 0.5) { return burn(b, 2.0 * s); }
+    return dodge(b, 2.0 * s - 1.0);
 }
 
 fn screen(b: vec3f, s: vec3f) -> vec3f {

@@ -15,6 +15,8 @@ mod new_canvas;
 mod shelf;
 mod stats;
 mod tablet;
+mod tool_view;
+mod tools;
 mod ui;
 
 pub use brush_io::EXTENSION as BRUSHES_EXTENSION;
@@ -22,7 +24,7 @@ pub use core_engine::CanvasSize;
 pub use document_io::EXTENSION as DOCUMENT_EXTENSION;
 
 pub use app::{
-    Action, App, CanvasOp, EditKey, FingerPaint, InputEvent, KeyPress, LayerOp, PenStatus, ToolMode,
+    Action, App, CanvasOp, EditKey, FingerPaint, InputEvent, KeyPress, LayerOp, PenStatus,
 };
 pub use brush_preview::BrushPreviews;
 pub use demo::fill_test_layers;
@@ -34,4 +36,5 @@ pub use new_canvas::NewCanvas;
 pub use shelf::Shelf;
 pub use stats::{FrameStats, Summary};
 pub use tablet::{Hand, StripHeight, TabletSettings};
+pub use tools::{Placement, SelectionOp, ToolMode};
 pub use ui::{AppUi, Interface, StatsInfo, UiInfo};

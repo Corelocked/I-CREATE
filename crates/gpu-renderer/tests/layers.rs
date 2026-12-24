@@ -66,6 +66,7 @@ fn show(r: &mut Renderer) -> Vec<u8> {
         pan: Vec2::ZERO,
         zoom: 1.0,
         rotation: 0.0,
+        mirrored: false,
     };
     r.render_to_pixels((SIZE.width, SIZE.height), &view, false)
 }
@@ -109,7 +110,7 @@ fn random_document(r: &mut Renderer, random: &mut Random, count: usize) -> Pixel
             layer.clip = random.next(3) == 0;
             layer.visible = random.next(6) > 0;
             if random.next(2) == 0 {
-                layer.blend = BlendMode::ALL[random.next(17) as usize];
+                layer.blend = BlendMode::ALL[random.next(BlendMode::ALL.len() as u32) as usize];
             }
         });
     }
@@ -444,6 +445,7 @@ fn a_tight_budget_gives_up_hidden_views_before_paint() {
             pan: Vec2::new(x as f32 * -256.0, 0.0),
             zoom: 1.0,
             rotation: 0.0,
+            mirrored: false,
         };
         let got = r.render_to_pixels((256, 256), &view, false);
         for y in 1..255 {
