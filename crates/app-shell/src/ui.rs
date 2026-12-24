@@ -1,5 +1,6 @@
 use crate::app::PALM_GUARD;
 use crate::brush_view::{Strokes, shortened};
+use crate::film_view::FilmView;
 use crate::gallery::PictureKey;
 use crate::gallery_view::{DIM, GalleryInfo, GalleryView};
 use crate::icons::{self, Icon};
@@ -172,6 +173,7 @@ pub struct AppUi {
     pub gallery: GalleryView,
     pub new_canvas: CanvasForm,
     pub(crate) maker: Maker,
+    pub film: FilmView,
     interface: Interface,
     ctx: egui::Context,
     started: Instant,
@@ -222,6 +224,7 @@ impl AppUi {
             gallery: GalleryView::default(),
             new_canvas: CanvasForm::default(),
             maker: Maker::default(),
+            film: FilmView::default(),
             interface,
             ctx,
             started: Instant::now(),
@@ -530,6 +533,11 @@ impl AppUi {
         self.dirty = true;
     }
 
+    pub(crate) fn open_film(&mut self, film: crate::film::Film) {
+        self.film.open(film);
+        self.dirty = true;
+    }
+
     pub fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now() + NOTICE_TIME));
         self.dirty = true;
@@ -575,7 +583,7 @@ impl AppUi {
             self.tablet.set_hand(Hand::Right);
             return true;
         }
-        if self.leaving.take().is_some() || self.new_canvas.close() {
+        if self.leaving.take().is_some() || self.new_canvas.close() || self.film.close() {
             return true;
         }
         if self.open.take().is_some() {
@@ -739,6 +747,10 @@ impl AppUi {
                 self.open = Some(Panel::Brushes);
             }
         }
+        if app.in_gallery {
+            self.film.close();
+        }
+        self.film.show(ctx, app, &mut self.rects);
         if let Some(new) = self.new_canvas.show(ctx) {
             app.file(FileRequest::Leave(Leave::New(new)));
         }
@@ -916,19 +928,13 @@ impl AppUi {
                         toggled = Some(Panel::Tools);
                     }
                     ui.separator();
+                    let opacity = app.opacity_name();
                     let brush = app.active_brush_mut();
                     let sizes = Brush::MIN_SIZE..=Brush::MAX_SIZE;
                     tray_slider(ui, "Size", &mut brush.size, sizes, true, |v| {
                         format!("{v:.0} px")
                     });
-                    tray_slider(
-                        ui,
-                        "Opacity",
-                        &mut brush.opacity,
-                        0.01..=1.0,
-                        false,
-                        percent,
-                    );
+                    tray_slider(ui, opacity, &mut brush.opacity, 0.01..=1.0, false, percent);
                     let format = |v: f32| if v < 0.005 { "Off".into() } else { percent(v) };
                     let stabilizer = &mut app.stabilizer;
                     tray_slider(ui, "Stabilizer", stabilizer, 0.0..=1.0, false, format);
@@ -1021,6 +1027,7 @@ pub(crate) fn files(
         ("save", "Save", FileRequest::Save),
         ("save as", save_as, FileRequest::SaveAs),
         ("export", "Export as PNG...", FileRequest::Export),
+        ("timelapse", "Timelapse...", FileRequest::ShowTimelapse),
     ];
     if info.gallery.is_some() && !kept {
         entries.push(("keep", "Add to the gallery", FileRequest::Keep));
@@ -1053,12 +1060,13 @@ fn brushes(
     strokes: &mut Strokes,
     rects: &mut HashMap<&'static str, Rect>,
 ) {
-    let tool = app.mode().own_brush();
+    let tool = app.mode().chosen_brush();
     if let Some(tool) = tool {
         let text = match tool {
             OwnBrush::Eraser => "Erase with",
             OwnBrush::Smudge => "Smudge with",
             OwnBrush::Blur => "Blur with",
+            OwnBrush::Liquify => "Liquify",
         };
         ui.label(egui::RichText::new(text).strong());
     }
@@ -1108,7 +1116,7 @@ fn brushes(
         if tool.is_none() {
             tip_settings(ui, app, rects);
         }
-        brush_settings(ui, app.active_brush_mut(), rects);
+        brush_settings(ui, app.listed_brush_mut(), rects);
     });
 }
 
@@ -1156,7 +1164,7 @@ pub(crate) fn choose_brush(ui: &mut Ui, app: &mut App, strokes: &mut Strokes) {
     let look = look(ui);
     // Scroll there if it was not chosen by hand.
     let shown = egui::Id::unique("shown brush");
-    let tool = app.mode().own_brush();
+    let tool = app.mode().chosen_brush();
     let brushes = app.shelf.brushes();
     let chosen = match tool {
         Some(tool) => {

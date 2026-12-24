@@ -103,6 +103,12 @@ pub fn ask(
                 .set_file_name(format!("{name}.png"));
             Box::new(|| choose_name(dialog, "png").map(FileCommand::Export))
         }
+        ShellRequest::ChooseFileToSaveVideo(name) => {
+            let dialog = dialog
+                .add_filter("Video", &["mp4"])
+                .set_file_name(format!("{name}.mp4"));
+            Box::new(|| choose_name(dialog, "mp4").map(FileCommand::SaveVideo))
+        }
         ShellRequest::ChooseFilesToImport => {
             let kinds = [
                 BRUSHES_EXTENSION,

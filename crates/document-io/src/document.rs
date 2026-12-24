@@ -19,6 +19,8 @@ const MAX_SIDE: u32 = 32768;
 const MAX_PICTURE_BYTES: u64 = 64 << 20;
 const PREVIEW: &str = "preview.png";
 const LARGE: &str = "large.png";
+const TIMELAPSE: &str = "timelapse";
+const MAX_TIMELAPSE_BYTES: u64 = 256 << 20;
 
 /// Everything about a document except its pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +112,13 @@ impl DocumentWriter {
         let zip = self.zip.as_mut().expect("only `finish` takes it");
         zip.start_file(name, options)?;
         Ok(zip)
+    }
+
+    /// How the document came to be. Kept as it is.
+    pub fn timelapse(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.entry(TIMELAPSE, CompressionMethod::Stored)?
+            .write_all(bytes)?;
+        Ok(())
     }
 
     /// `rgba` is premultiplied. Empty tiles are left out.
@@ -246,6 +255,18 @@ pub fn read_preview(path: &Path, large: bool) -> Result<Picture, Error> {
         .take(MAX_PICTURE_BYTES)
         .read_to_end(&mut bytes)?;
     read_png(&bytes)
+}
+
+/// What was given to [`DocumentWriter::timelapse`], or `None` if there was nothing.
+pub fn read_timelapse(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
+    if zip.index_for_name(TIMELAPSE).is_none() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    let entry = zip.by_name(TIMELAPSE)?;
+    entry.take(MAX_TIMELAPSE_BYTES).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 #[derive(Deserialize)]

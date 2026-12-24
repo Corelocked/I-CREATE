@@ -10,7 +10,8 @@ use crate::stroke::StrokePass;
 use crate::tile_pool::{MIP_LEVELS, PoolFull, TILE_BYTES, TilePool, TileSlot};
 use crate::tips::Tips;
 use crate::transform::{LiftError, TransformPass, flip_sources};
-use brush_engine::{Dab, Paint, Smear};
+use crate::warp::WarpPass;
+use brush_engine::{Dab, Paint, Smear, Warp};
 use bytemuck::{Pod, Zeroable};
 use core_engine::{
     CanvasSize, Coverage, LayerId, LayerStack, Selection, TILE_SIZE, TileCoord, TileId,
@@ -61,6 +62,16 @@ pub struct MemoryUse {
     pub undo_ram_bytes: usize,
 }
 
+/// What the canvas is drawn for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Screen,
+    /// A picture of what is painted, with the usual checkerboard where there is no paper.
+    Checkered,
+    /// The same, with white paper if there is none.
+    White,
+}
+
 /// The sparse tiled layers of a document, and everything that changes them.
 pub struct GpuCanvas {
     size: CanvasSize,
@@ -75,6 +86,7 @@ pub struct GpuCanvas {
     visible: Vec<TileCoord>,
     stroke: StrokePass,
     smear: SmearPass,
+    warp: WarpPass,
     tips: Tips,
     /// Only this can be painted on.
     selection: Option<Arc<Selection>>,
@@ -84,6 +96,7 @@ pub struct GpuCanvas {
     masks: Masks,
     transform: TransformPass,
     marks: MarkPass,
+    pub(crate) look: Look,
     history: History,
     view_buffer: Buffer,
     view_layout: BindGroupLayout,
@@ -166,9 +179,11 @@ impl GpuCanvas {
             mapped_at_creation: false,
         });
         let tips = Tips::new(gpu);
+        let pool = TilePool::new(device, budget.gpu_tiles);
         Self {
             size,
-            pool: TilePool::new(device, budget.gpu_tiles),
+            warp: WarpPass::new(gpu, &pool),
+            pool,
             stroke: StrokePass::new(gpu, &tips),
             smear: SmearPass::new(gpu, &tips),
             tips,
@@ -178,6 +193,7 @@ impl GpuCanvas {
             masks: Masks::new(gpu),
             transform: TransformPass::new(gpu),
             marks: MarkPass::new(device),
+            look: Look::Screen,
             history: History::new(budget.undo_gpu_tiles, budget.undo_ram_bytes),
             layers: LayerStack::default(),
             before_edit: None,
@@ -379,6 +395,7 @@ impl GpuCanvas {
     }
 
     fn record_step(&mut self, replaced: Vec<(TileId, Option<TileSlot>)>, before: Before) {
+        self.warp.forget(&mut self.pool);
         self.revision += 1;
         self.history.push(replaced, before, &mut self.pool);
     }
@@ -541,6 +558,7 @@ impl GpuCanvas {
                 slot
             }
         };
+        self.end_warp();
         self.revision += 1;
         self.pool.write(&gpu.queue, slot, rgba);
         self.tiles.repainted(id, slot);
@@ -565,10 +583,29 @@ impl GpuCanvas {
             .begin(gpu, &smear, &mut self.tips, layer, selection);
     }
 
+    /// The same for liquify. Paint that was moved can be put back until something else changes
+    /// the canvas, or [`end_warp`](Self::end_warp).
+    pub fn begin_warp(&mut self, gpu: &GpuContext, warp: Warp) {
+        self.settle(gpu);
+        let selection = self.selection.clone();
+        let layer = self.layers.active();
+        let (pool, tiles) = (&mut self.pool, &self.tiles);
+        self.warp
+            .begin(gpu, warp, self.size, layer, selection, pool, tiles);
+    }
+
+    /// Free the memory that is only for going on with liquify.
+    pub fn end_warp(&mut self) {
+        if !self.warp.is_active() {
+            self.warp.forget(&mut self.pool);
+        }
+    }
+
     /// Queue dabs for the next [`flush_stroke`](Self::flush_stroke).
     pub fn add_dabs(&mut self, dabs: &[Dab]) {
         self.stroke.add(dabs);
         self.smear.add(dabs);
+        self.warp.add(dabs);
     }
 
     /// Replace the provisional end of the stroke. It is shown exactly as if it were real, but
@@ -579,8 +616,9 @@ impl GpuCanvas {
 
     /// Bring the visible canvas up to date with the stroke. Call once per frame.
     pub fn flush_stroke(&mut self, gpu: &GpuContext) {
-        let needed =
-            self.stroke.new_tiles_needed(self.size) + self.smear.new_tiles_needed(self.size);
+        let needed = self.stroke.new_tiles_needed(self.size)
+            + self.smear.new_tiles_needed(self.size)
+            + self.warp.new_tiles_needed();
         if self.pool.available() < needed {
             self.compositor
                 .release_hidden(&self.visible, &mut self.pool);
@@ -600,6 +638,8 @@ impl GpuCanvas {
             &mut self.pool,
             &mut self.tiles,
         );
+        self.warp
+            .flush(gpu, &mut self.masks, &mut self.pool, &mut self.tiles);
     }
 
     /// Make the stroke permanent and undoable.
@@ -611,9 +651,16 @@ impl GpuCanvas {
         if !replaced.is_empty() {
             self.record(replaced, None);
         }
+        let warped = self.warp.finish(gpu);
+        if !warped.is_empty() {
+            // Unlike other steps, this does not end it.
+            self.revision += 1;
+            self.history.push(warped, Before::default(), &mut self.pool);
+        }
     }
 
     pub fn cancel_stroke(&mut self) {
+        self.warp.cancel(&mut self.pool, &mut self.tiles);
         self.stroke.finish(false, &mut self.pool, &mut self.tiles);
         self.smear.finish(false, &mut self.pool, &mut self.tiles);
     }
@@ -633,6 +680,8 @@ impl GpuCanvas {
             selection: Some(old),
             ..Default::default()
         };
+        // What was not selected before must stay as it is.
+        self.warp.forget(&mut self.pool);
         // The document itself is still the same.
         self.history.push(Vec::new(), before, &mut self.pool);
     }
@@ -849,6 +898,7 @@ impl GpuCanvas {
     /// Mirror the whole canvas left to right, or upside down.
     pub fn flip(&mut self, gpu: &GpuContext, vertical: bool) -> Result<(), PoolFull> {
         self.settle(gpu);
+        self.end_warp();
         self.flip_tiles(gpu, vertical)?;
         self.record_step(
             Vec::new(),
@@ -936,6 +986,9 @@ impl GpuCanvas {
         let (pool, tiles, layers) = (&mut self.pool, &mut self.tiles, &mut self.layers);
         let selection = &mut self.selection;
         let done = self.history.undo(gpu, pool, tiles, layers, selection);
+        if done {
+            self.warp.stepped(gpu, false, &mut self.pool);
+        }
         self.revision += done as u64;
         done
     }
@@ -951,6 +1004,9 @@ impl GpuCanvas {
         let (pool, tiles, layers) = (&mut self.pool, &mut self.tiles, &mut self.layers);
         let selection = &mut self.selection;
         let done = self.history.redo(gpu, pool, tiles, layers, selection);
+        if done {
+            self.warp.stepped(gpu, true, &mut self.pool);
+        }
         self.revision += done as u64;
         done
     }
@@ -1042,6 +1098,8 @@ impl GpuCanvas {
             max_lod: (MIP_LEVELS - 1) as f32,
             paper: if background.visible {
                 [r, g, b, 1.0]
+            } else if self.look == Look::White {
+                [1.0; 4]
             } else {
                 [0.0; 4]
             },
@@ -1055,7 +1113,10 @@ impl GpuCanvas {
             gpu,
             encoder,
             &self.layers,
-            self.stroke.is_active() || self.smear.is_active() || self.transform.is_moving(),
+            self.stroke.is_active()
+                || self.smear.is_active()
+                || self.warp.is_active()
+                || self.transform.is_moving(),
             &mut self.tiles,
             &mut self.pool,
             &mut self.history,
@@ -1127,7 +1188,9 @@ impl GpuCanvas {
             pass.set_bind_group(1, self.pool.bind_group(*slab), &[]);
             pass.draw(0..4, range.clone());
         }
-        self.marks.draw(pass);
+        if self.look == Look::Screen {
+            self.marks.draw(pass);
+        }
     }
 
     fn create_pipelines(&self, device: &Device, format: TextureFormat) -> Pipelines {

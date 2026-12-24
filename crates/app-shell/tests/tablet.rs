@@ -992,7 +992,7 @@ fn tools_can_be_reached_and_used() {
             assert_eq!(s.tap("confirm"), [CanvasOp::Place]);
             assert_eq!(s.app.mode(), ToolMode::Paint);
 
-            for tool in ["tool wand", "tool fill"] {
+            for tool in ["tool wand", "tool fill", "tool lasso fill", "tool liquify"] {
                 s.tap("tools");
                 s.tap(tool);
                 show(&mut s, &tool.replace(' ', "-"));

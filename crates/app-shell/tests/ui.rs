@@ -529,3 +529,26 @@ fn smearing_and_symmetry_have_settings() {
     s.renderer.canvas.set_marks(gpu, &marks, 1.0);
     s.shot("symmetry");
 }
+
+#[test]
+fn liquify_and_lasso_fill_have_settings() {
+    let mut s = Screen::new();
+    s.click("tools");
+    s.click("tool liquify");
+    assert_eq!(s.app.mode(), ToolMode::Liquify);
+    s.run();
+    s.shot("liquify");
+    s.click("liquify grow");
+    assert_eq!(s.app.liquify, brush_engine::WarpKind::Grow);
+    // The list of brushes is still about those to paint with.
+    let size = s.app.active_brush().size;
+    s.click("brush");
+    assert_eq!(s.app.mode(), ToolMode::Paint);
+    assert_ne!(s.app.active_brush().size, size);
+    s.click("tools");
+    s.click("tool lasso fill");
+    s.run();
+    s.click("lasso erases");
+    assert!(s.app.lasso_erases);
+    s.shot("lasso-fill");
+}

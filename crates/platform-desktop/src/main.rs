@@ -4,6 +4,8 @@ mod files;
 mod options;
 #[cfg(windows)]
 mod pen;
+#[cfg(windows)]
+mod video;
 
 use app_shell::{
     Action, BenchReport, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent, Interface,
@@ -205,6 +207,10 @@ impl Shell {
                 gallery: files::gallery_folder().filter(|_| self.session.is_some()),
                 brushes: files::brush_folder().filter(|_| self.options.bench.is_none()),
                 outbox: None,
+                #[cfg(windows)]
+                video: Some(Arc::new(video::create)),
+                #[cfg(not(windows))]
+                video: None,
                 on_request: Box::new(move |request| {
                     let _ = requests.send_event(UserEvent::Request(request));
                 }),

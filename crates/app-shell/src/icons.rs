@@ -37,6 +37,15 @@ pub enum Icon {
     Rectangle,
     Ellipse,
     Smudge,
+    Liquify,
+    LassoFill,
+    /// Around, clockwise.
+    TwirlRight,
+    TwirlLeft,
+    Grow,
+    Shrink,
+    PutBack,
+    Play,
     Blur,
     /// Left to right.
     Flip,
@@ -272,6 +281,69 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             arc(7.5, 14.0, 5.0, 2.6, PI * 0.4, PI * 1.35);
             line(&[(8.0, 16.6), (12.5, 16.2)]);
         }
+        Icon::Liquify => {
+            let wave = |y: f32| {
+                let at = |i: i32| {
+                    let x = 2.5 + i as f32;
+                    let bump = (-(x - 10.0).powi(2) / 9.0).exp();
+                    (x, y - 4.5 * bump)
+                };
+                (0..=15).map(at).collect::<Vec<_>>()
+            };
+            for y in [7.5, 12.0, 16.5] {
+                line(&wave(y));
+            }
+        }
+        Icon::LassoFill => {
+            let points: Vec<_> = (0..24)
+                .map(|i| {
+                    let angle = i as f32 / 24.0 * PI * 2.0;
+                    (10.0 + 6.2 * angle.cos(), 8.0 + 4.2 * angle.sin())
+                })
+                .collect();
+            solid(&points);
+            arc(10.0, 8.0, 8.0, 5.8, PI * 0.72, PI * 2.62);
+            line(&[(5.0, 12.6), (6.4, 15.4), (4.6, 17.6)]);
+        }
+        Icon::TwirlRight | Icon::TwirlLeft => {
+            let side = if icon == Icon::TwirlRight { 1.0 } else { -1.0 };
+            let points: Vec<_> = (0..=40)
+                .map(|i| {
+                    let t = i as f32 / 40.0;
+                    let angle = t * PI * 3.2 - PI * 0.9;
+                    let radius = 1.0 + 6.2 * t;
+                    (
+                        10.0 + side * radius * angle.cos(),
+                        10.0 + radius * angle.sin(),
+                    )
+                })
+                .collect();
+            line(&points);
+            let (x, y) = points[40];
+            line(&[(x - side * 3.4, y - 0.4), (x, y), (x + side * 0.6, y - 3.4)]);
+        }
+        Icon::Grow | Icon::Shrink => {
+            arc(10.0, 10.0, 2.2, 2.2, 0.0, PI * 2.0);
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let (inner, outer) = (3.4, 7.3);
+                let (tip, back) = if icon == Icon::Grow {
+                    (outer, -3.0)
+                } else {
+                    (inner, 3.0)
+                };
+                line(&[
+                    (10.0 + x * inner, 10.0 + y * inner),
+                    (10.0 + x * outer, 10.0 + y * outer),
+                ]);
+                let at = |r: f32, s: f32| (10.0 + x * r, 10.0 + y * s);
+                line(&[at(tip + back, tip), at(tip, tip), at(tip, tip + back)]);
+            }
+        }
+        Icon::PutBack => {
+            arc(10.5, 10.5, 6.2, 6.2, -PI * 0.85, PI * 0.75);
+            line(&[(4.2, 3.6), (4.9, 7.9), (9.1, 7.1)]);
+        }
+        Icon::Play => solid(&[(5.0, 2.5), (17.0, 10.0), (5.0, 17.5)]),
         Icon::Blur => {
             line(&[(10.0, 2.5), (5.6, 9.2)]);
             line(&[(10.0, 2.5), (14.4, 9.2)]);

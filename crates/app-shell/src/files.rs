@@ -1,6 +1,8 @@
+use crate::film::Film;
 use crate::gallery::GalleryOp;
 use crate::new_canvas::NewCanvas;
-use core_engine::{TileId, ViewTransform};
+use crate::video::Length;
+use core_engine::TileId;
 use document_io::{DocumentReader, DocumentWriter, Error, Meta, Picture, save_png};
 use glam::Vec2;
 use gpu_renderer::{GpuCanvas, PoolFull, Renderer, Snapshot, TileBudget};
@@ -32,6 +34,13 @@ pub enum FileRequest {
     Save,
     SaveAs,
     Export,
+    /// Play how the drawing came to be.
+    ShowTimelapse,
+    /// Save that as a video.
+    SaveVideo(Length),
+    StopVideo,
+    /// Remove what was recorded so far.
+    ForgetTimelapse,
     ShowGallery,
     /// The page of the gallery with all brushes.
     ShowBrushes,
@@ -69,6 +78,7 @@ pub enum ShellRequest {
     /// With a suggested name.
     ChooseFileToSave(String),
     ChooseFileToExport(String),
+    ChooseFileToSaveVideo(String),
     ChooseFilesToImport,
     ChoosePicturesWithCodes,
     ShowFile(PathBuf),
@@ -89,6 +99,7 @@ pub enum FileCommand {
     Open(PathBuf),
     SaveAs(PathBuf),
     Export(PathBuf),
+    SaveVideo(PathBuf),
     Import(Vec<PathBuf>),
     ImportCodes(Vec<PathBuf>),
     /// Let go over the window. Pictures and brushes are imported, artworks opened.
@@ -240,6 +251,8 @@ pub struct Done {
 enum Job {
     /// With a small and a large preview.
     Begin(Target, Box<Meta>, Picture, Option<Picture>),
+    /// Belongs to what has just begun.
+    Film(Receiver<Film>),
     Tile(TileId, Vec<u8>),
     /// With the canvas revision, and whether all tiles could be read.
     End(u64, bool),
@@ -263,6 +276,7 @@ struct Reading {
     revision: u64,
     /// Until it is this one's turn.
     begin: Option<Job>,
+    film: Option<Receiver<Film>>,
 }
 
 impl Default for Saver {
@@ -306,6 +320,7 @@ impl Saver {
         target: Target,
         note: Option<String>,
         painted: u64,
+        film: Option<Receiver<Film>>,
     ) {
         let (gpu, canvas) = (&renderer.gpu, &mut renderer.canvas);
         let snapshot = canvas.snapshot(gpu);
@@ -325,6 +340,7 @@ impl Saver {
             snapshot,
             revision,
             begin: Some(Job::Begin(target, Box::new(meta), small, large)),
+            film,
         });
     }
 
@@ -375,6 +391,12 @@ impl Saver {
         };
         if let Some(begin) = reading.begin.take() {
             self.send(begin);
+            reading
+                .film
+                .take()
+                .map(Job::Film)
+                .into_iter()
+                .for_each(|f| self.send(f));
         }
         let (gpu, canvas) = (&renderer.gpu, &mut renderer.canvas);
         for (id, rgba) in canvas.read_snapshot(gpu, &mut reading.snapshot, wait) {
@@ -402,6 +424,18 @@ fn write_files(jobs: &Receiver<Job>, done: &Sender<Done>, backlog: &AtomicUsize)
             Job::Begin(target, meta, small, large) => {
                 let writer = DocumentWriter::create(target.path(), &meta, &small, large.as_ref());
                 current = Some((target, writer));
+                continue;
+            }
+            Job::Film(film) => {
+                // One picture is no film. It only waits for those that were there before.
+                if let Some((_, writer)) = &mut current
+                    && let Ok(open) = writer
+                    && let Ok(film) = film.recv()
+                    && film.len() > 1
+                    && let Err(e) = open.timelapse(&film.write())
+                {
+                    *writer = Err(e);
+                }
                 continue;
             }
             Job::Tile(id, rgba) => {
@@ -448,16 +482,10 @@ fn preview(renderer: &mut Renderer, side: f32) -> Picture {
     let zoom = (side / sides.max_element()).min(1.0);
     let size = (sides * zoom).round().max(Vec2::ONE);
     let (width, height) = (size.x as u32, size.y as u32);
-    let view = ViewTransform {
-        pan: Vec2::ZERO,
-        zoom,
-        rotation: 0.0,
-        mirrored: false,
-    };
     Picture {
         width,
         height,
-        rgba: renderer.render_to_pixels((width, height), &view, false),
+        rgba: renderer.picture((width, height), false).wait(&renderer.gpu),
     }
 }
 
@@ -603,6 +631,7 @@ mod tests {
             Target::Session(path.clone()),
             Some("note".into()),
             7,
+            None,
         );
         // Drawing goes on while the tiles are read back, and must not end up in the file.
         let mut done = Vec::new();
@@ -646,7 +675,7 @@ mod tests {
         let mut r = renderer(CanvasSize::new(300, 300));
         let nowhere = path("missing-folder").join("a.icreate");
         let mut saver = Saver::default();
-        saver.save(&mut r, Target::Document(nowhere.clone()), None, 0);
+        saver.save(&mut r, Target::Document(nowhere.clone()), None, 0, None);
         saver.export(&mut r, nowhere).unwrap();
         let done = saver.finish(&mut r);
         assert_eq!(done.len(), 2);
@@ -702,7 +731,7 @@ mod tests {
         assert!(all.len() > BUDGET.gpu_tiles as usize, "that is too easy");
         let path = path("copies.icreate");
         let mut saver = Saver::default();
-        saver.save(&mut r, Target::Document(path.clone()), None, 0);
+        saver.save(&mut r, Target::Document(path.clone()), None, 0, None);
         saver.finish(&mut r).remove(0).result.unwrap();
         load(&mut r, &path, BUDGET).unwrap();
         assert!(r.canvas.memory_use().gpu_tiles <= used);
@@ -718,7 +747,7 @@ mod tests {
         let mut expected = Vec::new();
         for path in &paths {
             expected.push(tiles(&mut r));
-            saver.save(&mut r, Target::Document(path.clone()), None, 0);
+            saver.save(&mut r, Target::Document(path.clone()), None, 0, None);
             assert!(saver.is_saving(path));
             scribble(&mut r, 2);
         }
@@ -749,7 +778,7 @@ mod tests {
         let path = path("large.icreate");
         let mut saver = Saver::default();
         let started = Instant::now();
-        saver.save(&mut r, Target::Session(path.clone()), None, 0);
+        saver.save(&mut r, Target::Session(path.clone()), None, 0, None);
         let begun = started.elapsed();
         saver.finish(&mut r).remove(0).result.unwrap();
         let saved = started.elapsed();

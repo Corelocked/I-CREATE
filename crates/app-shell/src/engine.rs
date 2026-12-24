@@ -1,9 +1,11 @@
 use crate::files::{self, Document, Done, Saver, Stamp, Target};
+use crate::film::{Film, Recorder};
 use crate::gallery::{Gallery, GalleryOp, PictureKey, file_name};
 use crate::gallery_view::GalleryInfo;
 use crate::import::{self, Imported, import};
 use crate::pad::Pad;
 use crate::shelf::ShelfKeeper;
+use crate::video::{self, Length, VideoMaker};
 use crate::{
     App, AppUi, BrushPreviews, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent,
     Interface, LayerOp, Leave, SelectionOp, ShellRequest, StatsInfo, Summary, ToolMode, UiInfo,
@@ -15,11 +17,12 @@ use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Sel
 use document_io::Picture;
 use glam::Vec2;
 use gpu_renderer::{
-    Acquired, GpuCanvas, GpuContext, LiftError, PresentPreference, Renderer, TileBudget,
-    WindowSurface, wgpu,
+    Acquired, GpuCanvas, GpuContext, LiftError, PendingPixels, PresentPreference, Renderer,
+    TileBudget, WindowSurface, wgpu,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -63,6 +66,8 @@ pub struct EngineConfig {
     /// Where apps cannot write files wherever the user likes, they are written to this folder
     /// and then handed over.
     pub outbox: Option<PathBuf>,
+    /// How to make videos, if the system can do that.
+    pub video: Option<VideoMaker>,
     /// Called on the render thread. Has to return at once and answer through
     /// [`EngineHandle::file`].
     pub on_request: Box<dyn Fn(ShellRequest) + Send>,
@@ -106,6 +111,10 @@ enum Message {
     File(FileCommand),
     /// One that the gallery asked for, or `None` if there is none.
     Picture(PictureKey, Option<Picture>),
+    /// How much of the video is done.
+    VideoProgress(f32),
+    /// With what would have stopped it.
+    VideoDone(PathBuf, Result<(), String>, Arc<AtomicBool>),
     Shutdown,
 }
 
@@ -210,6 +219,84 @@ enum Part {
     Paper,
 }
 
+/// Records how the document comes to be.
+struct Timelapse {
+    recorder: Recorder,
+    size: (u32, u32),
+    /// A picture that is not here yet.
+    pending: Option<PendingPixels>,
+    /// The canvas revision that was seen last.
+    seen: u64,
+    /// Since the last picture.
+    changes: usize,
+}
+
+impl Timelapse {
+    fn new(film: Film, revision: u64) -> Self {
+        Self {
+            size: film.size(),
+            seen: revision,
+            // One of the empty canvas.
+            changes: if film.is_empty() { usize::MAX } else { 0 },
+            pending: None,
+            recorder: Recorder::new(film),
+        }
+    }
+
+    /// Whether to come back soon, even if nothing happens.
+    fn is_waiting(&self) -> bool {
+        self.pending.is_some() || (self.is_due() && self.recorder.is_busy())
+    }
+
+    fn is_due(&self) -> bool {
+        self.changes >= self.recorder.stride()
+    }
+
+    fn collect(&mut self, renderer: &Renderer, wait: bool) {
+        self.pending = match self.pending.take() {
+            Some(pending) if wait => {
+                self.recorder.picture(pending.wait(&renderer.gpu));
+                None
+            }
+            Some(pending) => match pending.try_take(&renderer.gpu) {
+                Ok(pixels) => {
+                    pixels.into_iter().for_each(|p| self.recorder.picture(p));
+                    None
+                }
+                Err(pending) => Some(pending),
+            },
+            None => None,
+        };
+    }
+
+    /// With `all`, even the last change is in it afterwards.
+    fn update(&mut self, renderer: &mut Renderer, all: bool) {
+        self.collect(renderer, all);
+        let revision = renderer.canvas.revision();
+        if self.seen != revision {
+            self.seen = revision;
+            self.changes = self.changes.saturating_add(1);
+        }
+        let due = if all {
+            self.changes > 0
+        } else {
+            self.is_due() && self.pending.is_none() && !self.recorder.is_busy()
+        };
+        if due {
+            self.changes = 0;
+            self.pending = Some(renderer.picture(self.size, true));
+            if all {
+                self.collect(renderer, true);
+            }
+        }
+    }
+}
+
+struct VideoJob {
+    thread: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+
 struct Active {
     surface: WindowSurface,
     info: SurfaceInfo,
@@ -255,7 +342,13 @@ struct Engine {
     /// The user asked for the save that is going on.
     announce: bool,
     last_stroke: Option<Instant>,
+    /// When the last frame was.
+    last_hold: Option<Instant>,
     saver: Saver,
+    timelapse: Timelapse,
+    /// The one that is being made.
+    video: Option<VideoJob>,
+    video_length: Length,
     shelf_keeper: Option<ShelfKeeper>,
     /// Waiting for the user to choose a picture.
     tip_for: Option<(BrushId, Part)>,
@@ -297,7 +390,11 @@ impl Engine {
             sender,
             receiver,
             app: App::new(config.canvas),
-            ui: AppUi::new(config.interface),
+            ui: {
+                let mut ui = AppUi::new(config.interface);
+                ui.film.can_save = config.video.is_some();
+                ui
+            },
             renderer: None,
             active: None,
             stats: FrameStats::rolling(60.0),
@@ -312,14 +409,17 @@ impl Engine {
                 paused: None,
                 stats: None,
             }),
-            config,
             document: Document::default(),
             gallery: None,
             stabilizer: 0.0,
             previews: None,
             announce: false,
             last_stroke: None,
+            last_hold: None,
             saver: Saver::default(),
+            timelapse: Timelapse::new(Film::new(config.canvas), 0),
+            video: None,
+            video_length: Length::default(),
             shelf_keeper: None,
             tip_for: None,
             pad: Pad::default(),
@@ -336,6 +436,7 @@ impl Engine {
             predicting: false,
             dirty: false,
             running: true,
+            config,
         }
     }
 
@@ -390,6 +491,10 @@ impl Engine {
             && renderer.canvas.maintain(&renderer.gpu)
         {
             // Come back soon to collect what is on its way to RAM.
+            return Ok(());
+        }
+        if self.can_record() && self.timelapse.is_waiting() {
+            self.record();
             return Ok(());
         }
         // What comes after saving would end a stroke, so that waits.
@@ -457,7 +562,25 @@ impl Engine {
                 self.ui.show_picture(key, picture);
                 self.dirty |= self.app.in_gallery;
             }
+            Message::VideoProgress(share) => {
+                if self.video.is_some() {
+                    self.ui.film.making = Some(share);
+                    self.ui.invalidate();
+                    self.dirty |= self.active.is_some();
+                }
+            }
+            Message::VideoDone(path, result, stop) => {
+                // Those that were stopped are of no interest any more.
+                if self
+                    .video
+                    .as_ref()
+                    .is_some_and(|v| Arc::ptr_eq(&v.stop, &stop))
+                {
+                    self.video_done(path, result);
+                }
+            }
             Message::Shutdown => {
+                self.stop_video();
                 self.destroy_surface();
                 self.finish_saving();
                 self.running = false;
@@ -630,12 +753,15 @@ impl Engine {
         self.predicting = moving;
         self.run_ui();
         self.update_pad();
+        let since = self.last_hold.replace(started).unwrap_or(started);
+        let held = self.app.hold(started - since);
         self.update_canvas(if moving {
             // When this frame will be seen.
             refresh * self.config.frame_latency
         } else {
             Duration::ZERO
         });
+        self.dirty |= held;
         // Saving would end a stroke, so that waits. The frame that ends it comes by here too.
         if !self.app.is_drawing() {
             for request in self.app.take_file_requests() {
@@ -656,6 +782,7 @@ impl Engine {
             active.frames += 1;
         }
         self.finish_bench(started);
+        self.record();
         // Something in the interface is moving.
         self.dirty |= self.app.ui_shown() && self.ui.needs_run();
         if self.saver.is_busy() && !self.app.is_drawing() {
@@ -700,6 +827,7 @@ impl Engine {
             match op {
                 CanvasOp::Begin(paint) => canvas.begin_stroke(gpu, paint),
                 CanvasOp::BeginSmear(smear) => canvas.begin_smear(gpu, smear),
+                CanvasOp::BeginWarp(warp) => canvas.begin_warp(gpu, warp),
                 CanvasOp::Dabs(dabs) => canvas.add_dabs(&dabs),
                 CanvasOp::End => canvas.end_stroke(gpu),
                 CanvasOp::Cancel => canvas.cancel_stroke(),
@@ -736,6 +864,9 @@ impl Engine {
         if self.app.moving().is_some() && !canvas.is_moving() {
             // Saving, for example, puts it down.
             self.app.put_down();
+        }
+        if !self.app.is_liquifying() {
+            canvas.end_warp();
         }
         canvas.set_marks(gpu, &self.app.marks(), self.app.outline_width());
         canvas.set_tail(self.app.tail(ahead));
@@ -843,6 +974,7 @@ impl Engine {
                 self.stabilizer = self.app.stabilizer;
                 gallery.set_stabilizer(self.stabilizer);
             }
+            gallery.set_records(self.app.record_timelapse);
         }
         self.ui_lost = false;
         if show_stats {
@@ -954,6 +1086,28 @@ impl Engine {
                 }
             }
             FileRequest::Export => (self.config.on_request)(ShellRequest::ChooseFileToExport(name)),
+            FileRequest::ShowTimelapse => {
+                if let Ok(film) = self.whole_film().recv() {
+                    self.ui.open_film(film);
+                }
+            }
+            FileRequest::SaveVideo(length) => {
+                self.video_length = length;
+                if self.config.outbox.is_none() {
+                    (self.config.on_request)(ShellRequest::ChooseFileToSaveVideo(name));
+                } else if let Some(path) = self.outgoing(&name, "mp4") {
+                    self.make_video(path);
+                }
+            }
+            FileRequest::StopVideo => self.stop_video(),
+            FileRequest::ForgetTimelapse => {
+                self.start_film(None);
+                // The file still has it.
+                self.document.saved = None;
+                self.session_revision = u64::MAX;
+                self.ui.film.close();
+                self.ui.notify("The timelapse starts from here now");
+            }
             FileRequest::ShowGallery => self.show_gallery(),
             FileRequest::ShowBrushes => {
                 self.show_gallery();
@@ -1024,6 +1178,7 @@ impl Engine {
             }
             FileCommand::SaveAs(path) => self.save(Target::Document(path)),
             FileCommand::Export(path) => self.export(path),
+            FileCommand::SaveVideo(path) => self.make_video(path),
             FileCommand::Import(paths) => self.import(&paths, import),
             FileCommand::ImportCodes(paths) => self.import(&paths, import::import_codes),
             FileCommand::Dropped(paths) => {
@@ -1093,6 +1248,111 @@ impl Engine {
             (self.config.on_request)(ShellRequest::HandOver(path));
         } else {
             self.ui.notify(format!("{what} {}", path.display()));
+        }
+    }
+
+    /// Take the next picture for the timelapse, if there is something new to see.
+    fn record(&mut self) {
+        if !self.app.record_timelapse {
+            self.timelapse.pending = None;
+        }
+        let can_record = self.can_record();
+        if let Some(renderer) = self.renderer.as_mut().filter(|_| can_record) {
+            self.timelapse.update(renderer, false);
+        }
+    }
+
+    fn can_record(&self) -> bool {
+        self.app.record_timelapse
+            && self.bench.is_none()
+            && !self.app.is_drawing()
+            && self.app.moving().is_none()
+    }
+
+    /// The timelapse up to what can be seen now.
+    fn whole_film(&mut self) -> Receiver<Film> {
+        if let Some(renderer) = &mut self.renderer
+            && self.app.record_timelapse
+            && self.bench.is_none()
+        {
+            self.timelapse.update(renderer, true);
+        }
+        self.timelapse.recorder.copy()
+    }
+
+    /// For another document, with what was recorded of it so far.
+    fn start_film(&mut self, path: Option<&Path>) {
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let size = renderer.canvas.size();
+        let film = path.and_then(|path| match document_io::read_timelapse(path) {
+            Ok(bytes) => Film::read(&bytes?, size),
+            Err(e) => {
+                log::error!("could not read the timelapse: {e}");
+                None
+            }
+        });
+        let film = film.unwrap_or_else(|| Film::new(size));
+        self.timelapse = Timelapse::new(film, renderer.canvas.revision());
+    }
+
+    fn make_video(&mut self, path: PathBuf) {
+        if self.video.is_some() {
+            self.warn("One video is still being made");
+            return;
+        }
+        let Some(maker) = self.config.video.clone() else {
+            self.warn("This device cannot make videos");
+            return;
+        };
+        let film = self.whole_film();
+        let (sender, length) = (self.sender.clone(), self.video_length);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let make = move || {
+            let mut told = 0;
+            let progress = |share: f32| {
+                let percent = (share * 100.0) as u32;
+                if percent != told {
+                    told = percent;
+                    let _ = sender.send(Message::VideoProgress(share));
+                }
+            };
+            let film = film.recv().map_err(|e| e.to_string());
+            let result = film.and_then(|film| {
+                video::make(&film, length, path.clone(), &maker, &stopped, progress)
+            });
+            let _ = sender.send(Message::VideoDone(path, result, stopped));
+        };
+        match std::thread::Builder::new().name("video".into()).spawn(make) {
+            Ok(thread) => {
+                self.video = Some(VideoJob { thread, stop });
+                self.ui.film.making = Some(0.0);
+            }
+            Err(e) => self.warn(format!("Could not make a video: {e}")),
+        }
+    }
+
+    fn video_done(&mut self, path: PathBuf, result: Result<(), String>) {
+        self.video = None;
+        self.ui.film.making = None;
+        match result {
+            Ok(()) => self.written(path, "Saved"),
+            Err(e) => self.warn(format!("Could not make the video: {e}")),
+        }
+        self.ui.invalidate();
+        self.dirty |= self.active.is_some();
+    }
+
+    fn stop_video(&mut self) {
+        if let Some(job) = self.video.take() {
+            job.stop.store(true, Ordering::Relaxed);
+            if job.thread.join().is_err() {
+                log::error!("the video thread panicked");
+            }
+            self.ui.film.making = None;
+            self.ui.invalidate();
         }
     }
 
@@ -1332,6 +1592,8 @@ impl Engine {
         self.session_revision = u64::MAX;
         self.leave_gallery();
         self.tidy_session();
+        let file = self.document.stamp.and(self.document.path.clone());
+        self.start_film(file.as_deref());
         self.canvas_replaced();
     }
 
@@ -1346,13 +1608,14 @@ impl Engine {
     }
 
     fn save(&mut self, target: Target) {
+        let film = self.whole_film();
         let Some(renderer) = &mut self.renderer else {
             return;
         };
         let note = matches!(target, Target::Session(_))
             .then(|| self.document.to_note(renderer.canvas.revision()));
         let painted = self.document.painted.as_secs();
-        self.saver.save(renderer, target, note, painted);
+        self.saver.save(renderer, target, note, painted, Some(film));
     }
 
     fn pump_saver(&mut self) {
@@ -1499,6 +1762,7 @@ impl Engine {
                 self.ui.set_tablet_settings(gallery.tablet().clone());
                 self.stabilizer = gallery.stabilizer();
                 self.app.stabilizer = self.stabilizer;
+                self.app.record_timelapse = gallery.records();
                 self.gallery = Some(gallery);
             }
             Err(e) => {
@@ -1685,6 +1949,7 @@ impl Engine {
         let Some(path) = self.config.session.as_ref().filter(|path| path.exists()) else {
             return;
         };
+        let session = path.clone();
         match files::load(renderer, path, self.config.budget) {
             Ok(meta) => {
                 let revision = renderer.canvas.revision();
@@ -1701,6 +1966,7 @@ impl Engine {
                         self.ui.notify(text);
                     }
                 }
+                self.start_film(Some(&session));
                 self.canvas_replaced();
                 if self.document.path.is_none() {
                     self.keep_document();
@@ -1884,6 +2150,15 @@ fn use_selection(
                 canvas.fill(gpu, &paint, area).map_err(full)?;
             }
         }
+        CanvasOp::FillShapes { shapes, paint } => {
+            let shapes = shapes.iter().map(|s| Selection::polygon(size, s));
+            let add = |a: Option<Selection>, b: Option<Selection>| {
+                Selection::combine(a.as_ref(), b.as_ref(), core_engine::Combine::Add)
+            };
+            if let Some(area) = shapes.fold(None, add) {
+                canvas.fill(gpu, &paint, area).map_err(full)?;
+            }
+        }
         CanvasOp::FillSelected(paint) => {
             let everything = Selection::all(size);
             canvas.fill(gpu, &paint, everything).map_err(full)?;
@@ -1945,6 +2220,7 @@ mod tests {
             bench_layers: 0,
             on_bench_done: None,
             outbox: None,
+            video: None,
             session: Some(folder.0.join("session.icreate")),
             gallery: with_gallery.then(|| folder.0.join("gallery")),
             brushes: None,
@@ -2512,6 +2788,13 @@ mod tests {
             frame.textures.clear();
         };
         run_ui(&mut e);
+        while e.ui.needs_run() {
+            run_ui(&mut e);
+        }
+        e.file_request(FileRequest::ShowTimelapse);
+        assert!(e.ui.needs_run(), "seen without another touch");
+        assert!(e.ui.film.close());
+        run_ui(&mut e);
 
         // Pen sample on the tag is taken by UI and still refreshes app.pen.last_seen.
         let menu = e.ui.find("menu").unwrap();
@@ -2614,5 +2897,184 @@ mod tests {
         e.file_command(FileCommand::SetTip(path));
         let brush = e.app.shelf.brush();
         assert!(brush.grain > 0.0 && brush.grain_image.is_some() && brush.tip.is_some());
+    }
+
+    fn film(e: &mut Engine) -> Film {
+        e.whole_film().recv().unwrap()
+    }
+
+    #[test]
+    fn drawings_are_recorded_across_runs() {
+        let folder = folder("timelapse");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        let mut i = 0;
+        for _ in 0..3 {
+            // What happens after each frame, and then while nothing else does.
+            e.record();
+            while e.timelapse.is_waiting() || e.timelapse.recorder.is_busy() {
+                e.record();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            e.draw_line();
+            // The same line in the same colour would be nothing new.
+            i += 1;
+            e.app.set_rgb([i as f32 * 0.3, 0.0, 0.0]);
+        }
+        // The empty canvas, and each of the lines.
+        assert_eq!(film(&mut e).len(), 4);
+        e.ask(FileRequest::ShowGallery);
+        let path = e.gallery.as_ref().unwrap().artworks[0].path.clone();
+        e.new_canvas();
+        assert!(film(&mut e).len() < 2, "that is another one");
+
+        let mut e = engine(&folder, true);
+        e.ask(FileRequest::Leave(Leave::Open(path.clone())));
+        assert_eq!(film(&mut e).len(), 4);
+        e.app.set_rgb([0.0, 1.0, 0.0]);
+        e.draw_line();
+        assert_eq!(film(&mut e).len(), 5);
+        // Not any more.
+        e.app.record_timelapse = false;
+        e.app.set_rgb([0.0, 1.0, 1.0]);
+        e.draw_line();
+        assert_eq!(film(&mut e).len(), 5);
+        e.app.record_timelapse = true;
+        e.file_request(FileRequest::ForgetTimelapse);
+        assert!(e.is_unsaved());
+        assert_eq!(film(&mut e).len(), 1);
+        e.ask(FileRequest::Save);
+        assert_eq!(document_io::read_timelapse(&path).unwrap(), None);
+    }
+
+    /// Only counts.
+    struct Pictures(PathBuf, usize);
+
+    impl crate::VideoWriter for Pictures {
+        fn picture(&mut self, _: &[u8]) -> Result<(), String> {
+            self.1 += 1;
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>) -> Result<(), String> {
+            std::fs::write(self.0, self.1.to_string()).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn videos_are_made_in_the_background() {
+        let folder = folder("video");
+        let mut e = engine(&folder, true);
+        let path = folder.0.join("a.mp4");
+        e.new_canvas();
+        e.make_video(path.clone());
+        assert!(e.video.is_none(), "not on every system");
+        e.config.video = Some(Arc::new(|plan| {
+            assert_eq!(plan.width % 16 + plan.height % 16, 0);
+            Ok(Box::new(Pictures(plan.path.clone(), 0)))
+        }));
+        e.draw_line();
+        e.make_video(path.clone());
+        assert!(e.video.is_some());
+        while e.video.is_some() {
+            let message = e.receiver.recv().unwrap();
+            e.handle(message).unwrap();
+        }
+        // 15 seconds, and two more to look at it.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "510");
+        // Stopping leaves nothing behind, and does not end the next one.
+        std::fs::remove_file(&path).unwrap();
+        e.video_length = Length::Seconds60;
+        e.make_video(path.clone());
+        e.file_request(FileRequest::StopVideo);
+        assert!(e.video.is_none() && e.ui.film.making.is_none());
+        e.make_video(path.clone());
+        while e.video.is_some() {
+            let message = e.receiver.recv().unwrap();
+            e.handle(message).unwrap();
+        }
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn lasso_fill_and_liquify_change_the_canvas() {
+        let folder = folder("liquify");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        let press = |e: &mut Engine, points: &[(f32, f32)]| {
+            for (i, &(x, y)) in points.iter().enumerate() {
+                let phase = if i == 0 { Phase::Down } else { Phase::Move };
+                e.app.handle(mouse(phase, x, y));
+            }
+        };
+        (e.app.view.zoom, e.app.view.pan) = (1.0, Vec2::ZERO);
+        let shape = [(50.0, 50.0), (150.0, 50.0), (150.0, 150.0), (50.0, 150.0)];
+        e.app.act(Action::UseTool(ToolMode::LassoFill));
+        press(&mut e, &shape);
+        e.app.handle(mouse(Phase::Up, 50.0, 150.0));
+        e.update_canvas(Duration::ZERO);
+        let filled = e.paint();
+        assert!((9_900..10_100).contains(&filled), "{filled}");
+        // Mirrored, both at once, and one step to undo.
+        e.app.act(Action::Undo);
+        e.app.symmetry.kind = crate::SymmetryKind::LeftRight;
+        press(
+            &mut e,
+            &[(20.0, 50.0), (70.0, 50.0), (70.0, 100.0), (20.0, 100.0)],
+        );
+        e.app.handle(mouse(Phase::Up, 20.0, 100.0));
+        e.update_canvas(Duration::ZERO);
+        let both = e.paint();
+        assert!((4_900..5_100).contains(&both), "{both}");
+        e.app.act(Action::Undo);
+        e.app.act(Action::Redo);
+        e.update_canvas(Duration::ZERO);
+        assert_eq!(e.paint(), both);
+        e.app.symmetry.kind = crate::SymmetryKind::Off;
+        e.app.lasso_erases = true;
+        press(
+            &mut e,
+            &[(0.0, 0.0), (150.0, 0.0), (150.0, 200.0), (0.0, 200.0)],
+        );
+        e.app.handle(mouse(Phase::Up, 0.0, 200.0));
+        e.update_canvas(Duration::ZERO);
+        assert!((2_400..2_600).contains(&e.paint()), "{}", e.paint());
+
+        // The other square is around (255, 75). It grows as long as the pen is down.
+        e.app.act(Action::UseTool(ToolMode::Liquify));
+        e.app.active_brush_mut().size = 180.0;
+        e.app.liquify = brush_engine::WarpKind::Grow;
+        let before = e.paint();
+        let mut sizes = Vec::new();
+        for time in [10, 30] {
+            press(&mut e, &[(255.0, 75.0)]);
+            for _ in 0..time {
+                assert!(e.app.hold(Duration::from_millis(16)));
+                e.update_canvas(Duration::ZERO);
+            }
+            e.app.handle(mouse(Phase::Up, 255.0, 75.0));
+            assert!(!e.app.hold(Duration::from_millis(16)));
+            e.update_canvas(Duration::ZERO);
+            sizes.push(e.paint());
+            e.app.act(Action::Undo);
+            e.update_canvas(Duration::ZERO);
+            assert_eq!(e.paint(), before);
+        }
+        let grown = before + 300 < sizes[0] && sizes[0] + 500 < sizes[1];
+        assert!(grown, "{before} {sizes:?}");
+    }
+
+    fn mouse(phase: Phase, x: f32, y: f32) -> InputEvent {
+        InputEvent::Pointer(InputSample {
+            pointer_id: 1,
+            tool: Tool::Mouse,
+            phase,
+            button: PointerButton::Primary,
+            pos: Vec2::new(x, y),
+            pressure: 1.0,
+            tilt: 0.0,
+            azimuth: 0.0,
+            timestamp: Duration::ZERO,
+        })
     }
 }

@@ -339,6 +339,18 @@ impl Brush {
         }
     }
 
+    /// Only its size and strength matter.
+    pub fn liquify() -> Brush {
+        Brush {
+            name: "Liquify".into(),
+            size: 200.0,
+            min_size: 1.0,
+            min_flow: 0.1,
+            opacity: 0.8,
+            ..Self::ink()
+        }
+    }
+
     pub fn eraser() -> Brush {
         Brush {
             name: "Eraser".into(),
@@ -388,6 +400,35 @@ pub struct Smear {
     pub strength: f32,
     pub tip: Option<Arc<TipImage>>,
     pub grain: Option<Arc<TipImage>>,
+}
+
+/// How to move paint that is there already.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WarpKind {
+    #[default]
+    Push,
+    /// Clockwise.
+    TwirlRight,
+    TwirlLeft,
+    Grow,
+    Shrink,
+    /// To where it was at the start.
+    PutBack,
+}
+
+impl WarpKind {
+    /// Goes on for as long as the pen is down, moving or not. The flow of a dab is then the
+    /// seconds it stands for.
+    pub fn in_place(self) -> bool {
+        self != Self::Push
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Warp {
+    pub kind: WarpKind,
+    /// 0..=1
+    pub strength: f32,
 }
 
 /// Pictures to make brushes with that come with the app.

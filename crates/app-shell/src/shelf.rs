@@ -11,10 +11,12 @@ pub enum OwnBrush {
     Eraser,
     Smudge,
     Blur,
+    /// Always the plain one, only its size and strength change.
+    Liquify,
 }
 
 impl OwnBrush {
-    pub const ALL: [Self; 3] = [Self::Eraser, Self::Smudge, Self::Blur];
+    pub const ALL: [Self; 4] = [Self::Eraser, Self::Smudge, Self::Blur, Self::Liquify];
 
     /// What it is as long as nobody chooses another.
     pub fn plain(self) -> Brush {
@@ -22,6 +24,7 @@ impl OwnBrush {
             Self::Eraser => Brush::eraser(),
             Self::Smudge => Brush::smudge(),
             Self::Blur => Brush::blur(),
+            Self::Liquify => Brush::liquify(),
         }
     }
 }

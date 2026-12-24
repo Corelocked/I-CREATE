@@ -104,6 +104,8 @@ struct Notes {
     tablet: TabletSettings,
     /// Out of 100, for all brushes.
     stabilizer: u8,
+    /// The other way round, so that it is on for everyone at first.
+    no_timelapse: bool,
 }
 
 /// Which picture of an artwork.
@@ -127,6 +129,7 @@ pub struct Gallery {
     tablet_set: bool,
     /// The same for the stabilizer.
     stabilizer_set: bool,
+    timelapse_set: bool,
     /// Latest first.
     pub artworks: Vec<Artwork>,
     pub folders: Vec<String>,
@@ -157,6 +160,7 @@ impl Gallery {
             plans_found: false,
             tablet_set: false,
             stabilizer_set: false,
+            timelapse_set: false,
             notes: notes.unwrap_or_default(),
             artworks: Vec::new(),
             folders: Vec::new(),
@@ -202,6 +206,19 @@ impl Gallery {
         if self.notes.stabilizer != stabilizer {
             self.notes.stabilizer = stabilizer;
             self.stabilizer_set = true;
+            self.try_save_notes();
+        }
+    }
+
+    /// Whether to record how drawings come to be.
+    pub fn records(&self) -> bool {
+        !self.notes.no_timelapse
+    }
+
+    pub fn set_records(&mut self, records: bool) {
+        if self.records() != records {
+            self.notes.no_timelapse = !records;
+            self.timelapse_set = true;
             self.try_save_notes();
         }
     }
@@ -438,6 +455,9 @@ impl Gallery {
             }
             if !self.stabilizer_set {
                 self.notes.stabilizer = found.stabilizer;
+            }
+            if !self.timelapse_set {
+                self.notes.no_timelapse = found.no_timelapse;
             }
             self.notes_missing = false;
             self.plans_found = true;
@@ -712,6 +732,8 @@ mod tests {
         assert_eq!(gallery.tablet(), &TabletSettings::default());
         assert_eq!(gallery.stabilizer(), 0.0);
         gallery.set_stabilizer(0.35);
+        assert!(gallery.records());
+        gallery.set_records(false);
 
         let custom = TabletSettings {
             hand: Some(Hand::Left),
@@ -722,6 +744,7 @@ mod tests {
         let again = Gallery::open(&folder.0, |_, _| ()).unwrap();
         assert_eq!(again.tablet(), &custom);
         assert_eq!(again.stabilizer(), 0.35);
+        assert!(!again.records());
 
         // Unreadable notes on startup must not overwrite saved tablet settings when saving
         // something else later (unless `set_tablet` was called in this run).

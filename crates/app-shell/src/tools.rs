@@ -25,6 +25,8 @@ pub enum ToolMode {
     /// Drag paint along.
     Smudge,
     Blur,
+    /// Move paint as if it were liquid.
+    Liquify,
     Pick,
     /// Draw around something to select it.
     Lasso,
@@ -34,6 +36,8 @@ pub enum ToolMode {
     Wand,
     /// Fill an area of one colour.
     Fill,
+    /// Draw around something to fill it.
+    LassoFill,
     /// Move, scale and turn the paint of a layer, or what is selected of it.
     Move,
     Line,
@@ -48,8 +52,14 @@ impl ToolMode {
             Self::Erase => Some(OwnBrush::Eraser),
             Self::Smudge => Some(OwnBrush::Smudge),
             Self::Blur => Some(OwnBrush::Blur),
+            Self::Liquify => Some(OwnBrush::Liquify),
             _ => None,
         }
+    }
+
+    /// The same, but only if the user can choose which one that is.
+    pub fn chosen_brush(self) -> Option<OwnBrush> {
+        self.own_brush().filter(|own| *own != OwnBrush::Liquify)
     }
 
     pub fn smears(self) -> Option<SmearKind> {
@@ -81,6 +91,14 @@ pub enum SelectionOp {
     /// To a layer of its own.
     Copy,
     Cut,
+}
+
+/// A circle, to show the reach of a tool.
+pub(crate) fn ring(at: Vec2, radius: f32, width: f32) -> Vec<Mark> {
+    let points: Vec<_> = (0..=48)
+        .map(|i| at + Vec2::from_angle(i as f32 / 48.0 * TAU) * radius)
+        .collect();
+    striped(&points, width)
 }
 
 /// Paint that is being moved: the box around it, and where that is now.

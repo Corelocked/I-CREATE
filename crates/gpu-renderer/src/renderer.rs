@@ -1,7 +1,9 @@
+use crate::canvas::Look;
 use crate::ui_layer::UiLayer;
 use crate::{GpuCanvas, GpuContext, TileBudget, UiFrame};
 use core_engine::{CanvasSize, ViewTransform};
 use glam::Vec2;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use wgpu::*;
 
 const BACKDROP: Color = Color {
@@ -100,6 +102,34 @@ impl Renderer {
         view: &ViewTransform,
         show_ui: bool,
     ) -> Vec<u8> {
+        let pending = self.start_reading(size, view, show_ui);
+        pending.wait(&self.gpu)
+    }
+
+    /// The whole canvas, stretched to `size`, without anything the tools show on top. Where
+    /// there is no paper it is white, or else a checkerboard.
+    pub fn picture(&mut self, size: (u32, u32), white: bool) -> PendingPixels {
+        self.canvas.look = if white { Look::White } else { Look::Checkered };
+        let canvas = self.canvas.size();
+        let sides = Vec2::new(size.0 as f32, size.1 as f32);
+        let zoom = sides / Vec2::new(canvas.width as f32, canvas.height as f32);
+        let view = ViewTransform {
+            pan: Vec2::ZERO,
+            zoom: zoom.max_element(),
+            rotation: 0.0,
+            mirrored: false,
+        };
+        let pending = self.start_reading(size, &view, false);
+        self.canvas.look = Look::Screen;
+        pending
+    }
+
+    fn start_reading(
+        &mut self,
+        size: (u32, u32),
+        view: &ViewTransform,
+        show_ui: bool,
+    ) -> PendingPixels {
         let extent = Extent3d {
             width: size.0,
             height: size.1,
@@ -141,17 +171,53 @@ impl Renderer {
             extent,
         );
         self.gpu.queue.submit([encoder.finish()]);
-        buffer
-            .slice(..)
-            .map_async(MapMode::Read, |r| r.expect("readback failed"));
-        self.gpu.wait_idle();
-        let mapped = buffer
-            .slice(..)
-            .get_mapped_range()
-            .expect("buffer is mapped");
+        let (sender, mapped) = channel();
+        buffer.slice(..).map_async(MapMode::Read, move |result| {
+            // Nobody may be waiting any more.
+            let _ = sender.send(result.is_ok());
+        });
+        PendingPixels {
+            buffer,
+            row,
+            padded,
+            mapped,
+        }
+    }
+}
+
+/// A picture on its way from the GPU.
+pub struct PendingPixels {
+    buffer: Buffer,
+    row: u32,
+    padded: u32,
+    mapped: Receiver<bool>,
+}
+
+impl PendingPixels {
+    /// Tightly packed RGBA8, or this again if it is not there yet. `Ok(None)` if it was lost.
+    pub fn try_take(self, gpu: &GpuContext) -> Result<Option<Vec<u8>>, Self> {
+        if let Err(e) = gpu.device.poll(PollType::Poll) {
+            log::warn!("asking the GPU failed: {e}");
+        }
+        match self.mapped.try_recv() {
+            Ok(true) => Ok(Some(self.read())),
+            Ok(false) | Err(TryRecvError::Disconnected) => Ok(None),
+            Err(TryRecvError::Empty) => Err(self),
+        }
+    }
+
+    pub fn wait(self, gpu: &GpuContext) -> Vec<u8> {
+        gpu.wait_idle();
+        assert_eq!(self.mapped.recv(), Ok(true), "readback failed");
+        self.read()
+    }
+
+    fn read(&self) -> Vec<u8> {
+        let mapped = self.buffer.slice(..).get_mapped_range();
         mapped
-            .chunks(padded as usize)
-            .flat_map(|r| &r[..row as usize])
+            .expect("buffer is mapped")
+            .chunks(self.padded as usize)
+            .flat_map(|r| &r[..self.row as usize])
             .copied()
             .collect()
     }

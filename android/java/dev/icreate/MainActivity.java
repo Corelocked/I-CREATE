@@ -223,11 +223,13 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
 
     private void handOver(File file) {
         outgoing = file;
-        String type = file.getName().endsWith(".png") ? "image/png" : "application/octet-stream";
+        String name = file.getName();
+        String type = name.endsWith(".png") ? "image/png"
+                : name.endsWith(".mp4") ? "video/mp4" : "application/octet-stream";
         ask(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(type)
-                .putExtra(Intent.EXTRA_TITLE, file.getName()), DELIVER);
+                .putExtra(Intent.EXTRA_TITLE, name), DELIVER);
     }
 
     @Override

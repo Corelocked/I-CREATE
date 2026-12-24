@@ -86,6 +86,14 @@ impl Symmetry {
             .collect()
     }
 
+    /// The same for a line.
+    pub fn repeat_line(&self, line: Vec<Vec2>) -> Vec<Vec<Vec2>> {
+        let moved = |copy: &Affine2| line.iter().map(|p| copy.transform_point2(*p)).collect();
+        let mut lines: Vec<_> = self.copies().iter().map(moved).collect();
+        lines.insert(0, line);
+        lines
+    }
+
     /// Lines to show where the copies meet, from edge to edge of the canvas.
     pub fn guides(&self, canvas: CanvasSize) -> Vec<[Vec2; 2]> {
         let size = vec2(canvas.width as f32, canvas.height as f32);

@@ -17,11 +17,12 @@ mod tile_pool;
 mod tips;
 mod transform;
 mod ui_layer;
+mod warp;
 
 pub use canvas::{GpuCanvas, MemoryUse, TileBudget};
 pub use context::GpuContext;
 pub use marks::Mark;
-pub use renderer::{Inset, Renderer};
+pub use renderer::{Inset, PendingPixels, Renderer};
 pub use snapshot::Snapshot;
 pub use surface::{Acquired, PresentPreference, WindowSurface};
 pub use tile_pool::PoolFull;

@@ -1,6 +1,6 @@
-use crate::tools::{Grip, shape_dabs, striped};
+use crate::tools::{Grip, ring, shape_dabs, striped};
 use crate::{FileRequest, Placement, SelectionOp, Shelf, Symmetry, ToolMode};
-use brush_engine::{Brush, Dab, Paint, Smear, Stroke, StrokePoint, predict};
+use brush_engine::{Brush, Dab, Paint, Smear, Stroke, StrokePoint, Warp, WarpKind, predict};
 use brush_io::BrushId;
 use core_engine::{
     Background, CanvasSize, Combine, Hsv, InputSample, Layer, LayerId, Phase, PointerButton, Tool,
@@ -105,6 +105,8 @@ pub enum CanvasOp {
     Begin(Paint),
     /// A stroke that changes the paint it goes over.
     BeginSmear(Smear),
+    /// A stroke that moves the paint it goes over.
+    BeginWarp(Warp),
     Dabs(Vec<Dab>),
     End,
     Cancel,
@@ -127,6 +129,11 @@ pub enum CanvasOp {
     FillColor {
         at: Vec2,
         tolerance: f32,
+        paint: Paint,
+    },
+    /// What is inside of any of these lines, each of which ends where it began.
+    FillShapes {
+        shapes: Vec<Vec<Vec2>>,
         paint: Paint,
     },
     /// Fill all that is selected.
@@ -215,6 +222,14 @@ struct Drawing {
 /// What a pointer on the canvas is doing. Positions are on the canvas.
 enum Work {
     Stroke(Stroke),
+    /// Liquify that goes on while the pen stays where it is.
+    Press {
+        radius: f32,
+        at: Vec2,
+        /// Up to where it was done.
+        done: Vec2,
+        pressure: f32,
+    },
     Shape {
         tool: ToolMode,
         brush: Brush,
@@ -222,7 +237,8 @@ enum Work {
         from: Vec2,
         to: Vec2,
     },
-    Lasso(Vec<Vec2>),
+    /// To select what is inside, or to fill it.
+    Lasso(ToolMode, Vec<Vec2>),
     Box {
         from: Vec2,
         to: Vec2,
@@ -262,6 +278,11 @@ pub struct App {
     /// Whether anything is selected.
     pub has_selection: bool,
     pub symmetry: Symmetry,
+    /// Keep how each drawing came to be.
+    pub record_timelapse: bool,
+    pub liquify: WarpKind,
+    /// The lasso that fills takes paint away instead.
+    pub lasso_erases: bool,
     /// The next press puts the middle of the symmetry there.
     pub placing_center: bool,
     /// The brush maker is in front of the canvas.
@@ -314,6 +335,9 @@ impl App {
             tolerance: 0.1,
             has_selection: false,
             symmetry: Symmetry::new(canvas),
+            record_timelapse: true,
+            liquify: WarpKind::Push,
+            lasso_erases: false,
             placing_center: false,
             in_maker: false,
             chosen_before: None,
@@ -420,6 +444,14 @@ impl App {
         }
     }
 
+    /// The one that is chosen in the list of brushes.
+    pub(crate) fn listed_brush_mut(&mut self) -> &mut Brush {
+        match self.tool.chosen_brush() {
+            Some(tool) => self.shelf.own_mut(tool),
+            None => self.shelf.brush_mut(),
+        }
+    }
+
     pub fn choose_brush(&mut self, index: usize) {
         self.shelf.choose(index);
         self.set_mode(ToolMode::Paint);
@@ -517,10 +549,23 @@ impl App {
             });
         }
         marks.extend(match self.drawing.as_ref().map(|d| &d.work) {
-            Some(Work::Lasso(points)) => {
+            Some(Work::Lasso(tool, points)) => {
                 let mut points = points.clone();
                 points.push(points[0]);
-                striped(&points, width)
+                let lines = if *tool == ToolMode::LassoFill {
+                    self.symmetry.repeat_line(points)
+                } else {
+                    vec![points]
+                };
+                lines.iter().flat_map(|line| striped(line, width)).collect()
+            }
+            // How far it reaches.
+            Some(&Work::Press { radius, at, .. }) => ring(at, radius, width),
+            Some(Work::Stroke(_)) if self.is_liquifying() => {
+                let at = self.drawing.as_ref().and_then(|d| d.recent.last());
+                at.map_or_else(Vec::new, |at| {
+                    ring(at.pos, self.active_brush().size * 0.5, width)
+                })
             }
             Some(&Work::Box { from, to }) => {
                 let (a, b) = (Vec2::new(to.x, from.y), Vec2::new(from.x, to.y));
@@ -1027,7 +1072,7 @@ impl App {
             let seed = s.timestamp.as_nanos() as u64;
             let (from, to) = (point.pos, point.pos);
             let work = match tool {
-                ToolMode::Lasso => Work::Lasso(vec![from]),
+                ToolMode::Lasso | ToolMode::LassoFill => Work::Lasso(tool, vec![from]),
                 ToolMode::Box => Work::Box { from, to },
                 ToolMode::Wand | ToolMode::Fill => Work::Tap(tool, from),
                 ToolMode::Move => {
@@ -1048,10 +1093,20 @@ impl App {
                         to,
                     }
                 }
+                ToolMode::Liquify if self.liquify.in_place() => {
+                    let brush = self.begin(tool, seed);
+                    Work::Press {
+                        radius: brush.size * 0.5,
+                        at: from,
+                        done: from,
+                        pressure: s.pressure,
+                    }
+                }
                 ToolMode::Paint
                 | ToolMode::Erase
                 | ToolMode::Smudge
                 | ToolMode::Blur
+                | ToolMode::Liquify
                 | ToolMode::Pick => {
                     let brush = self.begin(tool, seed);
                     let scale = self.view.zoom / self.pixels_per_point;
@@ -1067,9 +1122,11 @@ impl App {
                 started: s.timestamp,
                 work,
                 recent: Vec::new(),
-                smears: tool.smears().is_some(),
+                smears: tool.smears().is_some() || tool == ToolMode::Liquify,
             });
             self.extend_stroke(point);
+            // So that a quick tap does something.
+            self.hold(Duration::from_millis(16));
             return true;
         }
         if self
@@ -1124,6 +1181,13 @@ impl App {
             }));
             return brush.for_smearing();
         }
+        if tool == ToolMode::Liquify {
+            self.ops.push(CanvasOp::BeginWarp(Warp {
+                kind: self.liquify,
+                strength: brush.opacity,
+            }));
+            return brush.for_smearing();
+        }
         let erase = tool == ToolMode::Erase;
         if !erase {
             self.remember_color();
@@ -1154,6 +1218,62 @@ impl App {
                 how: self.combine,
             });
         }
+    }
+
+    /// Does what liquify does in `time`, if it is one that goes on while the pen stays where it
+    /// is. Has to be called for each frame, and returns whether another one is needed.
+    pub fn hold(&mut self, time: Duration) -> bool {
+        let Some(Work::Press {
+            radius,
+            at,
+            done,
+            pressure,
+        }) = self.drawing.as_mut().map(|d| &mut d.work)
+        else {
+            return false;
+        };
+        let (from, way) = (*done, *at - *done);
+        let count = (way.length() / (*radius * 0.2)).ceil().clamp(1.0, 50.0);
+        // After a hiccup it should not jump.
+        let time = time.as_secs_f32().min(0.05);
+        let dab = Dab {
+            radii: Vec2::splat(*radius),
+            flow: time / count * (0.1 + 0.9 * *pressure),
+            ..Dab::default()
+        };
+        *done = *at;
+        let dabs = (1..=count as u32).map(|i| Dab {
+            pos: from + way * (i as f32 / count),
+            ..dab
+        });
+        let dabs = self.symmetry.repeat(dabs.collect());
+        self.ops.push(CanvasOp::Dabs(dabs));
+        true
+    }
+
+    /// What the opacity of the brush means for the tool.
+    pub(crate) fn opacity_name(&self) -> &'static str {
+        if self.tool.smears().is_some() || self.is_liquifying() {
+            "Strength"
+        } else {
+            "Opacity"
+        }
+    }
+
+    pub fn is_liquifying(&self) -> bool {
+        self.tool == ToolMode::Liquify
+    }
+
+    /// `around` is a line on the canvas.
+    fn fill_shape(&mut self, around: Vec<Vec2>) {
+        let mut paint = self.plain_paint();
+        if self.lasso_erases {
+            (paint.erase, paint.opacity) = (true, 1.0);
+        } else {
+            self.remember_color();
+        }
+        let shapes = self.symmetry.repeat_line(around);
+        self.ops.push(CanvasOp::FillShapes { shapes, paint });
     }
 
     /// `around` is a line on the canvas.
@@ -1190,7 +1310,10 @@ impl App {
                 let size = Vec2::new(self.canvas.width as f32, self.canvas.height as f32);
                 self.symmetry.center = point.pos.clamp(Vec2::ZERO, size);
             }
-            Work::Lasso(points) => {
+            Work::Press { at, pressure, .. } => {
+                (*at, *pressure) = (point.pos, point.pressure);
+            }
+            Work::Lasso(_, points) => {
                 let last = points.last().expect("it starts with one");
                 if last.distance(point.pos) * self.view.zoom >= LASSO_STEP {
                     points.push(point.pos);
@@ -1224,7 +1347,9 @@ impl App {
                     from,
                     to,
                 } => dabs = shape_dabs(tool, &brush, seed, from, to),
-                Work::Lasso(points) => return self.select(points),
+                Work::Lasso(ToolMode::LassoFill, points) => return self.fill_shape(points),
+                Work::Lasso(_, points) => return self.select(points),
+                Work::Press { .. } => {}
                 Work::Box { from, to } => {
                     let (a, b) = (Vec2::new(to.x, from.y), Vec2::new(from.x, to.y));
                     return self.select(vec![from, a, to, b]);
@@ -1240,7 +1365,9 @@ impl App {
 
     fn cancel_stroke(&mut self) {
         match self.drawing.take().map(|d| d.work) {
-            Some(Work::Stroke(_) | Work::Shape { .. }) => self.ops.push(CanvasOp::Cancel),
+            Some(Work::Stroke(_) | Work::Press { .. } | Work::Shape { .. }) => {
+                self.ops.push(CanvasOp::Cancel)
+            }
             Some(Work::Move { start, .. }) => self.moving = Some(start),
             _ => {}
         }
@@ -1289,6 +1416,8 @@ mod tests {
                 CanvasOp::Begin(p) if p.erase => Some("begin erasing"),
                 CanvasOp::Begin(_) => Some("begin"),
                 CanvasOp::BeginSmear(_) => Some("begin smearing"),
+                CanvasOp::BeginWarp(_) => Some("begin liquify"),
+                CanvasOp::FillShapes { .. } => Some("fill shapes"),
                 CanvasOp::Dabs(_) => None,
                 CanvasOp::End => Some("end"),
                 CanvasOp::Cancel => Some("cancel"),

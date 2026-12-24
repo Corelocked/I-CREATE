@@ -4,6 +4,7 @@
 use crate::icons::Icon;
 use crate::ui::{labelled_icon, look, percent, setting, surface, toggle_button, tray_slider};
 use crate::{Action, App, LayerOp, SelectionOp, Symmetry, SymmetryKind, ToolMode};
+use brush_engine::WarpKind;
 use core_engine::Combine;
 use egui::{Align2, Rect, RichText, Ui, vec2};
 use std::collections::HashMap;
@@ -16,10 +17,12 @@ const SELECT: [ToolMode; 4] = [
     ToolMode::Wand,
     ToolMode::Move,
 ];
-const PAINT: [ToolMode; 6] = [
+const PAINT: [ToolMode; 8] = [
     ToolMode::Smudge,
     ToolMode::Blur,
+    ToolMode::Liquify,
     ToolMode::Fill,
+    ToolMode::LassoFill,
     ToolMode::Line,
     ToolMode::Rectangle,
     ToolMode::Ellipse,
@@ -34,6 +37,8 @@ fn face(tool: ToolMode) -> (Icon, &'static str, &'static str) {
         ToolMode::Erase => (Icon::Eraser, "Eraser", "tool eraser"),
         ToolMode::Smudge => (Icon::Smudge, "Smudge", "tool smudge"),
         ToolMode::Blur => (Icon::Blur, "Blur", "tool blur"),
+        ToolMode::Liquify => (Icon::Liquify, "Liquify", "tool liquify"),
+        ToolMode::LassoFill => (Icon::LassoFill, "Lasso fill", "tool lasso fill"),
         ToolMode::Pick => (Icon::Picker, "Pick", "tool pick"),
         ToolMode::Lasso => (Icon::Lasso, "Lasso", "tool lasso"),
         ToolMode::Box => (Icon::Box, "Box", "tool box"),
@@ -177,7 +182,10 @@ pub(crate) fn has_tool_bar(app: &App) -> bool {
     app.has_selection
         || mode.selects()
         || mode.smears().is_some()
-        || matches!(mode, ToolMode::Move | ToolMode::Fill)
+        || matches!(
+            mode,
+            ToolMode::Move | ToolMode::Fill | ToolMode::LassoFill | ToolMode::Liquify
+        )
 }
 
 /// What can be done with the tool and the selection, at the bottom of the screen. `center` is
@@ -220,6 +228,10 @@ pub(crate) fn tool_bar(
                         let response = ui.add(button.min_size(vec2(180.0, height)));
                         rects.insert("smear brush", response.rect);
                         choose = response.clicked();
+                    } else if mode == ToolMode::Liquify {
+                        liquify(ui, app, room, rects);
+                    } else if mode == ToolMode::LassoFill {
+                        ui.horizontal(|ui| lasso_fills(ui, app, rects));
                     } else if mode == ToolMode::Fill {
                         ui.horizontal(|ui| tolerance(ui, app, rects));
                     }
@@ -230,6 +242,50 @@ pub(crate) fn tool_bar(
             });
         });
     choose
+}
+
+fn liquify(ui: &mut Ui, app: &mut App, room: f32, rects: &mut Rects) {
+    let size = cell(room, 6.0);
+    ui.horizontal(|ui| {
+        for (kind, name, icon, word) in [
+            (WarpKind::Push, "liquify push", Icon::Liquify, "Push"),
+            (
+                WarpKind::TwirlLeft,
+                "liquify left",
+                Icon::TwirlLeft,
+                "Twirl",
+            ),
+            (
+                WarpKind::TwirlRight,
+                "liquify right",
+                Icon::TwirlRight,
+                "Twirl",
+            ),
+            (WarpKind::Grow, "liquify grow", Icon::Grow, "Grow"),
+            (WarpKind::Shrink, "liquify shrink", Icon::Shrink, "Shrink"),
+            (WarpKind::PutBack, "liquify back", Icon::PutBack, "Put back"),
+        ] {
+            let response = labelled_icon(ui, icon, word, size, app.liquify == kind, true);
+            rects.insert(name, response.rect);
+            if response.clicked() {
+                app.liquify = kind;
+            }
+        }
+    });
+}
+
+fn lasso_fills(ui: &mut Ui, app: &mut App, rects: &mut Rects) {
+    let height = look(ui).touch.max(32.0);
+    for (erases, name, text) in [
+        (false, "lasso paints", "Paint"),
+        (true, "lasso erases", "Erase"),
+    ] {
+        let response = toggle_button(ui, app.lasso_erases == erases, text, vec2(90.0, height));
+        rects.insert(name, response.rect);
+        if response.clicked() {
+            app.lasso_erases = erases;
+        }
+    }
 }
 
 fn cell(room: f32, count: f32) -> egui::Vec2 {

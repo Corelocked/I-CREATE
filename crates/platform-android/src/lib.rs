@@ -3,6 +3,8 @@
 
 #![cfg(target_os = "android")]
 
+mod video;
+
 use app_shell::{
     Action, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent, KeyPress, ShellRequest,
     SurfaceInfo,
@@ -82,6 +84,7 @@ impl Java {
             // The outbox is used for these.
             ShellRequest::ChooseFileToSave(_)
             | ShellRequest::ChooseFileToExport(_)
+            | ShellRequest::ChooseFileToSaveVideo(_)
             | ShellRequest::ChooseFileToExportBrush(_) => {
                 log::error!("not expected: {request:?}");
             }
@@ -117,6 +120,9 @@ pub extern "system" fn Java_dev_icreate_NativeEngine_nativeCreate<'a>(
     let (Ok(vm), Ok(class)) = (env.get_java_vm(), env.new_global_ref(class)) else {
         return 0;
     };
+    let video = video::maker(&mut env)
+        .map_err(|e| log::error!("there will be no videos: {e}"))
+        .ok();
     let java = Arc::new(Java { vm, class });
     report_panics(java.clone());
 
@@ -142,6 +148,7 @@ pub extern "system" fn Java_dev_icreate_NativeEngine_nativeCreate<'a>(
             brushes: Some(files.join("brushes")),
             gallery: Some(files.join("gallery")),
             outbox: Some(cache.join("out")),
+            video,
             on_request: Box::new(move |request| requests.request(request)),
             bench: None,
             bench_layers: 0,

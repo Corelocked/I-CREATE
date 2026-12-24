@@ -919,11 +919,12 @@ impl AppUi {
     fn stroke_panel(&mut self, ui: &mut Ui, app: &mut App, width: f32) {
         let slider_w = (width - 2.0 * 48.0 - 16.0).max(80.0);
 
-        if let Some(tool) = app.mode().own_brush() {
+        if let Some(tool) = app.mode().chosen_brush() {
             let does = match tool {
                 OwnBrush::Eraser => "Erases",
                 OwnBrush::Smudge => "Smudges",
                 OwnBrush::Blur => "Blurs",
+                OwnBrush::Liquify => "Moves",
             };
             let text = format!("{does} like: {}", app.active_brush().name);
             let r = ui.add(egui::Button::new(text).min_size(vec2(width, 48.0)));
@@ -975,7 +976,7 @@ impl AppUi {
         ui.add_space(4.0);
         // Opacity block
         let opacity = app.active_brush().opacity;
-        stroke_heading(ui, "Opacity", &percent(opacity));
+        stroke_heading(ui, app.opacity_name(), &percent(opacity));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let less = icon_button(ui, Icon::Minus, false, true);
@@ -1043,7 +1044,7 @@ impl AppUi {
     ) {
         let tab_w = ((width - 8.0) * 0.5).max(48.0);
         let current = app.mode();
-        let own = current.own_brush();
+        let own = current.chosen_brush();
         let other = match own {
             Some(OwnBrush::Smudge) => (current, "smudge tab", "To smudge"),
             Some(OwnBrush::Blur) => (current, "blur tab", "To blur"),
@@ -1052,7 +1053,7 @@ impl AppUi {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             for (mode, name, text) in [(ToolMode::Paint, "paint tab", "To paint"), other] {
-                let on = own.is_some() == mode.own_brush().is_some();
+                let on = own.is_some() == mode.chosen_brush().is_some();
                 let r = toggle_button(ui, on, text, vec2(tab_w, 48.0));
                 self.rects.insert(name, r.rect);
                 if r.clicked() {
@@ -1115,7 +1116,7 @@ impl AppUi {
                 if own.is_none() {
                     tip_settings(ui, app, &mut self.rects);
                 }
-                brush_settings(ui, app.active_brush_mut(), &mut self.rects);
+                brush_settings(ui, app.listed_brush_mut(), &mut self.rects);
             });
         }
     }

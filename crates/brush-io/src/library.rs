@@ -33,7 +33,7 @@ pub struct Opened {
 const ORDER: &str = "order.json";
 const PALETTES: &str = "palettes.json";
 /// What has a brush of its own, in a file with this name instead of a number.
-pub const TOOLS: [&str; 3] = ["eraser", "smudge", "blur"];
+pub const TOOLS: [&str; 4] = ["eraser", "smudge", "blur", "liquify"];
 
 impl Library {
     pub fn open(folder: &Path) -> Result<Opened, Error> {

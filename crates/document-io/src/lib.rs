@@ -12,7 +12,7 @@ mod image;
 
 use std::path::{Path, PathBuf};
 
-pub use document::{DocumentReader, DocumentWriter, Meta, read_meta, read_preview};
+pub use document::{DocumentReader, DocumentWriter, Meta, read_meta, read_preview, read_timelapse};
 pub use error::Error;
 pub use image::{Picture, save_png};
 
