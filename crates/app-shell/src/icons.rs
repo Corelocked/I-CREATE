@@ -1,0 +1,150 @@
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, vec2};
+use std::f32::consts::{FRAC_PI_2, PI};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Menu,
+    Undo,
+    Redo,
+    Brush,
+    Eraser,
+    Picker,
+    Layers,
+    Shown,
+    Hidden,
+    Add,
+    Duplicate,
+    Merge,
+    Clear,
+    Delete,
+    Up,
+    Down,
+}
+
+/// Draw an icon into the middle of `rect`. The shapes are laid out on a 20 by 20 grid.
+pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let scale = rect.width().min(rect.height()) / 20.0;
+    let origin = rect.center() - vec2(10.0, 10.0) * scale;
+    let at = |x: f32, y: f32| origin + vec2(x, y) * scale;
+    let stroke = Stroke::new(1.7 * scale, color);
+    let line = |points: &[(f32, f32)]| {
+        let points = points.iter().map(|&(x, y)| at(x, y)).collect();
+        painter.add(Shape::line(points, stroke));
+    };
+    let closed = |points: &[(f32, f32)]| {
+        let points: Vec<Pos2> = points.iter().map(|&(x, y)| at(x, y)).collect();
+        painter.add(Shape::closed_line(points, stroke));
+    };
+    let solid = |points: &[(f32, f32)]| {
+        let points: Vec<Pos2> = points.iter().map(|&(x, y)| at(x, y)).collect();
+        painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+    };
+    // Part of an ellipse, clockwise on screen.
+    let arc = |x: f32, y: f32, rx: f32, ry: f32, from: f32, to: f32| {
+        let points: Vec<_> = (0..=16)
+            .map(|i| {
+                let angle = from + (to - from) * i as f32 / 16.0;
+                (x + rx * angle.cos(), y + ry * angle.sin())
+            })
+            .collect();
+        line(&points);
+    };
+    match icon {
+        Icon::Menu => {
+            for y in [5.0, 10.0, 15.0] {
+                line(&[(3.5, y), (16.5, y)]);
+            }
+        }
+        Icon::Undo => {
+            line(&[(7.0, 3.5), (3.0, 7.5), (7.0, 11.5)]);
+            line(&[(3.0, 7.5), (12.0, 7.5)]);
+            arc(12.0, 12.0, 4.5, 4.5, -FRAC_PI_2, FRAC_PI_2);
+            line(&[(12.0, 16.5), (7.0, 16.5)]);
+        }
+        Icon::Redo => {
+            line(&[(13.0, 3.5), (17.0, 7.5), (13.0, 11.5)]);
+            line(&[(17.0, 7.5), (8.0, 7.5)]);
+            arc(8.0, 12.0, 4.5, 4.5, FRAC_PI_2, FRAC_PI_2 * 3.0);
+            line(&[(8.0, 16.5), (13.0, 16.5)]);
+        }
+        Icon::Brush => {
+            closed(&[(8.0, 10.0), (15.5, 2.5), (17.5, 4.5), (10.0, 12.0)]);
+            solid(&[
+                (7.0, 11.0),
+                (9.0, 13.0),
+                (7.5, 16.0),
+                (2.5, 17.5),
+                (4.0, 12.5),
+            ]);
+        }
+        Icon::Eraser => {
+            closed(&[
+                (2.5, 12.0),
+                (11.0, 3.5),
+                (17.0, 9.5),
+                (9.5, 17.0),
+                (7.0, 17.0),
+            ]);
+            line(&[(6.5, 8.0), (12.5, 14.0)]);
+            line(&[(9.5, 17.0), (17.0, 17.0)]);
+        }
+        Icon::Picker => {
+            closed(&[
+                (10.5, 6.5),
+                (13.5, 9.5),
+                (6.5, 16.5),
+                (3.0, 17.0),
+                (3.5, 13.5),
+            ]);
+            line(&[(9.0, 5.0), (15.0, 11.0)]);
+            solid(&[(11.5, 6.0), (15.0, 2.5), (17.5, 5.0), (14.0, 8.5)]);
+        }
+        Icon::Layers => {
+            closed(&[(10.0, 2.5), (17.5, 6.5), (10.0, 10.5), (2.5, 6.5)]);
+            line(&[(2.5, 10.0), (10.0, 14.0), (17.5, 10.0)]);
+            line(&[(2.5, 13.5), (10.0, 17.5), (17.5, 13.5)]);
+        }
+        Icon::Shown => {
+            arc(10.0, 13.0, 8.0, 7.0, PI * 1.05, PI * 1.95);
+            arc(10.0, 7.0, 8.0, 7.0, PI * 0.05, PI * 0.95);
+            painter.circle_filled(at(10.0, 10.0), 2.4 * scale, color);
+        }
+        Icon::Hidden => {
+            arc(10.0, 7.0, 8.0, 6.0, PI * 0.05, PI * 0.95);
+            line(&[(10.0, 13.0), (10.0, 16.0)]);
+            line(&[(5.0, 11.5), (3.5, 14.0)]);
+            line(&[(15.0, 11.5), (16.5, 14.0)]);
+        }
+        Icon::Add => {
+            line(&[(10.0, 3.5), (10.0, 16.5)]);
+            line(&[(3.5, 10.0), (16.5, 10.0)]);
+        }
+        Icon::Duplicate => {
+            closed(&[(3.0, 7.0), (13.0, 7.0), (13.0, 17.0), (3.0, 17.0)]);
+            line(&[
+                (7.0, 7.0),
+                (7.0, 3.0),
+                (17.0, 3.0),
+                (17.0, 13.0),
+                (13.0, 13.0),
+            ]);
+        }
+        Icon::Merge => {
+            line(&[(10.0, 2.5), (10.0, 12.0)]);
+            line(&[(6.0, 8.5), (10.0, 12.5), (14.0, 8.5)]);
+            line(&[(3.0, 16.5), (17.0, 16.5)]);
+        }
+        Icon::Clear => {
+            closed(&[(3.0, 3.0), (17.0, 3.0), (17.0, 17.0), (3.0, 17.0)]);
+            line(&[(7.0, 7.0), (13.0, 13.0)]);
+            line(&[(13.0, 7.0), (7.0, 13.0)]);
+        }
+        Icon::Delete => {
+            line(&[(3.0, 5.5), (17.0, 5.5)]);
+            line(&[(7.5, 5.5), (7.5, 3.0), (12.5, 3.0), (12.5, 5.5)]);
+            line(&[(5.0, 5.5), (6.0, 17.0), (14.0, 17.0), (15.0, 5.5)]);
+        }
+        Icon::Up => line(&[(4.5, 12.5), (10.0, 7.0), (15.5, 12.5)]),
+        Icon::Down => line(&[(4.5, 7.5), (10.0, 13.0), (15.5, 7.5)]),
+    }
+}

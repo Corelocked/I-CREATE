@@ -1,9 +1,16 @@
-//! Platform- and GPU-independent core: tile geometry, view transform, input types.
+//! Platform- and GPU-independent core: tile geometry, layers and blending, view transform,
+//! input types.
 
+mod blend;
+mod color;
 mod input;
+mod layer;
 mod tile;
 mod view;
 
+pub use blend::BlendMode;
+pub use color::Hsv;
 pub use input::{InputSample, Phase, PointerButton, Tool};
+pub use layer::{Background, ClipGroup, Layer, LayerId, LayerStack, TileId};
 pub use tile::{CanvasSize, TILE_SIZE, TileCoord};
 pub use view::{MAX_ZOOM, MIN_ZOOM, ViewTransform};

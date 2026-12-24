@@ -10,10 +10,11 @@ workspace = true
 [dependencies]
 brush-engine.workspace = true
 core-engine.workspace = true
+document-io.workspace = true
 egui.workspace = true
 glam.workspace = true
 gpu-renderer.workspace = true
 log.workspace = true
 
 [dev-dependencies]
-png = "0.18"
+png.workspace = true

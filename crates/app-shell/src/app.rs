@@ -1,5 +1,9 @@
+use crate::FileRequest;
 use brush_engine::{Brush, Dab, Paint, Stroke, StrokePoint, predict};
-use core_engine::{CanvasSize, InputSample, Phase, PointerButton, Tool, ViewTransform};
+use core_engine::{
+    Background, CanvasSize, Hsv, InputSample, Layer, LayerId, Phase, PointerButton, Tool,
+    ViewTransform,
+};
 use glam::Vec2;
 use std::time::Duration;
 
@@ -11,6 +15,7 @@ const TAP_TIME: Duration = Duration::from_millis(300);
 const GESTURE_GRACE: Duration = Duration::from_millis(250);
 /// Movement, in points, before fingers count as dragging rather than tapping.
 const SLOP: f32 = 10.0;
+const RECENT_COLORS: usize = 14;
 
 #[derive(Clone, Copy, Debug)]
 pub enum InputEvent {
@@ -22,6 +27,34 @@ pub enum InputEvent {
         rotate: bool,
     },
     Action(Action),
+    Key(KeyPress),
+    /// The mouse is no longer over the window.
+    PointerLeft,
+    /// Pick colours for as long as this is held.
+    HoldPicker(bool),
+}
+
+/// Goes to the text field that is being edited, if there is one. Otherwise it is a shortcut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyPress {
+    pub text: Option<char>,
+    pub key: Option<EditKey>,
+    pub shift: bool,
+    pub action: Option<Action>,
+}
+
+/// Keys that do something in a text field besides typing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKey {
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Home,
+    End,
+    Enter,
+    Escape,
+    Tab,
 }
 
 /// Everything the UI or a shortcut can ask for.
@@ -30,12 +63,18 @@ pub enum Action {
     FitView,
     ActualSize,
     ResetRotation,
-    ToggleHud,
+    ToggleStats,
+    ToggleUi,
     Undo,
     Redo,
     /// Leave the eraser, or switch to the next brush if already painting.
     NextBrush,
     UseEraser,
+    PickColor,
+    OpenFile,
+    Save,
+    SaveAs,
+    Export,
     BiggerBrush,
     SmallerBrush,
 }
@@ -49,6 +88,33 @@ pub enum CanvasOp {
     Cancel,
     Undo,
     Redo,
+    /// Read the colour at a canvas position and pass it to [`App::set_rgb`].
+    Pick(Vec2),
+    Layer(LayerOp),
+}
+
+/// Changes to the layers. Those without an id are about the active one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayerOp {
+    Select(LayerId),
+    Add,
+    Duplicate,
+    Remove,
+    Clear,
+    MergeDown,
+    MoveTo(usize),
+    /// Replace the settings of the layer with the same id.
+    Update(Layer),
+    Background(Background),
+    /// The changes since the last one of these are a single undo step.
+    Commit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolMode {
+    Paint,
+    Erase,
+    Pick,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -93,13 +159,25 @@ struct Drawing {
 pub struct App {
     pub canvas: CanvasSize,
     pub view: ViewTransform,
-    pub show_hud: bool,
+    pub show_ui: bool,
+    pub show_stats: bool,
+    /// Whether the active layer can be seen. Nobody means to draw on one that cannot.
+    pub layer_visible: bool,
     pub pen: PenStatus,
     brushes: Vec<Brush>,
     brush: usize,
     eraser: Brush,
     erasing: bool,
-    color: [f32; 3],
+    color: Hsv,
+    /// Newest first.
+    recent_colors: Vec<[f32; 3]>,
+    /// The next press picks a colour.
+    picking: bool,
+    holding_picker: bool,
+    /// The pointer that is picking right now.
+    picker: Option<u64>,
+    notice: Option<&'static str>,
+    file_requests: Vec<FileRequest>,
     viewport: Vec2,
     pixels_per_point: f32,
     fingers: Vec<Finger>,
@@ -117,13 +195,25 @@ impl App {
         Self {
             canvas,
             view: ViewTransform::fit(canvas, viewport),
-            show_hud: true,
+            show_ui: true,
+            show_stats: false,
+            layer_visible: true,
             pen: PenStatus::default(),
             brushes: Brush::presets(),
             brush: 0,
             eraser: Brush::eraser(),
             erasing: false,
-            color: [0.09, 0.10, 0.16],
+            color: Hsv {
+                h: 0.64,
+                s: 0.44,
+                v: 0.16,
+            },
+            recent_colors: Vec::new(),
+            picking: false,
+            holding_picker: false,
+            picker: None,
+            notice: None,
+            file_requests: Vec::new(),
             viewport,
             pixels_per_point: 1.0,
             fingers: Vec::new(),
@@ -165,6 +255,92 @@ impl App {
         }
     }
 
+    pub fn brushes(&self) -> &[Brush] {
+        &self.brushes
+    }
+
+    pub fn brush_index(&self) -> usize {
+        self.brush
+    }
+
+    pub fn choose_brush(&mut self, index: usize) {
+        self.brush = index.min(self.brushes.len() - 1);
+        self.set_mode(ToolMode::Paint);
+    }
+
+    pub fn mode(&self) -> ToolMode {
+        if self.picking || self.holding_picker {
+            ToolMode::Pick
+        } else if self.erasing {
+            ToolMode::Erase
+        } else {
+            ToolMode::Paint
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: ToolMode) {
+        self.picking = mode == ToolMode::Pick;
+        if !self.picking {
+            self.erasing = mode == ToolMode::Erase;
+        }
+    }
+
+    /// sRGB-encoded.
+    pub fn color(&self) -> [f32; 3] {
+        self.color.to_rgb()
+    }
+
+    pub fn hsv(&self) -> Hsv {
+        self.color
+    }
+
+    pub fn set_color(&mut self, color: Hsv) {
+        self.color = color;
+    }
+
+    pub fn set_rgb(&mut self, color: [f32; 3]) {
+        self.color = Hsv::from_rgb(color, self.color);
+    }
+
+    pub fn recent_colors(&self) -> &[[f32; 3]] {
+        &self.recent_colors
+    }
+
+    fn remember_color(&mut self) {
+        let color = self.color();
+        self.recent_colors.retain(|c| *c != color);
+        self.recent_colors.insert(0, color);
+        self.recent_colors.truncate(RECENT_COLORS);
+    }
+
+    /// Start over with a different document.
+    pub fn set_canvas(&mut self, size: CanvasSize) {
+        self.release_pointers();
+        self.ops.clear();
+        self.canvas = size;
+        self.act(Action::FitView);
+    }
+
+    pub fn file(&mut self, request: FileRequest) {
+        self.file_requests.push(request);
+    }
+
+    pub fn take_file_requests(&mut self) -> Vec<FileRequest> {
+        std::mem::take(&mut self.file_requests)
+    }
+
+    /// Something the user should be told, once.
+    pub fn take_notice(&mut self) -> Option<&'static str> {
+        self.notice.take()
+    }
+
+    /// Ignored during a stroke, like undo.
+    pub fn layer(&mut self, op: LayerOp) {
+        if self.drawing.is_none() {
+            self.ops.push(CanvasOp::Layer(op));
+        }
+    }
+
     pub fn is_drawing(&self) -> bool {
         self.drawing.is_some()
     }
@@ -194,6 +370,8 @@ impl App {
         self.fingers.clear();
         self.touch = None;
         self.navigation = None;
+        self.picker = None;
+        self.holding_picker = false;
         self.end_stroke();
     }
 
@@ -210,8 +388,18 @@ impl App {
                 true
             }
             InputEvent::Action(action) => {
-                self.action(action);
+                self.act(action);
                 true
+            }
+            InputEvent::Key(press) => {
+                press.action.into_iter().for_each(|action| self.act(action));
+                press.action.is_some()
+            }
+            InputEvent::PointerLeft => false,
+            InputEvent::HoldPicker(held) => {
+                let before = self.mode();
+                self.holding_picker = held;
+                self.mode() != before
             }
         }
     }
@@ -221,7 +409,7 @@ impl App {
         self.view.apply_gesture(pivot, translate, scale, rotate);
     }
 
-    fn action(&mut self, action: Action) {
+    pub fn act(&mut self, action: Action) {
         let center = self.viewport * 0.5;
         match action {
             Action::FitView => {
@@ -230,19 +418,25 @@ impl App {
             }
             Action::ActualSize => self.navigate(center, Vec2::ZERO, 1.0 / self.view.zoom, 0.0),
             Action::ResetRotation => self.navigate(center, Vec2::ZERO, 1.0, -self.view.rotation),
-            Action::ToggleHud => self.show_hud = !self.show_hud,
+            Action::ToggleStats => self.show_stats = !self.show_stats,
+            Action::ToggleUi => self.show_ui = !self.show_ui,
             // Undoing under a moving pen would only confuse.
             Action::Undo if self.drawing.is_none() => self.ops.push(CanvasOp::Undo),
             Action::Redo if self.drawing.is_none() => self.ops.push(CanvasOp::Redo),
             Action::Undo | Action::Redo => {}
             Action::NextBrush => {
-                if self.erasing {
-                    self.erasing = false;
+                if self.mode() != ToolMode::Paint {
+                    self.set_mode(ToolMode::Paint);
                 } else {
                     self.brush = (self.brush + 1) % self.brushes.len();
                 }
             }
-            Action::UseEraser => self.erasing = true,
+            Action::UseEraser => self.set_mode(ToolMode::Erase),
+            Action::PickColor => self.set_mode(ToolMode::Pick),
+            Action::OpenFile => self.file(FileRequest::ChooseFile),
+            Action::Save => self.file(FileRequest::Save),
+            Action::SaveAs => self.file(FileRequest::SaveAs),
+            Action::Export => self.file(FileRequest::Export),
             Action::BiggerBrush => self.scale_brush(1.15),
             Action::SmallerBrush => self.scale_brush(1.0 / 1.15),
         }
@@ -282,6 +476,7 @@ impl App {
             // Whatever the hand was doing until now was an accident.
             self.fingers.clear();
             self.touch = None;
+            self.picker = None;
             if self
                 .drawing
                 .as_ref()
@@ -344,7 +539,7 @@ impl App {
             (Phase::Down, None) => self.finger_down(s),
             (Phase::Move, Some(index)) => {
                 self.fingers[index].latest = s.pos;
-                if self.drawing.is_some() {
+                if self.drawing.is_some() || self.picker == Some(s.pointer_id) {
                     return self.draw(s);
                 }
                 let slop = SLOP * self.pixels_per_point;
@@ -370,8 +565,8 @@ impl App {
                     && s.timestamp.saturating_sub(touch.started) < TAP_TIME
                 {
                     match touch.most_fingers {
-                        2 => self.action(Action::Undo),
-                        3 => self.action(Action::Redo),
+                        2 => self.act(Action::Undo),
+                        3 => self.act(Action::Redo),
                         _ => return redraw,
                     }
                     return true;
@@ -402,6 +597,10 @@ impl App {
             latest: s.pos,
         });
         let count = self.fingers.len();
+        if count > 1 {
+            // A gesture, so leave the picking to the next touch.
+            self.picker = None;
+        }
         let touch = self.touch.get_or_insert(TouchGesture {
             started: s.timestamp,
             most_fingers: 0,
@@ -438,7 +637,34 @@ impl App {
         true
     }
 
+    /// Returns false if this is not about picking.
+    fn pick(&mut self, s: &InputSample) -> bool {
+        if s.phase == Phase::Down && self.picker.is_none() && self.mode() == ToolMode::Pick {
+            self.picker = Some(s.pointer_id);
+        }
+        if self.picker != Some(s.pointer_id) {
+            return false;
+        }
+        match s.phase {
+            Phase::Down | Phase::Move => {
+                let pos = self.view.to_canvas(s.pos);
+                // Only the latest position counts.
+                self.ops.retain(|op| !matches!(op, CanvasOp::Pick(_)));
+                self.ops.push(CanvasOp::Pick(pos));
+            }
+            Phase::Up | Phase::Cancel => {
+                self.picker = None;
+                self.picking = false;
+            }
+            Phase::Hover => {}
+        }
+        true
+    }
+
     fn draw(&mut self, s: InputSample) -> bool {
+        if self.drawing.is_none() && self.pick(&s) {
+            return true;
+        }
         let point = StrokePoint {
             pos: self.view.to_canvas(s.pos),
             pressure: s.pressure,
@@ -450,14 +676,21 @@ impl App {
             if self.drawing.is_some() {
                 return false;
             }
+            if !self.layer_visible {
+                self.notice = Some("This layer is hidden");
+                return true;
+            }
             let erase = self.erasing || s.tool == Tool::Eraser;
             let brush = if erase {
                 self.eraser.clone()
             } else {
                 self.active_brush().clone()
             };
+            if !erase {
+                self.remember_color();
+            }
             self.ops.push(CanvasOp::Begin(Paint {
-                color: self.color,
+                color: self.color(),
                 opacity: brush.opacity,
                 erase,
             }));
@@ -575,6 +808,8 @@ mod tests {
                 CanvasOp::Cancel => Some("cancel"),
                 CanvasOp::Undo => Some("undo"),
                 CanvasOp::Redo => Some("redo"),
+                CanvasOp::Pick(_) => Some("pick"),
+                CanvasOp::Layer(_) => Some("layer"),
             })
             .collect()
     }
@@ -706,6 +941,25 @@ mod tests {
             app.handle(touch(id, Phase::Up, 300.0 * id as f32, 500.0, 1050));
         }
         assert_eq!(ops(&mut app), ["undo"]);
+    }
+
+    #[test]
+    fn picking_follows_the_finger_and_yields_to_the_pen() {
+        let picked = |app: &mut App| match app.take_ops().as_slice() {
+            [CanvasOp::Pick(pos)] => app.view.to_screen(*pos).round(),
+            other => panic!("{other:?}"),
+        };
+        let mut app = app();
+        app.handle(InputEvent::Action(Action::PickColor));
+        app.handle(touch(1, Phase::Down, 300.0, 500.0, 0));
+        app.handle(touch(1, Phase::Move, 400.0, 500.0, 50));
+        assert_eq!(picked(&mut app), Vec2::new(400.0, 500.0));
+        // It was the palm, and the pen comes next. The palm's "up" goes unnoticed.
+        app.handle(sample(Tool::Pen, 9, Phase::Down, 600.0, 400.0, 100));
+        app.handle(touch(1, Phase::Up, 400.0, 500.0, 120));
+        assert_eq!(picked(&mut app), Vec2::new(600.0, 400.0));
+        app.handle(sample(Tool::Pen, 9, Phase::Up, 600.0, 400.0, 150));
+        assert_eq!(app.mode(), ToolMode::Paint);
     }
 
     #[test]

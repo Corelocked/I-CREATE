@@ -1,10 +1,14 @@
 //! Desktop shell: a winit window that forwards events to the shared engine.
 
+mod files;
 mod options;
 #[cfg(windows)]
 mod pen;
 
-use app_shell::{Action, BenchReport, EngineConfig, EngineHandle, InputEvent, SurfaceInfo};
+use app_shell::{
+    Action, BenchReport, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent, KeyPress,
+    ShellRequest, SurfaceInfo,
+};
 use core_engine::{CanvasSize, InputSample, Phase, PointerButton, Tool};
 use glam::Vec2;
 use gpu_renderer::{TileBudget, wgpu};
@@ -25,6 +29,8 @@ const MOUSE_ID: u64 = u64::MAX - 8;
 enum UserEvent {
     BenchDone(BenchReport),
     Failed(String),
+    Request(ShellRequest),
+    Chosen(FileCommand),
 }
 
 fn main() -> ExitCode {
@@ -54,8 +60,10 @@ fn main() -> ExitCode {
         modifiers: ModifiersState::empty(),
         space_held: false,
         cursor: Vec2::ZERO,
+        left_as: None,
         failed: false,
         reported: false,
+        session: None,
     };
     if let Err(e) = event_loop.run_app(&mut shell) {
         eprintln!("event loop failed: {e}");
@@ -90,9 +98,13 @@ struct Shell {
     modifiers: ModifiersState,
     space_held: bool,
     cursor: Vec2,
+    /// What the left button counts as since it was pressed.
+    left_as: Option<(u64, PointerButton)>,
     failed: bool,
     /// The benchmark has printed its result.
     reported: bool,
+    /// Keeps other instances away from the session file.
+    session: Option<files::Session>,
 }
 
 impl Running {
@@ -164,18 +176,28 @@ impl Shell {
         }
         let instance = wgpu::Instance::new(descriptor);
         let (done, failed) = (self.proxy.clone(), self.proxy.clone());
+        let requests = self.proxy.clone();
+        if self.options.bench.is_none() {
+            self.session = files::Session::claim();
+        }
         let engine = EngineHandle::spawn(
             instance.clone(),
             EngineConfig {
                 canvas: CanvasSize::new(4096, 4096),
                 budget: TileBudget {
-                    gpu_tiles: 1024,
+                    // At most 2 GB, used only as layers fill up.
+                    gpu_tiles: 6144,
                     undo_gpu_tiles: 384,
                     undo_ram_bytes: 512 << 20,
                 },
                 present: self.options.present,
                 frame_latency: self.options.latency,
+                session: self.session.as_ref().map(|s| s.path.clone()),
+                on_request: Box::new(move |request| {
+                    let _ = requests.send_event(UserEvent::Request(request));
+                }),
                 bench: self.options.bench.map(|time| (self.options.scene, time)),
+                bench_layers: self.options.layers,
                 on_bench_done: Some(Box::new(move |report| {
                     let _ = done.send_event(UserEvent::BenchDone(report));
                 })),
@@ -195,6 +217,11 @@ impl Shell {
             has_surface: false,
         };
         running.sync_surface()?;
+        if let Some(file) = self.options.file.take() {
+            // It is remembered for the next start, which may be from another folder.
+            let file = std::path::absolute(&file).unwrap_or(file);
+            running.engine.file(FileCommand::Open(file));
+        }
         Ok(running)
     }
 
@@ -257,6 +284,20 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Request(ShellRequest::Quit) => event_loop.exit(),
+            UserEvent::Request(request) => {
+                if let Some(running) = &self.running {
+                    let proxy = self.proxy.clone();
+                    files::ask(&running.window, request, move |command| {
+                        let _ = proxy.send_event(UserEvent::Chosen(command));
+                    });
+                }
+            }
+            UserEvent::Chosen(command) => {
+                if let Some(running) = &self.running {
+                    running.engine.file(command);
+                }
+            }
             UserEvent::Failed(error) => self.fail(event_loop, &error),
             UserEvent::BenchDone(r) => {
                 self.reported = true;
@@ -283,18 +324,36 @@ impl ApplicationHandler<UserEvent> for Shell {
             return;
         };
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                let saves_itself = self.session.is_some() || self.options.bench.is_some();
+                if saves_itself || !running.engine.is_running() {
+                    event_loop.exit();
+                    return;
+                }
+                // It may have to ask, which takes a window.
+                if !running.has_surface {
+                    running.window.set_minimized(false);
+                }
+                running.engine.file(FileCommand::Quit);
+            }
             // Moving to another monitor can change the refresh rate as well as the scale.
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Err(e) = running.sync_surface() {
                     self.fail(event_loop, &e);
                 }
             }
+            WindowEvent::DroppedFile(path) => running.engine.file(FileCommand::Open(path)),
             WindowEvent::Focused(false) => {
                 self.space_held = false;
                 running.engine.release_pointers();
             }
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                let alt = m.state().alt_key();
+                if alt != self.modifiers.alt_key() {
+                    running.engine.input(InputEvent::HoldPicker(alt));
+                }
+                self.modifiers = m.state();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
@@ -305,25 +364,19 @@ impl ApplicationHandler<UserEvent> for Shell {
                 if !event.state.is_pressed() {
                     return;
                 }
-                let (ctrl, shift) = (self.modifiers.control_key(), self.modifiers.shift_key());
-                let action = match code {
-                    // These may repeat while held.
-                    KeyCode::KeyZ if ctrl && shift => Action::Redo,
-                    KeyCode::KeyZ if ctrl => Action::Undo,
-                    KeyCode::KeyY if ctrl => Action::Redo,
-                    KeyCode::BracketRight => Action::BiggerBrush,
-                    KeyCode::BracketLeft => Action::SmallerBrush,
-                    _ if event.repeat || ctrl => return,
-                    KeyCode::Digit0 => Action::FitView,
-                    KeyCode::Digit1 => Action::ActualSize,
-                    KeyCode::KeyR => Action::ResetRotation,
-                    KeyCode::KeyB => Action::NextBrush,
-                    KeyCode::KeyE => Action::UseEraser,
-                    KeyCode::F3 => Action::ToggleHud,
-                    _ => return,
+                let ctrl = self.modifiers.control_key();
+                let text = event.text.as_ref().and_then(|text| text.chars().next());
+                let press = KeyPress {
+                    text: text.filter(|c| !ctrl && !c.is_control()),
+                    key: edit_key(code).filter(|_| !ctrl),
+                    shift: self.modifiers.shift_key(),
+                    action: shortcut(code, self.modifiers, event.repeat),
                 };
-                running.engine.input(InputEvent::Action(action));
+                if press != KeyPress::default() {
+                    running.engine.input(InputEvent::Key(press));
+                }
             }
+            WindowEvent::CursorLeft { .. } => running.engine.input(InputEvent::PointerLeft),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = to_vec2(position);
                 // Unknown pointers are ignored, so this is harmless while nothing is held.
@@ -336,28 +389,28 @@ impl ApplicationHandler<UserEvent> for Shell {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
                 let (id, button) = match button {
-                    // Released as itself below if the space bar was let go first.
-                    MouseButton::Left if self.space_held => (MOUSE_ID + 2, PointerButton::Middle),
-                    MouseButton::Left => (MOUSE_ID, PointerButton::Primary),
+                    MouseButton::Left => {
+                        // The space bar may be let go before the button.
+                        let pans = pressed && self.space_held;
+                        let now = if pans {
+                            (MOUSE_ID + 2, PointerButton::Middle)
+                        } else {
+                            (MOUSE_ID, PointerButton::Primary)
+                        };
+                        let before = self.left_as.take();
+                        if pressed {
+                            self.left_as = Some(now);
+                        }
+                        before.filter(|_| !pressed).unwrap_or(now)
+                    }
                     MouseButton::Right => (MOUSE_ID + 1, PointerButton::Secondary),
                     MouseButton::Middle => (MOUSE_ID + 2, PointerButton::Middle),
                     _ => return,
                 };
-                let phase = match state {
-                    ElementState::Pressed => Phase::Down,
-                    ElementState::Released => Phase::Up,
-                };
+                let phase = if pressed { Phase::Down } else { Phase::Up };
                 self.pointer(id, Tool::Mouse, button, phase, self.cursor);
-                if state == ElementState::Released {
-                    // Space may have changed since the press; ending an idle pointer is harmless.
-                    for (id, button) in [
-                        (MOUSE_ID, PointerButton::Primary),
-                        (MOUSE_ID + 2, PointerButton::Middle),
-                    ] {
-                        self.pointer(id, Tool::Mouse, button, Phase::Up, self.cursor);
-                    }
-                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let steps = match delta {
@@ -391,6 +444,48 @@ impl ApplicationHandler<UserEvent> for Shell {
             _ => {}
         }
     }
+}
+
+fn shortcut(code: KeyCode, modifiers: ModifiersState, repeat: bool) -> Option<Action> {
+    let (ctrl, shift) = (modifiers.control_key(), modifiers.shift_key());
+    Some(match code {
+        // These may repeat while held.
+        KeyCode::KeyZ if ctrl && shift => Action::Redo,
+        KeyCode::KeyZ if ctrl => Action::Undo,
+        KeyCode::KeyY if ctrl => Action::Redo,
+        KeyCode::BracketRight => Action::BiggerBrush,
+        KeyCode::BracketLeft => Action::SmallerBrush,
+        _ if repeat => return None,
+        KeyCode::KeyS if ctrl && shift => Action::SaveAs,
+        KeyCode::KeyS if ctrl => Action::Save,
+        KeyCode::KeyO if ctrl => Action::OpenFile,
+        KeyCode::KeyE if ctrl => Action::Export,
+        _ if ctrl => return None,
+        KeyCode::Digit0 => Action::FitView,
+        KeyCode::Digit1 => Action::ActualSize,
+        KeyCode::KeyR => Action::ResetRotation,
+        KeyCode::KeyB => Action::NextBrush,
+        KeyCode::KeyE => Action::UseEraser,
+        KeyCode::KeyI => Action::PickColor,
+        KeyCode::Tab => Action::ToggleUi,
+        KeyCode::F3 => Action::ToggleStats,
+        _ => return None,
+    })
+}
+
+fn edit_key(code: KeyCode) -> Option<EditKey> {
+    Some(match code {
+        KeyCode::Backspace => EditKey::Backspace,
+        KeyCode::Delete => EditKey::Delete,
+        KeyCode::ArrowLeft => EditKey::Left,
+        KeyCode::ArrowRight => EditKey::Right,
+        KeyCode::Home => EditKey::Home,
+        KeyCode::End => EditKey::End,
+        KeyCode::Enter | KeyCode::NumpadEnter => EditKey::Enter,
+        KeyCode::Escape => EditKey::Escape,
+        KeyCode::Tab => EditKey::Tab,
+        _ => return None,
+    })
 }
 
 fn to_vec2(p: PhysicalPosition<f64>) -> Vec2 {

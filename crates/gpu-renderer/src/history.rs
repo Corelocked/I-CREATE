@@ -1,16 +1,17 @@
-use crate::tile_pool::{TILE_BYTES, TilePool, TileSlot};
+use crate::layer_tiles::LayerTiles;
+use crate::tile_pool::{PoolFull, TILE_BYTES, TilePool, TileSlot};
 use crate::{GpuContext, MemoryUse};
-use core_engine::TileCoord;
-use std::collections::{HashMap, HashSet, VecDeque};
+use core_engine::{LayerStack, TileId};
+use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use wgpu::*;
 
 /// Tiles moved to RAM per batch, which bounds the readback buffer to 4 MB.
-const BATCH: usize = 16;
+pub const BATCH: usize = 16;
+/// Steps that only change layer settings take next to no memory, so they need a limit too.
+const MAX_STEPS: usize = 1000;
 
-type Tiles = HashMap<TileCoord, TileSlot>;
-
-/// Undo and redo as swaps of whole tiles.
+/// Undo and redo as swaps of whole tiles and of the layer stack.
 ///
 /// Recent steps keep their tiles on the GPU. Older ones are read back in the background and
 /// compressed in RAM, and the oldest are forgotten once that budget is used up too.
@@ -30,7 +31,9 @@ pub struct History {
 
 struct Step {
     id: u64,
-    tiles: Vec<(TileCoord, Saved)>,
+    tiles: Vec<(TileId, Saved)>,
+    /// The other version of the layer stack, if the step changes it.
+    stack: Option<LayerStack>,
 }
 
 /// The other version of a tile: before the step for undo, after it for redo.
@@ -43,7 +46,7 @@ enum Saved {
 #[derive(Clone, Copy)]
 struct TileKey {
     step: u64,
-    coord: TileCoord,
+    tile: TileId,
     slot: TileSlot,
 }
 
@@ -82,18 +85,34 @@ impl History {
         }
     }
 
-    pub fn push(&mut self, replaced: Vec<(TileCoord, Option<TileSlot>)>, pool: &mut TilePool) {
+    /// Record a step that has just been done, given what it replaced.
+    pub fn push(
+        &mut self,
+        tiles: Vec<(TileId, Option<TileSlot>)>,
+        stack: Option<LayerStack>,
+        pool: &mut TilePool,
+    ) {
         for step in self.redo.drain(..) {
             forget(step, pool);
         }
         let id = self.new_id();
         self.undo.push_back(Step {
             id,
-            tiles: replaced
+            tiles: tiles
                 .into_iter()
-                .map(|(coord, slot)| (coord, slot.map_or(Saved::Empty, Saved::Gpu)))
+                .map(|(tile, slot)| (tile, slot.map_or(Saved::Empty, Saved::Gpu)))
                 .collect(),
+            stack,
         });
+        if self.undo.len() > MAX_STEPS {
+            forget(self.undo.pop_front().unwrap(), pool);
+        }
+    }
+
+    /// Take a tile from the pool, moving undo steps to RAM if it is full.
+    pub fn alloc(&mut self, gpu: &GpuContext, pool: &mut TilePool) -> Result<TileSlot, PoolFull> {
+        while pool.available() == 0 && self.evict(gpu, pool) {}
+        pool.alloc(&gpu.device)
     }
 
     fn new_id(&mut self) -> u64 {
@@ -101,68 +120,101 @@ impl History {
         self.next_id
     }
 
+    /// How many tiles the next undo, or redo, has to bring back to the GPU.
+    pub fn tiles_needed(&self, redo: bool) -> usize {
+        let step = if redo {
+            self.redo.last()
+        } else {
+            self.undo.back()
+        };
+        let tiles = step.into_iter().flat_map(|step| &step.tiles);
+        tiles
+            .filter(|(_, saved)| matches!(saved, Saved::Ram(_)))
+            .count()
+    }
+
+    /// Returns false, having changed nothing, if there is no step or no memory for it.
     pub fn undo(
         &mut self,
         gpu: &GpuContext,
         pool: &mut TilePool,
-        tiles: &mut Tiles,
-        stale_mips: &mut HashSet<TileSlot>,
+        tiles: &mut LayerTiles,
+        stack: &mut LayerStack,
     ) -> bool {
         let Some(step) = self.undo.pop_back() else {
             return false;
         };
-        let step = self.swap(step, gpu, pool, tiles, stale_mips);
-        self.redo.push(step);
+        match self.swap(step, gpu, pool, tiles, stack) {
+            Ok(step) => self.redo.push(step),
+            Err(step) => {
+                self.undo.push_back(step);
+                return false;
+            }
+        }
         true
     }
 
+    /// Like [`undo`](Self::undo).
     pub fn redo(
         &mut self,
         gpu: &GpuContext,
         pool: &mut TilePool,
-        tiles: &mut Tiles,
-        stale_mips: &mut HashSet<TileSlot>,
+        tiles: &mut LayerTiles,
+        stack: &mut LayerStack,
     ) -> bool {
         let Some(step) = self.redo.pop() else {
             return false;
         };
-        let step = self.swap(step, gpu, pool, tiles, stale_mips);
-        self.undo.push_back(step);
+        match self.swap(step, gpu, pool, tiles, stack) {
+            Ok(step) => self.undo.push_back(step),
+            Err(step) => {
+                self.redo.push(step);
+                return false;
+            }
+        }
         true
     }
 
+    /// Exchange what the step holds with what the canvas shows, or return it as it was.
     fn swap(
         &mut self,
         mut step: Step,
         gpu: &GpuContext,
         pool: &mut TilePool,
-        tiles: &mut Tiles,
-        stale_mips: &mut HashSet<TileSlot>,
-    ) -> Step {
-        for (coord, saved) in &mut step.tiles {
+        tiles: &mut LayerTiles,
+        stack: &mut LayerStack,
+    ) -> Result<Step, Step> {
+        let in_ram = |(_, saved): &&(TileId, Saved)| matches!(saved, Saved::Ram(_));
+        let needed = step.tiles.iter().filter(in_ram).count();
+        let mut slots = Vec::with_capacity(needed);
+        while slots.len() < needed {
+            let Ok(slot) = self.alloc(gpu, pool) else {
+                log::error!("out of tile memory, {needed} tiles cannot be restored");
+                slots.into_iter().for_each(|slot| pool.release(slot));
+                return Err(step);
+            };
+            slots.push(slot);
+        }
+        for (tile, saved) in &mut step.tiles {
             let incoming = match saved {
                 Saved::Empty => None,
                 Saved::Gpu(slot) => Some(*slot),
                 Saved::Ram(data) => {
-                    while pool.available() == 0 && self.evict_one(gpu, pool) {}
-                    let Ok(slot) = pool.alloc(&gpu.device) else {
-                        log::error!("out of tile memory, {coord:?} was not restored");
-                        continue;
-                    };
+                    let slot = slots.pop().expect("counted above");
                     pool.write(&gpu.queue, slot, &decompress(data));
-                    stale_mips.insert(slot);
+                    tiles.stale_mips.insert(slot);
                     Some(slot)
                 }
             };
-            let outgoing = match incoming {
-                Some(slot) => tiles.insert(*coord, slot),
-                None => tiles.remove(coord),
-            };
+            let outgoing = tiles.set(*tile, incoming);
             *saved = outgoing.map_or(Saved::Empty, Saved::Gpu);
+        }
+        if let Some(other) = &mut step.stack {
+            std::mem::swap(other, stack);
         }
         // The saved tiles are different ones now, so results still on their way are stale.
         step.id = self.new_id();
-        step
+        Ok(step)
     }
 
     /// Steps in the order they should be moved out: furthest from the present first.
@@ -172,10 +224,10 @@ impl History {
 
     fn gpu_tiles(&self) -> impl Iterator<Item = TileKey> + '_ {
         self.oldest_first().flat_map(|step| {
-            step.tiles.iter().filter_map(|(coord, saved)| match saved {
+            step.tiles.iter().filter_map(|(tile, saved)| match saved {
                 Saved::Gpu(slot) => Some(TileKey {
                     step: step.id,
-                    coord: *coord,
+                    tile: *tile,
                     slot: *slot,
                 }),
                 _ => None,
@@ -213,7 +265,7 @@ impl History {
     }
 
     fn start_batch(&mut self, tiles: Vec<TileKey>, gpu: &GpuContext, pool: &TilePool) {
-        let buffer = read_out(&tiles, gpu, pool);
+        let buffer = read_out(tiles.iter().map(|key| key.slot), gpu, pool);
         self.moving.extend(tiles.iter().map(|key| key.slot));
         let id = self.new_id();
         let mapped = self.mapped.0.clone();
@@ -247,7 +299,7 @@ impl History {
             .chain(&mut self.redo)
             .filter(|step| step.id == key.step)
             .flat_map(|step| &mut step.tiles)
-            .find(|(coord, _)| *coord == key.coord)
+            .find(|(tile, _)| *tile == key.tile)
             .map(|(_, saved)| saved);
         if let Some(saved @ Saved::Gpu(_)) = saved {
             *saved = Saved::Ram(data);
@@ -255,13 +307,14 @@ impl History {
         }
     }
 
-    /// Free GPU tiles right now, waiting for the GPU. Returns false if undo holds none.
-    pub fn evict_one(&mut self, gpu: &GpuContext, pool: &mut TilePool) -> bool {
+    /// Move some GPU tiles to RAM right now, waiting for the GPU. Returns false if undo holds
+    /// none. May free nothing, if the tiles are shared.
+    pub fn evict(&mut self, gpu: &GpuContext, pool: &mut TilePool) -> bool {
         let batch: Vec<_> = self.gpu_tiles().take(BATCH).collect();
         if batch.is_empty() {
             return false;
         }
-        let buffer = read_out(&batch, gpu, pool);
+        let buffer = read_out(batch.iter().map(|key| key.slot), gpu, pool);
         buffer
             .slice(..)
             .map_async(MapMode::Read, |r| r.expect("undo readback failed"));
@@ -296,6 +349,7 @@ impl History {
         MemoryUse {
             gpu_tiles: 0,
             undo_steps: self.undo.len(),
+            redo_steps: self.redo.len(),
             undo_gpu_tiles: self.gpu_tiles().count(),
             undo_ram_bytes: self.ram_bytes(),
         }
@@ -310,22 +364,26 @@ fn forget(step: Step, pool: &mut TilePool) {
     }
 }
 
-fn read_out(tiles: &[TileKey], gpu: &GpuContext, pool: &TilePool) -> Buffer {
+pub fn read_out(
+    slots: impl ExactSizeIterator<Item = TileSlot>,
+    gpu: &GpuContext,
+    pool: &TilePool,
+) -> Buffer {
     let buffer = gpu.device.create_buffer(&BufferDescriptor {
-        label: Some("undo readback"),
-        size: (tiles.len() * TILE_BYTES) as u64,
+        label: Some("tile readback"),
+        size: (slots.len() * TILE_BYTES) as u64,
         usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    for (i, key) in tiles.iter().enumerate() {
-        pool.copy_out(&mut encoder, key.slot, &buffer, (i * TILE_BYTES) as u64);
+    for (i, slot) in slots.enumerate() {
+        pool.copy_out(&mut encoder, slot, &buffer, (i * TILE_BYTES) as u64);
     }
     gpu.queue.submit([encoder.finish()]);
     buffer
 }
 
-fn mapped_tiles(buffer: &Buffer) -> Vec<Vec<u8>> {
+pub fn mapped_tiles(buffer: &Buffer) -> Vec<Vec<u8>> {
     let mapped = buffer
         .slice(..)
         .get_mapped_range()

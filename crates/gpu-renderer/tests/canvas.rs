@@ -1,6 +1,6 @@
 //! Renders offscreen on a real adapter (WARP or lavapipe is fine).
 
-use core_engine::{CanvasSize, TILE_SIZE, TileCoord, ViewTransform};
+use core_engine::{CanvasSize, TILE_SIZE, TileCoord, TileId, ViewTransform};
 use glam::Vec2;
 use gpu_renderer::{GpuContext, PoolFull, Renderer, TileBudget, wgpu};
 
@@ -16,6 +16,12 @@ fn renderer(size: CanvasSize, max_tiles: u32) -> Renderer {
         undo_ram_bytes: 0,
     };
     Renderer::new(gpu, size, budget)
+}
+
+/// In the layer that every document starts with.
+fn id(r: &Renderer, coord: TileCoord) -> TileId {
+    let layer = r.canvas.layers().active().id;
+    TileId { layer, coord }
 }
 
 fn solid(rgba: [u8; 4]) -> Vec<u8> {
@@ -52,7 +58,9 @@ fn no_seams_between_tiles_at_any_angle_or_zoom() {
     let mut r = renderer(size, 16);
     let color = [40, 90, 200, 255];
     for tile in size.tiles() {
-        r.canvas.write_tile(&r.gpu, tile, &solid(color)).unwrap();
+        r.canvas
+            .write_tile(&r.gpu, id(&r, tile), &solid(color))
+            .unwrap();
     }
     for zoom in [0.1, 0.37, 0.7, 1.0, 1.9, 7.3] {
         for step in 0..8 {
@@ -83,7 +91,7 @@ fn each_canvas_pixel_lands_where_the_view_says() {
     let color_of = |t: TileCoord| [(t.x * 20) as u8, (t.y * 25) as u8, 128, 255];
     for tile in size.tiles() {
         r.canvas
-            .write_tile(&r.gpu, tile, &solid(color_of(tile)))
+            .write_tile(&r.gpu, id(&r, tile), &solid(color_of(tile)))
             .unwrap();
     }
     let mut view = ViewTransform::fit(size, Vec2::new(900.0, 700.0));
@@ -129,7 +137,7 @@ fn mips_average_fine_detail_instead_of_aliasing() {
         })
         .collect();
     for tile in size.tiles() {
-        r.canvas.write_tile(&r.gpu, tile, &checker).unwrap();
+        r.canvas.write_tile(&r.gpu, id(&r, tile), &checker).unwrap();
     }
     for zoom in [0.5, 0.25, 0.125] {
         let view = ViewTransform {
@@ -153,10 +161,13 @@ fn unwritten_tiles_show_paper_and_cost_nothing() {
     let mut r = renderer(size, 1);
     let red = solid([255, 0, 0, 255]);
     let at = |x, y| TileCoord { x, y };
-    r.canvas.write_tile(&r.gpu, at(1, 1), &red).unwrap();
+    r.canvas.write_tile(&r.gpu, id(&r, at(1, 1)), &red).unwrap();
     // Rewriting an existing tile must not need a second slot, a new one must fail cleanly.
-    r.canvas.write_tile(&r.gpu, at(1, 1), &red).unwrap();
-    assert_eq!(r.canvas.write_tile(&r.gpu, at(0, 0), &red), Err(PoolFull));
+    r.canvas.write_tile(&r.gpu, id(&r, at(1, 1)), &red).unwrap();
+    assert_eq!(
+        r.canvas.write_tile(&r.gpu, id(&r, at(0, 0)), &red),
+        Err(PoolFull)
+    );
     assert_eq!(r.canvas.tile_count(), 1);
 
     let view = ViewTransform {

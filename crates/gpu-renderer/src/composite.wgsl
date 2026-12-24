@@ -3,6 +3,7 @@ struct Paint {
     color: vec3f,
     opacity: f32,
     erase: u32,
+    lock_alpha: u32,
 }
 
 @group(0) @binding(0) var<uniform> paint: Paint;
@@ -22,6 +23,11 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let below = textureLoad(base, p, 0);
     let m = textureLoad(mask, p, 0).r;
     let a = (m + textureLoad(tail, p, 0).r * (1.0 - m)) * paint.opacity;
+    if (paint.lock_alpha != 0u) {
+        // Recolour what is there. That leaves nothing for an eraser to do.
+        let color = select(vec4f(paint.color, 1.0) * below.a, below, paint.erase != 0u);
+        return mix(below, color, a);
+    }
     if (paint.erase != 0u) {
         return below * (1.0 - a);
     }

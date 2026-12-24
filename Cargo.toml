@@ -12,10 +12,12 @@ core-engine = { path = "crates/core-engine" }
 brush-engine = { path = "crates/brush-engine" }
 gpu-renderer = { path = "crates/gpu-renderer" }
 app-shell = { path = "crates/app-shell" }
+document-io = { path = "crates/document-io" }
 
 bytemuck = { version = "1.25", features = ["derive"] }
 glam = { version = "0.34", features = ["bytemuck"] }
 log = "0.4"
+png = "0.18"
 pollster = "1.0"
 raw-window-handle = "0.6"
 

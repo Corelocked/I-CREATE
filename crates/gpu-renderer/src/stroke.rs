@@ -1,8 +1,9 @@
 use crate::GpuContext;
+use crate::layer_tiles::LayerTiles;
 use crate::tile_pool::{TILE_FORMAT, TilePool, TileSlot};
 use brush_engine::{Dab, Paint};
 use bytemuck::{Pod, Zeroable};
-use core_engine::{CanvasSize, TILE_SIZE, TileCoord};
+use core_engine::{CanvasSize, Layer, LayerId, TILE_SIZE, TileCoord, TileId};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use wgpu::*;
@@ -27,7 +28,8 @@ struct PaintUniform {
     color: [f32; 3],
     opacity: f32,
     erase: u32,
-    _pad: [u32; 3],
+    lock_alpha: u32,
+    _pad: [u32; 2],
 }
 
 /// Draws the stroke in progress.
@@ -52,7 +54,9 @@ pub struct StrokePass {
 }
 
 struct Active {
-    paint: Paint,
+    layer: LayerId,
+    /// Whether tiles without paint stay that way.
+    existing_only: bool,
     tiles: HashMap<TileCoord, StrokeTile>,
     queued: Vec<Dab>,
     tail: Vec<Dab>,
@@ -139,7 +143,7 @@ impl StrokePass {
         }
     }
 
-    pub fn begin(&mut self, gpu: &GpuContext, paint: Paint) {
+    pub fn begin(&mut self, gpu: &GpuContext, paint: Paint, layer: &Layer) {
         debug_assert!(self.active.is_none());
         gpu.queue.write_buffer(
             &self.paint_buffer,
@@ -148,17 +152,23 @@ impl StrokePass {
                 color: paint.color,
                 opacity: paint.opacity,
                 erase: paint.erase as u32,
-                _pad: [0; 3],
+                lock_alpha: layer.lock_alpha as u32,
+                _pad: [0; 2],
             }),
         );
         self.active = Some(Active {
-            paint,
+            layer: layer.id,
+            existing_only: paint.erase || layer.lock_alpha,
             tiles: HashMap::new(),
             queued: Vec::new(),
             tail: Vec::new(),
             tail_shown: Vec::new(),
             tail_changed: false,
         });
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
     }
 
     pub fn add(&mut self, dabs: &[Dab]) {
@@ -194,8 +204,7 @@ impl StrokePass {
         gpu: &GpuContext,
         size: CanvasSize,
         pool: &mut TilePool,
-        tiles: &mut HashMap<TileCoord, TileSlot>,
-        stale_mips: &mut HashSet<TileSlot>,
+        tiles: &mut LayerTiles,
     ) {
         let Some(active) = &mut self.active else {
             return;
@@ -224,16 +233,20 @@ impl StrokePass {
 
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         for coord in dirty {
+            let id = TileId {
+                layer: active.layer,
+                coord,
+            };
             if !active.tiles.contains_key(&coord) {
-                let base = tiles.get(&coord).copied();
-                if active.paint.erase && base.is_none() {
+                let base = tiles.get(id);
+                if active.existing_only && base.is_none() {
                     continue;
                 }
                 let Ok(live) = pool.alloc(&gpu.device) else {
                     log::error!("out of tile memory, part of the stroke is missing");
                     continue;
                 };
-                tiles.insert(coord, live);
+                tiles.set(id, Some(live));
                 active.tiles.insert(
                     coord,
                     StrokeTile {
@@ -307,7 +320,7 @@ impl StrokePass {
             pass.set_pipeline(&self.composite_pipeline);
             pass.set_bind_group(0, &*bind_group, &[]);
             pass.draw(0..3, 0..1);
-            stale_mips.insert(tile.live);
+            tiles.repainted(id, tile.live);
         }
         gpu.queue.submit([encoder.finish()]);
     }
@@ -317,23 +330,24 @@ impl StrokePass {
         &mut self,
         keep: bool,
         pool: &mut TilePool,
-        tiles: &mut HashMap<TileCoord, TileSlot>,
-    ) -> Vec<(TileCoord, Option<TileSlot>)> {
+        tiles: &mut LayerTiles,
+    ) -> Vec<(TileId, Option<TileSlot>)> {
         let Some(active) = self.active.take() else {
             return Vec::new();
         };
         let mut replaced = Vec::new();
         for (coord, tile) in active.tiles {
+            let id = TileId {
+                layer: active.layer,
+                coord,
+            };
             self.spare_masks.push(tile.mask);
             self.spare_masks.extend(tile.tail_mask);
             if keep && tile.marked {
-                replaced.push((coord, tile.base));
+                replaced.push((id, tile.base));
                 continue;
             }
-            match tile.base {
-                Some(base) => tiles.insert(coord, base),
-                None => tiles.remove(&coord),
-            };
+            tiles.set(id, tile.base);
             pool.release(tile.live);
         }
         replaced

@@ -1,14 +1,23 @@
-use crate::{App, CanvasOp, FrameStats, Hud, HudInfo, InputEvent, Summary, fill_test_pattern};
+use crate::files::{self, Document, Done, Saver, Stamp, Target};
+use crate::{
+    App, AppUi, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent, LayerOp, Leave,
+    ShellRequest, StatsInfo, Summary, UiInfo, fill_test_layers,
+};
 use core_engine::{CanvasSize, InputSample, Phase, PointerButton, Tool};
 use glam::Vec2;
 use gpu_renderer::{
-    Acquired, GpuContext, PresentPreference, Renderer, TileBudget, WindowSurface, wgpu,
+    Acquired, GpuCanvas, GpuContext, PresentPreference, Renderer, TileBudget, WindowSurface, wgpu,
 };
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const HUD_INTERVAL: Duration = Duration::from_millis(250);
+const STATS_INTERVAL: Duration = Duration::from_millis(250);
+/// Save automatically once nothing has happened for this long...
+const AUTOSAVE_PAUSE: Duration = Duration::from_secs(2);
+/// ...but not more often than this.
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
 const BENCH_WARM_UP: Duration = Duration::from_millis(500);
 
 pub struct EngineConfig {
@@ -20,7 +29,14 @@ pub struct EngineConfig {
     pub frame_latency: u32,
     /// Play a scene for this long, then report through `on_bench_done`.
     pub bench: Option<(BenchScene, Duration)>,
+    /// Fill this many layers for the scene, with the active one in the middle.
+    pub bench_layers: usize,
     pub on_bench_done: Option<Box<dyn FnOnce(BenchReport) + Send>>,
+    /// Where to keep the current state between runs.
+    pub session: Option<PathBuf>,
+    /// Called on the render thread. Has to return at once and answer through
+    /// [`EngineHandle::file`].
+    pub on_request: Box<dyn Fn(ShellRequest) + Send>,
     /// Called on the render thread when it cannot continue.
     pub on_error: Box<dyn Fn(String) + Send>,
 }
@@ -57,6 +73,7 @@ enum Message {
     /// Replies with the number of frames presented to the surface.
     SurfaceDestroyed(SyncSender<u64>),
     ReleasePointers,
+    File(FileCommand),
     Shutdown,
 }
 
@@ -122,6 +139,15 @@ impl EngineHandle {
         self.send(Message::ReleasePointers);
     }
 
+    pub fn file(&self, command: FileCommand) {
+        self.send(Message::File(command));
+    }
+
+    /// Whether anything sent here still has an effect.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     fn send(&self, message: Message) {
         // The thread only ends early after reporting through `on_error`.
         let _ = self.sender.send(message);
@@ -162,14 +188,24 @@ struct Engine {
     receiver: Receiver<Message>,
     config: EngineConfig,
     app: App,
-    hud: Hud,
+    ui: AppUi,
     renderer: Option<Renderer>,
     active: Option<Active>,
     stats: FrameStats,
-    hud_drawn: Option<Instant>,
-    /// The view moved since the HUD was last drawn.
-    hud_stale: bool,
+    /// When the numbers in the overlay were last updated.
+    stats_drawn: Option<Instant>,
+    /// Something in the overlay changed since then.
+    stats_stale: bool,
+    /// The interface has to be drawn again at a new size.
+    ui_lost: bool,
     bench: Option<Bench>,
+    document: Document,
+    saver: Saver,
+    /// The canvas revision in the session file.
+    session_revision: u64,
+    last_autosave: Instant,
+    /// To be done once the document is saved.
+    after_save: Option<Leave>,
     last_input: Instant,
     /// The stroke on screen extends past the last sample.
     predicting: bool,
@@ -183,12 +219,13 @@ impl Engine {
             instance,
             receiver,
             app: App::new(config.canvas),
-            hud: Hud::default(),
+            ui: AppUi::default(),
             renderer: None,
             active: None,
             stats: FrameStats::rolling(60.0),
-            hud_drawn: None,
-            hud_stale: false,
+            stats_drawn: None,
+            stats_stale: false,
+            ui_lost: true,
             bench: config.bench.map(|(scene, duration)| Bench {
                 scene,
                 played: 0.0,
@@ -198,6 +235,11 @@ impl Engine {
                 stats: None,
             }),
             config,
+            document: Document::default(),
+            saver: Saver::default(),
+            session_revision: 0,
+            last_autosave: Instant::now(),
+            after_save: None,
             last_input: Instant::now(),
             predicting: false,
             dirty: false,
@@ -214,6 +256,9 @@ impl Engine {
             };
             if let Err(error) = result {
                 (self.config.on_error)(error);
+                // The canvas may still be fine, for example if only the window is gone.
+                self.destroy_surface();
+                self.finish_saving();
                 break;
             }
         }
@@ -240,9 +285,9 @@ impl Engine {
             self.dirty = true;
             return Ok(());
         }
-        if self.hud_stale && self.active.is_some() {
-            // Motion ended between HUD updates: one more frame to show where it ended.
-            self.hud_drawn = None;
+        if self.stats_stale && self.active.is_some() {
+            // Motion ended between updates: one more frame to show where it ended.
+            self.stats_drawn = None;
             self.dirty = true;
             return Ok(());
         }
@@ -253,9 +298,34 @@ impl Engine {
             // Come back soon to collect what is on its way to RAM.
             return Ok(());
         }
-        match self.receiver.recv() {
+        if self.saver.is_busy() {
+            self.pump_saver();
+            return Ok(());
+        }
+        let ui_shown = self.active.is_some() && self.app.show_ui;
+        let ui_due = self.ui.due().filter(|_| ui_shown);
+        let autosave_due = self.autosave_due();
+        if autosave_due.is_some_and(|due| due <= Instant::now()) {
+            self.save_session();
+            return Ok(());
+        }
+        let message = match ui_due.into_iter().chain(autosave_due).min() {
+            None => self
+                .receiver
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+            Some(due) => {
+                let left = due.saturating_duration_since(Instant::now());
+                self.receiver.recv_timeout(left)
+            }
+        };
+        match message {
             Ok(message) => self.handle(message),
-            Err(_) => {
+            Err(RecvTimeoutError::Timeout) => {
+                self.dirty |= ui_shown && self.ui.needs_run();
+                Ok(())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
                 self.running = false;
                 Ok(())
             }
@@ -273,10 +343,13 @@ impl Engine {
             }
             Message::ReleasePointers => {
                 self.app.release_pointers();
+                self.ui.release_pointers();
                 self.dirty = true;
             }
+            Message::File(command) => self.file_command(command),
             Message::Shutdown => {
                 self.destroy_surface();
+                self.finish_saving();
                 self.running = false;
             }
         }
@@ -285,7 +358,25 @@ impl Engine {
 
     fn input(&mut self, event: InputEvent) {
         self.last_input = Instant::now();
-        self.dirty |= self.app.handle(event);
+        // Even once hidden, the interface has to see the end of what started on it.
+        let taken = (self.app.show_ui || self.ui.is_holding())
+            && match &event {
+                InputEvent::Pointer(sample) => self.ui.pointer(sample, self.app.is_drawing()),
+                InputEvent::Wheel { pos, steps, .. } => self.ui.wheel(*pos, *steps),
+                InputEvent::Key(press) if self.ui.key(press) => true,
+                InputEvent::PointerLeft => {
+                    self.ui.pointer_left();
+                    true
+                }
+                InputEvent::Action(_) | InputEvent::Key(_) | InputEvent::HoldPicker(_) => {
+                    self.ui.invalidate();
+                    false
+                }
+            };
+        if !taken {
+            self.dirty |= self.app.handle(event);
+        }
+        self.dirty |= self.app.show_ui && self.ui.needs_run();
     }
 
     fn create_surface(
@@ -294,17 +385,20 @@ impl Engine {
         info: SurfaceInfo,
     ) -> Result<(), String> {
         self.destroy_surface();
-        let renderer = match &mut self.renderer {
-            Some(renderer) => renderer,
-            none => {
-                let gpu = GpuContext::new(self.instance.clone(), Some(&surface))?;
-                let mut renderer = Renderer::new(gpu, self.config.canvas, self.config.budget);
-                if matches!(self.config.bench, Some((BenchScene::Navigate, _))) {
-                    fill_test_pattern(&mut renderer).map_err(|e| e.to_string())?;
-                }
-                none.insert(renderer)
+        if self.renderer.is_none() {
+            let gpu = GpuContext::new(self.instance.clone(), Some(&surface))?;
+            let mut renderer = Renderer::new(gpu, self.config.canvas, self.config.budget);
+            if self.config.bench.is_some() {
+                fill_test_layers(&mut renderer, self.config.bench_layers)
+                    .map_err(|e| e.to_string())?;
             }
-        };
+            self.renderer = Some(renderer);
+            self.restore_session();
+            if self.config.session.is_none() && self.config.bench.is_none() {
+                self.ui.notify("Automatic saving is off in this window");
+            }
+        }
+        let renderer = self.renderer.as_ref().expect("created above");
         let surface = WindowSurface::new(
             &renderer.gpu,
             surface,
@@ -360,7 +454,7 @@ impl Engine {
             info.pixels_per_point,
         );
         self.stats = FrameStats::rolling(info.refresh_hz);
-        self.hud_drawn = None;
+        self.ui_lost = true;
         self.dirty = true;
     }
 
@@ -400,12 +494,19 @@ impl Engine {
         let refresh = Duration::from_secs_f64(1.0 / self.stats.refresh_hz());
         let moving = self.app.is_drawing() && self.last_input.elapsed() < refresh * 2;
         self.predicting = moving;
+        self.run_ui();
         self.update_canvas(if moving {
             // When this frame will be seen.
             refresh * self.config.frame_latency
         } else {
             Duration::ZERO
         });
+        // Saving would end a stroke, so that waits. The frame that ends it comes by here too.
+        if !self.app.is_drawing() {
+            for request in self.app.take_file_requests() {
+                self.file_request(request);
+            }
+        }
         self.draw(&frame);
         if let Some(renderer) = &self.renderer {
             renderer.gpu.queue.present(frame);
@@ -420,6 +521,9 @@ impl Engine {
             active.frames += 1;
         }
         self.finish_bench(started);
+        if self.saver.is_busy() && !self.app.is_drawing() {
+            self.pump_saver();
+        }
         match deferred {
             Some(message) => self.handle(message),
             None => Ok(()),
@@ -433,6 +537,12 @@ impl Engine {
             return;
         };
         let (gpu, canvas) = (&renderer.gpu, &mut renderer.canvas);
+        // Undo, colours and layers all show in the interface.
+        if ops.iter().any(|op| !matches!(op, CanvasOp::Dabs(_))) {
+            self.ui.invalidate();
+            self.dirty = true;
+        }
+        let mut warning = None;
         for op in ops {
             match op {
                 CanvasOp::Begin(paint) => canvas.begin_stroke(gpu, paint),
@@ -441,11 +551,80 @@ impl Engine {
                 CanvasOp::Cancel => canvas.cancel_stroke(),
                 CanvasOp::Undo => drop(canvas.undo(gpu)),
                 CanvasOp::Redo => drop(canvas.redo(gpu)),
+                CanvasOp::Pick(pos) => {
+                    if let Some(color) = canvas.color_at(gpu, pos) {
+                        self.app.set_rgb(color);
+                    }
+                }
+                CanvasOp::Layer(op) => {
+                    warning = change_layers(gpu, canvas, op).err().or(warning);
+                }
             }
         }
         canvas.set_tail(self.app.tail(ahead));
         canvas.flush_stroke(gpu);
         canvas.maintain(gpu);
+        self.app.layer_visible = canvas.layers().active().visible;
+        if canvas.take_ran_out() {
+            warning = Some("Out of graphics memory. Merge or delete layers to go on");
+        }
+        warning.into_iter().for_each(|text| self.warn(text));
+    }
+
+    /// Tell the user something that should not be missed, even if the interface is hidden.
+    fn warn(&mut self, text: impl Into<String>) {
+        self.app.show_ui = true;
+        self.ui.notify(text);
+        self.dirty |= self.active.is_some();
+    }
+
+    /// Let the interface react to input, and redraw it if anything in it changed.
+    fn run_ui(&mut self) {
+        if let Some(notice) = self.app.take_notice() {
+            self.warn(notice);
+        }
+        if !self.app.show_ui {
+            self.ui_lost = true;
+            self.stats_stale = false;
+            return;
+        }
+        let (Some(active), Some(renderer)) = (&self.active, &mut self.renderer) else {
+            return;
+        };
+        let show_stats = self.app.show_stats;
+        let due = |t: Option<Instant>| t.is_none_or(|t| t.elapsed() >= STATS_INTERVAL);
+        let stats_due = show_stats && due(self.stats_drawn);
+        self.stats_stale = show_stats && !stats_due;
+        if !(self.ui_lost || stats_due || self.ui.needs_run()) {
+            return;
+        }
+        let memory = renderer.canvas.memory_use();
+        let (gpu, present_mode) = (
+            renderer.gpu.describe(),
+            format!("{:?}", active.surface.present_mode()),
+        );
+        let info = UiInfo {
+            layers: renderer.canvas.layers(),
+            undo_steps: memory.undo_steps,
+            redo_steps: memory.redo_steps,
+            document: &self.document.name(),
+            unsaved: self.document.saved != Some(renderer.canvas.revision()),
+            stats: show_stats.then(|| StatsInfo {
+                gpu: &gpu,
+                present_mode: &present_mode,
+                refresh_hz: active.info.refresh_hz,
+                memory,
+                summary: self.stats.summary(),
+            }),
+        };
+        let pixels_per_point = active.info.pixels_per_point;
+        let frame = self.ui.run(&mut self.app, &info, pixels_per_point);
+        renderer.update_ui(active.surface.size(), frame);
+        self.ui_lost = false;
+        if show_stats {
+            self.stats_drawn = Some(Instant::now());
+            self.stats_stale = false;
+        }
     }
 
     fn draw(&mut self, frame: &wgpu::SurfaceTexture) {
@@ -453,28 +632,252 @@ impl Engine {
             return;
         };
         let size = active.surface.size();
-        let hud_due = self.hud_drawn.is_none_or(|t| t.elapsed() >= HUD_INTERVAL);
-        self.hud_stale = self.app.show_hud && !hud_due;
-        if self.app.show_hud && hud_due {
-            let info = HudInfo {
-                gpu: &renderer.gpu.describe(),
-                present_mode: &format!("{:?}", active.surface.present_mode()),
-                refresh_hz: active.info.refresh_hz,
-                memory: renderer.canvas.memory_use(),
-                stats: self.stats.summary(),
-            };
-            let ui = self.hud.run(&self.app, &info, active.info.pixels_per_point);
-            renderer.update_ui(size, ui);
-            self.hud_drawn = Some(Instant::now());
-        }
         let target = frame.texture.create_view(&Default::default());
         renderer.render(
             &target,
             active.surface.format(),
             size,
             &self.app.view,
-            self.app.show_hud,
+            self.app.show_ui,
         );
+    }
+
+    fn file_request(&mut self, request: FileRequest) {
+        self.after_save = None;
+        let name = self.document.name();
+        match request {
+            FileRequest::Leave(leave) => {
+                if self.is_unsaved() {
+                    self.app.show_ui = true;
+                    self.ui.ask_before(leave);
+                } else {
+                    self.leave(leave);
+                }
+            }
+            FileRequest::ChooseFile => (self.config.on_request)(ShellRequest::ChooseFileToOpen),
+            FileRequest::Discard(leave) => self.leave(leave),
+            FileRequest::SaveThen(leave) => {
+                self.file_request(FileRequest::Save);
+                self.after_save = Some(leave);
+            }
+            FileRequest::Save => match self.document.path.clone() {
+                Some(path) if !self.saver.is_saving(&path) && self.document.was_replaced() => {
+                    self.warn(format!("{name} was changed by another program"));
+                    self.file_request(FileRequest::SaveAs);
+                }
+                Some(path) => self.save(Target::Document(path)),
+                None => self.file_request(FileRequest::SaveAs),
+            },
+            FileRequest::SaveAs => (self.config.on_request)(ShellRequest::ChooseFileToSave(name)),
+            FileRequest::Export => (self.config.on_request)(ShellRequest::ChooseFileToExport(name)),
+        }
+        self.dirty = true;
+    }
+
+    /// The platform's answer to a request, or something it wants by itself.
+    fn file_command(&mut self, command: FileCommand) {
+        // Whatever is still on its way to the canvas belongs to the document.
+        if self.app.is_drawing() {
+            self.app.release_pointers();
+        }
+        self.update_canvas(Duration::ZERO);
+        match command {
+            FileCommand::Open(path) => self.file_request(FileRequest::Leave(Leave::Open(path))),
+            FileCommand::SaveAs(path) => self.save(Target::Document(path)),
+            FileCommand::Export(path) => {
+                if let Some(renderer) = &mut self.renderer
+                    && self.saver.export(renderer, path).is_err()
+                {
+                    // Says the same, but not what it was for.
+                    renderer.canvas.take_ran_out();
+                    self.warn("Not enough graphics memory to export. Merge or delete layers first");
+                }
+            }
+            FileCommand::Quit => self.file_request(FileRequest::Leave(Leave::Quit)),
+            FileCommand::Cancelled => self.after_save = None,
+        }
+        self.dirty = true;
+    }
+
+    fn is_unsaved(&self) -> bool {
+        self.renderer
+            .as_ref()
+            .is_some_and(|r| self.document.saved != Some(r.canvas.revision()))
+    }
+
+    /// Put the current document away, with everything that was not saved.
+    fn leave(&mut self, leave: Leave) {
+        if leave == Leave::Quit {
+            (self.config.on_request)(ShellRequest::Quit);
+            return;
+        }
+        // What is still being saved belongs to the old canvas.
+        self.finish_jobs();
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        match leave {
+            Leave::New(size) => {
+                renderer.canvas = GpuCanvas::new(&renderer.gpu, size, self.config.budget);
+                self.document = Document {
+                    saved: Some(renderer.canvas.revision()),
+                    ..Default::default()
+                };
+            }
+            Leave::Open(path) => {
+                // Before reading it, so that changes in the meantime do not go unnoticed.
+                let stamp = Stamp::of(&path);
+                if let Err(e) = files::load(renderer, &path, self.config.budget) {
+                    self.warn(format!("Could not open {}: {e}", path.display()));
+                    return;
+                }
+                self.document = Document {
+                    path: Some(path),
+                    saved: Some(renderer.canvas.revision()),
+                    stamp,
+                };
+            }
+            Leave::Quit => unreachable!("handled above"),
+        }
+        // The session file still holds the old document.
+        self.session_revision = u64::MAX;
+        self.canvas_replaced();
+    }
+
+    fn canvas_replaced(&mut self) {
+        if let Some(renderer) = &self.renderer {
+            self.app.set_canvas(renderer.canvas.size());
+            self.app.layer_visible = renderer.canvas.layers().active().visible;
+        }
+        self.ui.invalidate();
+        self.dirty = true;
+    }
+
+    fn save(&mut self, target: Target) {
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let note = matches!(target, Target::Session(_))
+            .then(|| self.document.to_note(renderer.canvas.revision()));
+        self.saver.save(renderer, target, note);
+    }
+
+    fn pump_saver(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            for done in self.saver.pump(renderer) {
+                self.saved(done);
+            }
+        }
+    }
+
+    fn finish_jobs(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            for done in self.saver.finish(renderer) {
+                self.saved(done);
+            }
+        }
+    }
+
+    fn saved(&mut self, done: Done) {
+        let failed = done.result.as_ref().err().map(|e| e.to_string());
+        if let Some(e) = &failed {
+            log::error!("saving to {:?} failed: {e}", done.target);
+        }
+        match (done.target, failed) {
+            (Target::Session(_), None) => {}
+            (Target::Session(_), Some(e)) => {
+                // Try again, at the latest when the program ends.
+                self.session_revision = u64::MAX;
+                self.warn(format!("Automatic saving failed: {e}"));
+            }
+            (Target::Document(path), None) => {
+                self.document = Document {
+                    stamp: Stamp::of(&path),
+                    path: Some(path),
+                    saved: Some(done.revision),
+                };
+                self.ui.notify(format!("Saved {}", self.document.name()));
+                // Its note about the document is out of date.
+                self.session_revision = u64::MAX;
+                if let Some(leave) = self.after_save.take() {
+                    self.file_request(FileRequest::Leave(leave));
+                }
+            }
+            (Target::Export(path), None) => {
+                self.ui.notify(format!("Exported {}", path.display()));
+            }
+            (Target::Document(path) | Target::Export(path), Some(e)) => {
+                self.after_save = None;
+                self.warn(format!("Could not save {}: {e}", path.display()));
+            }
+        }
+        self.dirty |= self.active.is_some();
+    }
+
+    /// When to save the session if nothing else happens, or `None` if it is up to date.
+    fn autosave_due(&self) -> Option<Instant> {
+        self.config.session.as_ref()?;
+        let revision = self.renderer.as_ref()?.canvas.revision();
+        (revision != self.session_revision && !self.app.is_drawing()).then(|| {
+            let pause = self.last_input + AUTOSAVE_PAUSE;
+            pause.max(self.last_autosave + AUTOSAVE_INTERVAL)
+        })
+    }
+
+    fn save_session(&mut self) {
+        let (Some(path), Some(renderer)) = (self.config.session.clone(), &self.renderer) else {
+            return;
+        };
+        self.session_revision = renderer.canvas.revision();
+        self.last_autosave = Instant::now();
+        self.save(Target::Session(path));
+    }
+
+    /// Before the program ends.
+    fn finish_saving(&mut self) {
+        self.finish_jobs();
+        let revision = self.renderer.as_ref().map(|r| r.canvas.revision());
+        if revision.is_some_and(|revision| revision != self.session_revision) {
+            self.save_session();
+            self.finish_jobs();
+        }
+    }
+
+    /// Continue where the last run ended.
+    fn restore_session(&mut self) {
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        self.document.saved = Some(renderer.canvas.revision());
+        let Some(path) = self.config.session.as_ref().filter(|path| path.exists()) else {
+            return;
+        };
+        match files::load(renderer, path, self.config.budget) {
+            Ok(note) => {
+                let revision = renderer.canvas.revision();
+                self.document = Document::from_note(&note.unwrap_or_default(), revision);
+                self.session_revision = revision;
+                if self.document.was_touched() {
+                    self.document.saved = None;
+                    if self.document.was_replaced() {
+                        let name = self.document.name();
+                        let text = format!("{name} was changed by another program since last time");
+                        self.ui.notify(text);
+                    }
+                }
+                self.canvas_replaced();
+            }
+            Err(e) => {
+                log::error!("could not restore {}: {e}", path.display());
+                // Out of the way of the next one, but not lost.
+                let aside = path.with_extension("damaged.icreate");
+                if let Err(e) = std::fs::rename(path, &aside) {
+                    log::error!("could not move it aside: {e}");
+                }
+                self.ui
+                    .notify(format!("The last picture could not be restored: {e}"));
+            }
+        }
     }
 
     fn step_bench(&mut self, now: Instant) {
@@ -524,7 +927,9 @@ impl Engine {
                 n if n == SAMPLES_PER_STROKE - 1 => Phase::Up,
                 _ => Phase::Move,
             };
-            self.input(InputEvent::Pointer(InputSample {
+            // Straight to the canvas, wherever the interface happens to be.
+            self.last_input = Instant::now();
+            self.app.handle(InputEvent::Pointer(InputSample {
                 pointer_id: 0,
                 tool: Tool::Pen,
                 phase,
@@ -562,4 +967,46 @@ impl Engine {
             });
         }
     }
+}
+
+fn change_layers(
+    gpu: &GpuContext,
+    canvas: &mut GpuCanvas,
+    op: LayerOp,
+) -> Result<(), &'static str> {
+    const TOO_MANY: &str = "There is no room for more layers";
+    let active = canvas.layers().active().id;
+    match op {
+        LayerOp::Select(id) => {
+            canvas.select_layer(gpu, id);
+        }
+        LayerOp::Add => {
+            canvas.add_layer(gpu).ok_or(TOO_MANY)?;
+        }
+        LayerOp::Duplicate => {
+            canvas.duplicate_layer(gpu, active).ok_or(TOO_MANY)?;
+        }
+        LayerOp::Remove => {
+            canvas.remove_layer(gpu, active);
+        }
+        LayerOp::Clear => {
+            canvas.clear_layer(gpu, active);
+        }
+        LayerOp::MergeDown => {
+            let merged = canvas.merge_down(gpu, active);
+            merged.map_err(|_| "Not enough graphics memory to merge these layers")?;
+        }
+        LayerOp::MoveTo(index) => {
+            canvas.edit_layers(gpu, |layers| layers.move_to(active, index));
+            canvas.commit_edit();
+        }
+        LayerOp::Update(new) => canvas.edit_layers(gpu, |layers| {
+            if let Some(layer) = layers.get_mut(new.id) {
+                *layer = new;
+            }
+        }),
+        LayerOp::Background(new) => canvas.edit_layers(gpu, |layers| layers.background = new),
+        LayerOp::Commit => canvas.commit_edit(),
+    }
+    Ok(())
 }

@@ -1,15 +1,17 @@
 use app_shell::BenchScene;
 use gpu_renderer::PresentPreference;
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub const USAGE: &str = "\
-usage: i-create [options]
+usage: i-create [options] [file]
 
   --fullscreen           cover the whole display
   --present fifo|mailbox swapchain mode (default: fifo)
   --latency 1|2          frames queued for display (default: 2)
   --bench SECONDS        play a scene, print frame timing, then exit
   --scene navigate|draw  what to play (default: navigate)
+  --layers COUNT         full layers to stack up for --bench (default: 1)
   --cycle-surface COUNT  after --bench, drop and recreate the window surface COUNT times";
 
 #[derive(Debug)]
@@ -19,7 +21,9 @@ pub struct Options {
     pub latency: u32,
     pub bench: Option<Duration>,
     pub scene: BenchScene,
+    pub layers: usize,
     pub cycles: u32,
+    pub file: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -31,7 +35,9 @@ impl Default for Options {
             latency: 2,
             bench: None,
             scene: BenchScene::Navigate,
+            layers: 1,
             cycles: 0,
+            file: None,
         }
     }
 }
@@ -69,7 +75,17 @@ impl Options {
                         _ => return None,
                     }
                 }
+                "--layers" => {
+                    options.layers = args
+                        .next()?
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))?;
+                }
                 "--cycle-surface" => options.cycles = args.next()?.parse().ok()?,
+                file if !file.starts_with("--") && options.file.is_none() => {
+                    options.file = Some(file.into());
+                }
                 _ => return None,
             }
         }
@@ -93,14 +109,17 @@ mod tests {
         assert_eq!(o.present, PresentPreference::Mailbox);
         assert_eq!(o.latency, 1);
         assert_eq!((o.bench, o.cycles), (Some(Duration::from_secs(5)), 20));
-        assert!(parse("").is_ok());
+        assert!(parse("").unwrap().file.is_none());
+        assert_eq!(parse("a.icreate").unwrap().file, Some("a.icreate".into()));
         for bad in [
             "--bench",
             "--bench 0",
             "--bench x",
             "--latency 3",
             "--nope",
+            "one two",
             "--scene x",
+            "--layers 0",
             "--cycle-surface 3",
         ] {
             assert!(parse(bad).is_err(), "{bad} was accepted");

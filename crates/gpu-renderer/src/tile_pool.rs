@@ -1,3 +1,4 @@
+use crate::GpuContext;
 use core_engine::TILE_SIZE;
 use std::collections::HashMap;
 use std::fmt;
@@ -58,7 +59,11 @@ pub struct TilePool {
     /// Slots handed out at least once.
     touched: u32,
     free: Vec<TileSlot>,
+    /// How many owners each touched slot has.
+    owners: Vec<u32>,
     max_tiles: u32,
+    /// Set when a tile could not be handed out.
+    pub ran_out: bool,
     pub layout: BindGroupLayout,
     sampler: Sampler,
     mip_pipeline: RenderPipeline,
@@ -123,7 +128,9 @@ impl TilePool {
             slabs: Vec::new(),
             touched: 0,
             free: Vec::new(),
+            owners: Vec::new(),
             max_tiles,
+            ran_out: false,
             layout,
             sampler,
             mip_layout: mip_pipeline.get_bind_group_layout(0),
@@ -134,9 +141,11 @@ impl TilePool {
 
     pub fn alloc(&mut self, device: &Device) -> Result<TileSlot, PoolFull> {
         if let Some(slot) = self.free.pop() {
+            self.owners[slot.0 as usize] = 1;
             return Ok(slot);
         }
         if self.touched == self.max_tiles {
+            self.ran_out = true;
             return Err(PoolFull);
         }
         let slot = TileSlot(self.touched);
@@ -144,14 +153,29 @@ impl TilePool {
             self.add_slab(device);
         }
         self.touched += 1;
+        self.owners.push(1);
         Ok(slot)
     }
 
-    /// The slot may be handed out again at once. GPU work already submitted still sees the
+    /// Add an owner, who has to release the slot as well. Shared tiles must not be modified.
+    pub fn share(&mut self, slot: TileSlot) -> TileSlot {
+        self.owners[slot.0 as usize] += 1;
+        slot
+    }
+
+    pub fn is_shared(&self, slot: TileSlot) -> bool {
+        self.owners[slot.0 as usize] > 1
+    }
+
+    /// Once its last owner is gone, the slot may be handed out again at once. GPU work already submitted still sees the
     /// old contents, because the queue runs in order.
     pub fn release(&mut self, slot: TileSlot) {
-        debug_assert!(!self.free.contains(&slot), "{slot:?} released twice");
-        self.free.push(slot);
+        let owners = &mut self.owners[slot.0 as usize];
+        debug_assert!(*owners > 0, "{slot:?} released twice");
+        *owners -= 1;
+        if *owners == 0 {
+            self.free.push(slot);
+        }
     }
 
     pub fn available(&self) -> usize {
@@ -224,6 +248,35 @@ impl TilePool {
             },
             ONE_TILE,
         );
+    }
+
+    /// Read one pixel, waiting for the GPU.
+    pub fn read_pixel(&self, gpu: &GpuContext, slot: TileSlot, x: u32, y: u32) -> [u8; 4] {
+        let buffer = gpu.device.create_buffer(&BufferDescriptor {
+            label: Some("picked colour"),
+            size: 4,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut source = self.level_0(slot);
+        (source.origin.x, source.origin.y) = (x, y);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            source,
+            TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: Default::default(),
+            },
+            Extent3d::default(),
+        );
+        gpu.queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(MapMode::Read, |r| r.expect("reading a pixel failed"));
+        gpu.wait_idle();
+        let mapped = buffer.slice(..).get_mapped_range();
+        let mapped = mapped.expect("buffer is mapped");
+        [mapped[0], mapped[1], mapped[2], mapped[3]]
     }
 
     fn level_0(&self, slot: TileSlot) -> TexelCopyTextureInfo<'_> {

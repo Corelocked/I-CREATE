@@ -5,6 +5,8 @@ struct View {
     canvas_size: vec2f,
     zoom: f32,
     max_lod: f32,
+    // Transparent if the background is hidden.
+    paper: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -43,7 +45,11 @@ fn edge(canvas: vec2f) -> f32 {
 
 @fragment
 fn fs_paper(in: VsOut) -> @location(0) vec4f {
-    return vec4f(1.0) * edge(in.canvas);
+    // Hidden: the usual checkerboard, which keeps its size on screen.
+    let cell = vec2u(in.pos.xy) / 10u;
+    let grey = select(0.8, 0.95, (cell.x + cell.y) % 2u == 0u);
+    let color = view.paper + vec4f(vec3f(grey), 1.0) * (1.0 - view.paper.a);
+    return color * edge(in.canvas);
 }
 
 @fragment
