@@ -61,6 +61,7 @@ fn main() -> ExitCode {
         space_held: false,
         cursor: Vec2::ZERO,
         left_as: None,
+        dropped: Vec::new(),
         failed: false,
         reported: false,
         session: None,
@@ -100,6 +101,8 @@ struct Shell {
     cursor: Vec2,
     /// What the left button counts as since it was pressed.
     left_as: Option<(u64, PointerButton)>,
+    /// Files that were let go over the window.
+    dropped: Vec<std::path::PathBuf>,
     failed: bool,
     /// The benchmark has printed its result.
     reported: bool,
@@ -157,7 +160,7 @@ impl Shell {
         let window = event_loop
             .create_window(
                 Window::default_attributes()
-                    .with_title("I-CREATE")
+                    .with_title("iCreate")
                     .with_inner_size(LogicalSize::new(1280, 800))
                     .with_fullscreen(
                         self.options
@@ -193,7 +196,10 @@ impl Shell {
                 present: self.options.present,
                 frame_latency: self.options.latency,
                 session: self.session.as_ref().map(|s| s.path.clone()),
+                // Two instances would get in each other's way.
+                gallery: files::gallery_folder().filter(|_| self.session.is_some()),
                 brushes: files::brush_folder().filter(|_| self.options.bench.is_none()),
+                outbox: None,
                 on_request: Box::new(move |request| {
                     let _ = requests.send_event(UserEvent::Request(request));
                 }),
@@ -320,6 +326,15 @@ impl ApplicationHandler<UserEvent> for Shell {
         }
     }
 
+    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        if let Some(running) = &self.running
+            && !self.dropped.is_empty()
+        {
+            let paths = std::mem::take(&mut self.dropped);
+            running.engine.file(FileCommand::Dropped(paths));
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(running) = &mut self.running else {
             return;
@@ -343,7 +358,8 @@ impl ApplicationHandler<UserEvent> for Shell {
                     self.fail(event_loop, &e);
                 }
             }
-            WindowEvent::DroppedFile(path) => running.engine.file(FileCommand::Open(path)),
+            // One at a time, even if there are many.
+            WindowEvent::DroppedFile(path) => self.dropped.push(path),
             WindowEvent::Focused(false) => {
                 self.space_held = false;
                 running.engine.release_pointers();

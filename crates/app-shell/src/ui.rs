@@ -1,10 +1,16 @@
+use crate::brush_view::{Strokes, shortened};
+use crate::gallery::PictureKey;
+use crate::gallery_view::{GalleryInfo, GalleryView};
 use crate::icons::{self, Icon};
+use crate::new_canvas::CanvasForm;
 use crate::{Action, App, EditKey, FileRequest, KeyPress, LayerOp, Leave, Summary, ToolMode};
 use brush_engine::{Brush, Follow};
+use brush_io::BrushId;
 use core_engine::{
     Background, BlendMode, CanvasSize, Hsv, InputSample, Layer, LayerStack, Phase, PointerButton,
     Tool,
 };
+use document_io::Picture;
 use egui::{Align2, Color32, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2};
 use glam::Vec2;
 use gpu_renderer::{MemoryUse, UiFrame};
@@ -13,17 +19,17 @@ use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 /// Comfortable for fingers.
-const BUTTON: f32 = 40.0;
+pub(crate) const BUTTON: f32 = 40.0;
 /// Seven of them fit side by side in a panel.
-const ICON_BUTTON: f32 = 37.0;
+pub(crate) const ICON_BUTTON: f32 = 37.0;
 const PANEL_WIDTH: f32 = 272.0;
 /// Leaves room for a scroll bar.
 const LIST_WIDTH: f32 = PANEL_WIDTH - 14.0;
 const MARGIN: f32 = 12.0;
-const ACCENT: Color32 = Color32::from_rgb(240, 150, 95);
-const SURFACE: Color32 = Color32::from_rgb(38, 38, 44);
-const RAISED: Color32 = Color32::from_rgb(56, 56, 64);
-const TEXT: Color32 = Color32::from_rgb(226, 224, 220);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(240, 150, 95);
+pub(crate) const SURFACE: Color32 = Color32::from_rgb(38, 38, 44);
+pub(crate) const RAISED: Color32 = Color32::from_rgb(56, 56, 64);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(226, 224, 220);
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 
 /// What the interface shows besides the state of the app.
@@ -35,6 +41,8 @@ pub struct UiInfo<'a> {
     /// The document has changes that are not in its file.
     pub unsaved: bool,
     pub stats: Option<StatsInfo<'a>>,
+    /// `None` if there is no gallery.
+    pub gallery: Option<GalleryInfo<'a>>,
 }
 
 /// For the performance overlay.
@@ -63,6 +71,8 @@ struct Held {
 
 /// The interface on top of the canvas.
 pub struct AppUi {
+    pub gallery: GalleryView,
+    pub new_canvas: CanvasForm,
     ctx: egui::Context,
     started: Instant,
     events: Vec<egui::Event>,
@@ -73,8 +83,8 @@ pub struct AppUi {
     notice: Option<(String, Instant)>,
     /// Waiting for the user to decide what happens to unsaved changes.
     leaving: Option<Leave>,
-    /// For the next canvas.
-    new_size: [u32; 2],
+    /// The one that is being typed in.
+    text_field: Option<Rect>,
     dirty: bool,
     /// When to run again even if nothing happens until then.
     due: Option<Instant>,
@@ -88,6 +98,8 @@ impl Default for AppUi {
         ctx.set_theme(egui::Theme::Dark);
         ctx.all_styles_mut(style);
         Self {
+            gallery: GalleryView::default(),
+            new_canvas: CanvasForm::default(),
             ctx,
             started: Instant::now(),
             events: Vec::new(),
@@ -96,7 +108,7 @@ impl Default for AppUi {
             open: None,
             notice: None,
             leaving: None,
-            new_size: [3000, 2000],
+            text_field: None,
             dirty: true,
             due: None,
             rects: HashMap::new(),
@@ -201,8 +213,13 @@ impl AppUi {
 
     /// Offer a key press. Returns false if nothing is being edited that could use it.
     pub fn key(&mut self, press: &KeyPress) -> bool {
-        if (press.text.is_none() && press.key.is_none()) || !self.ctx.text_edit_focused() {
-            return false;
+        // Shortcuts would change the artwork behind the window.
+        let in_window = self.new_canvas.is_open();
+        if press.text.is_none() && press.key.is_none() {
+            return in_window;
+        }
+        if !self.ctx.text_edit_focused() && !(in_window && press.key.is_some()) {
+            return in_window;
         }
         if let Some(key) = press.key {
             let key = match key {
@@ -282,9 +299,56 @@ impl AppUi {
         }
     }
 
+    /// One that the gallery wanted.
+    pub fn show_picture(&mut self, key: PictureKey, picture: Option<Picture>) {
+        self.gallery.show_picture(&self.ctx, key, picture);
+        self.dirty = true;
+    }
+
+    /// Brushes whose sample stroke should be drawn now.
+    pub fn take_wanted_strokes(&mut self) -> Vec<(BrushId, Brush)> {
+        self.gallery.brushes.strokes.take_wanted()
+    }
+
+    /// `brush` is the one that came with the wish.
+    pub fn show_stroke(&mut self, id: BrushId, brush: Brush, picture: &Picture) {
+        let strokes = &mut self.gallery.brushes.strokes;
+        strokes.show(&self.ctx, id, brush, picture);
+        self.dirty = true;
+    }
+
     pub fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now() + NOTICE_TIME));
         self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub fn is_asking(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    /// Where the text field is that is being typed in, in pixels: left, top, right, bottom.
+    pub fn text_field(&self) -> Option<[f32; 4]> {
+        let scale = self.ctx.pixels_per_point();
+        let rect = self.text_field?;
+        Some([rect.min.x, rect.min.y, rect.max.x, rect.max.y].map(|v| (v * scale).round()))
+    }
+
+    /// Close the topmost thing that can be closed. Returns false if there is none.
+    pub fn go_back(&mut self) -> bool {
+        self.dirty = true;
+        if self.ctx.any_popup_open() {
+            egui::Popup::close_all(&self.ctx);
+            return true;
+        }
+        if self.ctx.text_edit_focused() {
+            self.ctx.memory_mut(|m| m.stop_text_input());
+            return true;
+        }
+        self.leaving.take().is_some()
+            || self.new_canvas.close()
+            || self.open.take().is_some()
+            || self.gallery.go_back()
     }
 
     /// Ask what should happen to unsaved changes.
@@ -309,7 +373,10 @@ impl AppUi {
 
     /// Centre of a named widget as of the last run, in pixels. For tests.
     pub fn find(&self, name: &str) -> Option<Vec2> {
-        let center = self.rects.get(name)?.center();
+        let rect = self.rects.get(name).map(|rect| rect.center());
+        let center = rect
+            .or_else(|| self.new_canvas.find(name))
+            .or_else(|| self.gallery.find(name))?;
         Some(Vec2::new(center.x, center.y) * self.ctx.pixels_per_point())
     }
 
@@ -344,6 +411,7 @@ impl AppUi {
             };
             let output = ctx.run_ui(input, |ui| self.show(ui.ctx(), app, info));
             textures.append(output.textures_delta);
+            self.text_field = output.platform_output.ime.map(|ime| ime.rect);
             let delay = output
                 .viewport_output
                 .values()
@@ -355,7 +423,7 @@ impl AppUi {
                 continue;
             }
             self.due = [
-                Instant::now().checked_add(delay.max(Duration::from_millis(16))),
+                Instant::now().checked_add(delay),
                 self.notice.as_ref().map(|(_, until)| *until),
             ]
             .into_iter()
@@ -371,36 +439,54 @@ impl AppUi {
 
     fn show(&mut self, ctx: &egui::Context, app: &mut App, info: &UiInfo<'_>) {
         self.rects.clear();
-        self.tray(ctx, app, info);
         self.question(ctx, app, info);
-        let mut new_size = self.new_size;
+        self.gallery.brushes.strokes.start_run();
+        let gallery = info.gallery.filter(|_| app.in_gallery);
+        if let Some(gallery) = gallery {
+            self.open = None;
+            self.gallery.show(ctx, app, gallery, &mut self.new_canvas);
+        } else {
+            self.gallery.brushes.hide();
+            self.tray(ctx, app, info);
+        }
+        if let Some(new) = self.new_canvas.show(ctx) {
+            app.file(FileRequest::Leave(Leave::New(new)));
+        }
         match self.open {
             Some(Panel::File) => {
                 let mut finished = false;
+                let mut form = std::mem::take(&mut self.new_canvas);
                 self.panel(ctx, Align2::LEFT_TOP, |ui, rects| {
-                    finished = files(ui, app, info, &mut new_size, rects);
+                    finished = files(ui, app, info, &mut form, rects);
                 });
+                self.new_canvas = form;
                 if finished {
                     self.open = None;
                 }
             }
-            Some(Panel::Brushes) => self.panel(ctx, Align2::LEFT_TOP, |ui, rects| {
-                brushes(ui, app, rects);
-            }),
+            Some(Panel::Brushes) => {
+                let mut strokes = std::mem::take(&mut self.gallery.brushes.strokes);
+                self.panel(ctx, Align2::LEFT_TOP, |ui, rects| {
+                    brushes(ui, app, info, &mut strokes, rects);
+                });
+                self.gallery.brushes.strokes = strokes;
+            }
             Some(Panel::Color) => self.panel(ctx, Align2::RIGHT_TOP, |ui, _| colors(ui, app)),
             Some(Panel::Layers) => self.panel(ctx, Align2::RIGHT_TOP, |ui, rects| {
                 layers(ui, app, info.layers, rects);
             }),
             None => {}
         }
-        self.new_size = new_size;
         if let Some(stats) = &info.stats {
-            area("stats", Align2::LEFT_BOTTOM, vec2(MARGIN, -MARGIN)).show(ctx, |ui| {
-                surface(ui).show(ui, |ui| show_stats(ui, app, info, stats));
-            });
+            area("stats", Align2::LEFT_BOTTOM, vec2(MARGIN, -MARGIN))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    surface(ui).show(ui, |ui| show_stats(ui, app, info, stats));
+                });
         }
         if let Some((text, _)) = &self.notice {
             area("notice", Align2::CENTER_BOTTOM, vec2(0.0, -40.0))
+                .order(egui::Order::Tooltip)
                 .interactable(false)
                 .show(ctx, |ui| surface(ui).show(ui, |ui| ui.label(text)));
         }
@@ -451,6 +537,11 @@ impl AppUi {
                         response.clicked()
                     };
                     let mut toggled = None;
+                    if info.gallery.is_some()
+                        && button(ui, "gallery", Icon::Grid, false, true, "Gallery")
+                    {
+                        app.file(FileRequest::ShowGallery);
+                    }
                     let open = self.open == Some(Panel::File);
                     if button(ui, "menu", Icon::Menu, open, true, "File") {
                         toggled = Some(Panel::File);
@@ -565,21 +656,30 @@ fn files(
     ui: &mut Ui,
     app: &mut App,
     info: &UiInfo<'_>,
-    new_size: &mut [u32; 2],
+    form: &mut CanvasForm,
     rects: &mut HashMap<&'static str, Rect>,
 ) -> bool {
     let mut chosen = None;
-    let mark = if info.unsaved { ", not saved" } else { "" };
+    let kept = info.gallery.is_some_and(|gallery| gallery.kept);
+    let mark = match (info.unsaved, kept) {
+        // It will be, without anyone doing anything.
+        (true, false) => ", not saved",
+        _ => "",
+    };
     ui.label(egui::RichText::new(format!("{}{mark}", info.document)).strong());
     let CanvasSize { width, height } = app.canvas;
     ui.label(format!("{width} x {height} pixels"));
     ui.separator();
-    let entries = [
+    let save_as = if kept { "Save a copy..." } else { "Save as..." };
+    let mut entries = vec![
         ("open", "Open...", FileRequest::ChooseFile),
         ("save", "Save", FileRequest::Save),
-        ("save as", "Save as...", FileRequest::SaveAs),
+        ("save as", save_as, FileRequest::SaveAs),
         ("export", "Export as PNG...", FileRequest::Export),
     ];
+    if info.gallery.is_some() && !kept {
+        entries.push(("keep", "Add to the gallery", FileRequest::Keep));
+    }
     for (name, text, request) in entries {
         let button = egui::Button::selectable(false, text).min_size(vec2(PANEL_WIDTH, 36.0));
         let response = ui.add(button);
@@ -589,42 +689,24 @@ fn files(
         }
     }
     ui.separator();
-    ui.label(egui::RichText::new("New canvas").strong());
-    let sizes = [
-        ("Square", [2048, 2048]),
-        ("Large square", [4096, 4096]),
-        ("Full HD", [1920, 1080]),
-        ("4K", [3840, 2160]),
-        ("A4 at 300 dpi", [2480, 3508]),
-    ];
-    for (name, size) in sizes {
-        let text = format!("{name}, {} x {}", size[0], size[1]);
-        let selected = *new_size == size;
-        let button = egui::Button::selectable(selected, text).min_size(vec2(PANEL_WIDTH, 30.0));
-        if ui.add(button).clicked() {
-            *new_size = size;
-        }
+    let button = egui::Button::selectable(false, "New canvas...").min_size(vec2(PANEL_WIDTH, 36.0));
+    let new = ui.add(button);
+    rects.insert("new canvas", new.rect);
+    if new.clicked() {
+        form.open();
     }
-    ui.horizontal(|ui| {
-        for (name, side) in ["width", "height"].into_iter().zip(new_size.iter_mut()) {
-            let field = egui::DragValue::new(side).range(16..=8192).speed(8.0);
-            // Otherwise typing 1000 would start with 16.
-            let response = ui.add(field.update_while_editing(false));
-            rects.insert(name, response.rect);
-        }
-        let response = ui.button("Create");
-        rects.insert("create", response.rect);
-        if response.clicked() {
-            let size = CanvasSize::new(new_size[0], new_size[1]);
-            chosen = Some(FileRequest::Leave(Leave::New(size)));
-        }
-    });
-    let finished = chosen.is_some();
+    let finished = chosen.is_some() || new.clicked();
     chosen.into_iter().for_each(|request| app.file(request));
     finished
 }
 
-fn brushes(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) {
+fn brushes(
+    ui: &mut Ui,
+    app: &mut App,
+    info: &UiInfo<'_>,
+    strokes: &mut Strokes,
+    rects: &mut HashMap<&'static str, Rect>,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let mut button = |ui: &mut Ui, name, text, hint: &str| {
@@ -632,7 +714,7 @@ fn brushes(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) 
             rects.insert(name, response.rect);
             response.clicked()
         };
-        let hint = "Brush files, ibis Paint backups, or pictures to use as tips";
+        let hint = "Brush files, ibis Paint backups and QR codes, or pictures to use as tips";
         if button(ui, "import", "Import...", hint) {
             app.file(FileRequest::Import);
         }
@@ -649,8 +731,18 @@ fn brushes(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) 
             app.shelf.remove();
         }
     });
+    if info.gallery.is_some() {
+        let button = egui::Button::new("All brushes...").min_size(vec2(PANEL_WIDTH, 32.0));
+        let response = ui.add(button);
+        rects.insert("all brushes", response.rect);
+        if response.clicked() {
+            app.file(FileRequest::ShowBrushes);
+        }
+    }
     let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0 - ui.cursor().top();
-    list(ui, "brush list", room * 0.45, |ui| choose_brush(ui, app));
+    list(ui, "brush list", room * 0.45, |ui| {
+        choose_brush(ui, app, strokes)
+    });
     ui.separator();
     let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0 - ui.cursor().top();
     list(ui, "brush settings", room, |ui| {
@@ -662,7 +754,7 @@ fn brushes(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) 
 }
 
 /// Scrolls if it would get higher than `height`.
-fn list(ui: &mut Ui, name: &'static str, height: f32, content: impl FnOnce(&mut Ui)) {
+pub(crate) fn list(ui: &mut Ui, name: &'static str, height: f32, content: impl FnOnce(&mut Ui)) {
     let height = height.max(64.0);
     egui::ScrollArea::vertical()
         .id_salt(name)
@@ -673,7 +765,7 @@ fn list(ui: &mut Ui, name: &'static str, height: f32, content: impl FnOnce(&mut 
         .show(ui, content);
 }
 
-fn choose_brush(ui: &mut Ui, app: &mut App) {
+fn choose_brush(ui: &mut Ui, app: &mut App, strokes: &mut Strokes) {
     // Scroll there if it was not chosen by hand.
     let shown = egui::Id::unique("shown brush");
     let chosen = app.shelf.id();
@@ -681,14 +773,30 @@ fn choose_brush(ui: &mut Ui, app: &mut App) {
     let mut clicked = None;
     for (index, (id, brush)) in app.shelf.brushes().iter().enumerate() {
         let selected = *id == chosen;
-        let name = match brush.missing_tip {
-            Some(_) => format!("{} (no tip yet)", brush.name),
-            None => brush.name.clone(),
-        };
-        let button = egui::Button::selectable(selected, name)
-            .truncate()
-            .min_size(vec2(LIST_WIDTH, BUTTON));
-        let response = ui.add(button);
+        let (rect, response) = ui.allocate_exact_size(vec2(LIST_WIDTH, BUTTON), Sense::click());
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            if selected || response.hovered() {
+                let fill = if selected {
+                    ACCENT.gamma_multiply(0.28)
+                } else {
+                    RAISED
+                };
+                painter.rect_filled(rect, CornerRadius::same(8), fill);
+            }
+            let sample = rect.with_min_x(rect.right() - BUTTON * 3.2);
+            if let Some(texture) = strokes.get(*id, brush) {
+                crate::gallery_view::fill(painter, sample, &texture, 8, Color32::WHITE);
+            }
+            let name = match brush.missing_tip {
+                Some(_) => format!("{} (no tip yet)", brush.name),
+                None => brush.name.clone(),
+            };
+            let width = sample.left() - rect.left() - 10.0;
+            let name = painter.layout_job(shortened(&name, 14.0, width));
+            let at = egui::pos2(rect.left() + 10.0, rect.center().y - name.size().y * 0.5);
+            painter.galley(at, name, TEXT);
+        }
         if response.clicked() {
             clicked = Some(index);
         } else if selected && is_new {
@@ -705,7 +813,7 @@ fn choose_brush(ui: &mut Ui, app: &mut App) {
 }
 
 /// Has to be pressed twice, as there is no way back. The second time it returns true.
-fn remove_button(ui: &mut Ui, what: impl egui::AsIdSalt) -> (Response, bool) {
+pub(crate) fn remove_button(ui: &mut Ui, what: impl egui::AsIdSalt) -> (Response, bool) {
     let id = egui::Id::unique("remove").with(what);
     let sure = ui.data(|d| d.get_temp(id)).unwrap_or(false);
     let response = ui.button(if sure { "Sure?" } else { "Delete" });
@@ -718,7 +826,7 @@ fn remove_button(ui: &mut Ui, what: impl egui::AsIdSalt) -> (Response, bool) {
     (response, sure && clicked)
 }
 
-fn tip_settings(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) {
+pub(crate) fn tip_settings(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) {
     let brush = app.shelf.brush();
     let is_plain = brush.tip.is_none() && brush.missing_tip.is_none();
     if brush.missing_tip.is_some() {
@@ -739,7 +847,11 @@ fn tip_settings(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Re
     });
 }
 
-fn brush_settings(ui: &mut Ui, brush: &mut Brush, rects: &mut HashMap<&'static str, Rect>) {
+pub(crate) fn brush_settings(
+    ui: &mut Ui,
+    brush: &mut Brush,
+    rects: &mut HashMap<&'static str, Rect>,
+) {
     let times = |v: f32| format!("{v:.1} x");
     let mut setting =
         |ui: &mut Ui, label, value: &mut f32, range, format: &dyn Fn(f32) -> String| {
@@ -1112,14 +1224,18 @@ fn area(name: &'static str, anchor: Align2, offset: egui::Vec2) -> egui::Area {
 }
 
 fn surface(ui: &Ui) -> egui::Frame {
-    egui::Frame::popup(ui.style())
+    surface_frame().shadow(ui.visuals().popup_shadow)
+}
+
+pub(crate) fn surface_frame() -> egui::Frame {
+    egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, RAISED))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(8)
 }
 
-fn icon_button(ui: &mut Ui, icon: Icon, on: bool, enabled: bool) -> Response {
+pub(crate) fn icon_button(ui: &mut Ui, icon: Icon, on: bool, enabled: bool) -> Response {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -1184,7 +1300,7 @@ fn tray_slider(
 }
 
 /// A labelled slider in a panel.
-fn setting(
+pub(crate) fn setting(
     ui: &mut Ui,
     label: &str,
     value: &mut f32,
@@ -1199,6 +1315,8 @@ fn setting(
         ui.spacing_mut().slider_width = 130.0;
         let response = ui.add(
             egui::Slider::new(value, range)
+                // Showing a brush must not change it.
+                .clamping(egui::SliderClamping::Edits)
                 .show_value(false)
                 .trailing_fill(true),
         );
@@ -1218,7 +1336,7 @@ enum Swipe {
 
 /// A [`setting`] inside a list that scrolls: swiping up or down over it with a finger or pen
 /// moves the list and leaves the value alone.
-fn swipeable_setting(
+pub(crate) fn swipeable_setting(
     ui: &mut Ui,
     label: &str,
     value: &mut f32,
@@ -1322,12 +1440,12 @@ fn rgb(color: Hsv) -> Color32 {
     color32(color.to_rgb())
 }
 
-fn color32(color: [f32; 3]) -> Color32 {
+pub(crate) fn color32(color: [f32; 3]) -> Color32 {
     let [r, g, b] = color.map(|v| (v * 255.0).round() as u8);
     Color32::from_rgb(r, g, b)
 }
 
-fn percent(value: f32) -> String {
+pub(crate) fn percent(value: f32) -> String {
     format!("{:.0}%", value * 100.0)
 }
 

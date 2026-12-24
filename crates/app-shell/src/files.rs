@@ -1,4 +1,6 @@
-use core_engine::{CanvasSize, TileId, ViewTransform};
+use crate::gallery::GalleryOp;
+use crate::new_canvas::NewCanvas;
+use core_engine::{TileId, ViewTransform};
 use document_io::{DocumentReader, DocumentWriter, Error, Meta, Picture, save_png};
 use glam::Vec2;
 use gpu_renderer::{GpuCanvas, PoolFull, Renderer, Snapshot, TileBudget};
@@ -9,11 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 /// Tiles waiting to be compressed, 256 KB each. Bounds the memory that saving takes.
 const MAX_BACKLOG: usize = 64;
 const PREVIEW_SIDE: f32 = 512.0;
+/// The most that egui takes as a texture without being told otherwise.
+const LARGE_PREVIEW_SIDE: f32 = 2048.0;
 
 /// What the user wants to do with files.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,8 +32,18 @@ pub enum FileRequest {
     Save,
     SaveAs,
     Export,
+    ShowGallery,
+    /// The page of the gallery with all brushes.
+    ShowBrushes,
+    /// Put the document into the gallery.
+    Keep,
+    Gallery(GalleryOp),
+    /// In the system's file manager.
+    ShowFile(PathBuf),
     /// Brushes and palettes from other places.
     Import,
+    /// The same from QR codes in pictures.
+    ImportCodes,
     ExportBrush,
     /// A picture as the tip of the chosen brush.
     ChooseTip,
@@ -38,7 +52,7 @@ pub enum FileRequest {
 /// Ways to put the current document away.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Leave {
-    New(CanvasSize),
+    New(NewCanvas),
     Open(PathBuf),
     /// End the program.
     Quit,
@@ -52,8 +66,16 @@ pub enum ShellRequest {
     ChooseFileToSave(String),
     ChooseFileToExport(String),
     ChooseFilesToImport,
+    ChoosePicturesWithCodes,
+    ShowFile(PathBuf),
     ChooseFileToExportBrush(String),
     ChooseTip,
+    /// A finished file in the [`outbox`](crate::EngineConfig::outbox). Whoever gets this lets
+    /// the user choose what happens to it.
+    HandOver(PathBuf),
+    /// Something can be typed there, in pixels, or not any more. For devices that have to show
+    /// a keyboard first.
+    Keyboard(Option<[f32; 4]>),
     /// The user does not mind losing anything, or there is nothing to lose.
     Quit,
 }
@@ -64,16 +86,21 @@ pub enum FileCommand {
     SaveAs(PathBuf),
     Export(PathBuf),
     Import(Vec<PathBuf>),
+    ImportCodes(Vec<PathBuf>),
+    /// Let go over the window. Pictures and brushes are imported, artworks opened.
+    Dropped(Vec<PathBuf>),
     ExportBrush(PathBuf),
     SetTip(PathBuf),
     /// The user wants to end the program. Only needed if it does not save automatically.
     Quit,
+    /// The system's button or gesture for going back.
+    Back,
     /// The user closed the dialog without choosing.
     Cancelled,
 }
 
 /// Enough to notice that a file was changed by someone else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stamp {
     bytes: u64,
     /// Nanoseconds since 1970, or 0 where that is unknown.
@@ -90,6 +117,18 @@ impl Stamp {
             bytes: file.len(),
             modified: since.map_or(0, |time| time.as_nanos()),
         })
+    }
+
+    /// How long ago the file was written.
+    pub fn age(&self) -> Duration {
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |now| now.as_nanos());
+        Duration::from_nanos_u128(now.saturating_sub(self.modified))
+    }
+
+    /// Later is larger.
+    pub fn modified(&self) -> u128 {
+        self.modified
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -109,6 +148,10 @@ pub struct Document {
     pub saved: Option<u64>,
     /// `path` as it was when we last read or wrote it.
     pub stamp: Option<Stamp>,
+    /// How long was spent on it.
+    pub painted: Duration,
+    /// What it should be called once it gets a file.
+    pub title: Option<String>,
 }
 
 impl Document {
@@ -129,6 +172,7 @@ impl Document {
         self.path
             .as_ref()
             .and_then(|path| Some(path.file_stem()?.to_string_lossy().into_owned()))
+            .or_else(|| self.title.clone())
             .unwrap_or_else(|| "Untitled".into())
     }
 
@@ -154,6 +198,8 @@ impl Document {
             stamp: Stamp::parse(stamp),
             path: (!path.is_empty()).then(|| path.into()),
             saved: (state == "saved").then_some(revision),
+            painted: Duration::ZERO,
+            title: None,
         }
     }
 }
@@ -164,13 +210,18 @@ pub enum Target {
     Document(PathBuf),
     /// The automatic copy that the next start opens.
     Session(PathBuf),
+    /// The document goes on in the file it was in before.
+    Copy(PathBuf),
     Export(PathBuf),
 }
 
 impl Target {
     fn path(&self) -> &Path {
         match self {
-            Target::Document(path) | Target::Session(path) | Target::Export(path) => path,
+            Target::Document(path)
+            | Target::Session(path)
+            | Target::Copy(path)
+            | Target::Export(path) => path,
         }
     }
 }
@@ -183,7 +234,8 @@ pub struct Done {
 }
 
 enum Job {
-    Begin(Target, Box<Meta>, Picture),
+    /// With a small and a large preview.
+    Begin(Target, Box<Meta>, Picture, Option<Picture>),
     Tile(TileId, Vec<u8>),
     /// With the canvas revision, and whether all tiles could be read.
     End(u64, bool),
@@ -244,21 +296,31 @@ impl Saver {
     }
 
     /// Save the current state, as soon as everything before it is read.
-    pub fn save(&mut self, renderer: &mut Renderer, target: Target, note: Option<String>) {
+    pub fn save(
+        &mut self,
+        renderer: &mut Renderer,
+        target: Target,
+        note: Option<String>,
+        painted: u64,
+    ) {
         let (gpu, canvas) = (&renderer.gpu, &mut renderer.canvas);
         let snapshot = canvas.snapshot(gpu);
         let meta = Meta {
             size: canvas.size(),
             layers: snapshot.layers.clone(),
             note,
+            painted,
         };
         let revision = canvas.revision();
-        let preview = preview(renderer);
+        let small = preview(renderer, PREVIEW_SIDE);
+        // Nobody looks at the session file.
+        let large = !matches!(target, Target::Session(_));
+        let large = large.then(|| preview(renderer, LARGE_PREVIEW_SIDE));
         self.open.push(target.clone());
         self.reading.push_back(Reading {
             snapshot,
             revision,
-            begin: Some(Job::Begin(target, Box::new(meta), preview)),
+            begin: Some(Job::Begin(target, Box::new(meta), small, large)),
         });
     }
 
@@ -333,8 +395,8 @@ fn write_files(jobs: &Receiver<Job>, done: &Sender<Done>, backlog: &AtomicUsize)
     let mut current: Option<(Target, Result<DocumentWriter, Error>)> = None;
     for job in jobs {
         let finished = match job {
-            Job::Begin(target, meta, preview) => {
-                let writer = DocumentWriter::create(target.path(), &meta, &preview);
+            Job::Begin(target, meta, small, large) => {
+                let writer = DocumentWriter::create(target.path(), &meta, &small, large.as_ref());
                 current = Some((target, writer));
                 continue;
             }
@@ -375,11 +437,11 @@ fn write_files(jobs: &Receiver<Job>, done: &Sender<Done>, backlog: &AtomicUsize)
     }
 }
 
-/// The whole canvas, small.
-fn preview(renderer: &mut Renderer) -> Picture {
+/// The whole canvas, no larger than `side` either way.
+fn preview(renderer: &mut Renderer, side: f32) -> Picture {
     let canvas = renderer.canvas.size();
     let sides = Vec2::new(canvas.width as f32, canvas.height as f32);
-    let zoom = (PREVIEW_SIDE / sides.max_element()).min(1.0);
+    let zoom = (side / sides.max_element()).min(1.0);
     let size = (sides * zoom).round().max(Vec2::ONE);
     let (width, height) = (size.x as u32, size.y as u32);
     let view = ViewTransform {
@@ -395,11 +457,7 @@ fn preview(renderer: &mut Renderer) -> Picture {
 }
 
 /// Replace the canvas with a document. Changes nothing if that fails.
-pub fn load(
-    renderer: &mut Renderer,
-    path: &Path,
-    budget: TileBudget,
-) -> Result<Option<String>, String> {
+pub fn load(renderer: &mut Renderer, path: &Path, budget: TileBudget) -> Result<Meta, String> {
     let mut reader = DocumentReader::open(path).map_err(|e| e.to_string())?;
     let gpu = &renderer.gpu;
     let mut canvas = GpuCanvas::new(gpu, reader.meta.size, budget);
@@ -429,7 +487,7 @@ pub fn load(
         }
     }
     renderer.canvas = canvas;
-    Ok(reader.meta.note.take())
+    Ok(reader.meta)
 }
 
 #[cfg(test)]
@@ -438,9 +496,10 @@ mod tests {
     use crate::fill_test_layers;
     use brush_engine::{Brush, Paint, Stroke, StrokePoint};
     use core_engine::BlendMode;
+    use core_engine::CanvasSize;
     use gpu_renderer::{GpuContext, wgpu};
     use std::collections::BTreeMap;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     const BUDGET: TileBudget = TileBudget {
         gpu_tiles: 1024,
@@ -531,7 +590,12 @@ mod tests {
         let (pixels, picture) = (tiles(&mut r), r.canvas.flat_pixels(&r.gpu).unwrap());
         let used = r.canvas.memory_use();
         let mut saver = Saver::default();
-        saver.save(&mut r, Target::Session(path.clone()), Some("note".into()));
+        saver.save(
+            &mut r,
+            Target::Session(path.clone()),
+            Some("note".into()),
+            7,
+        );
         // Drawing goes on while the tiles are read back, and must not end up in the file.
         let mut done = Vec::new();
         let started = Instant::now();
@@ -555,8 +619,8 @@ mod tests {
         assert!(r.canvas.memory_use().gpu_tiles <= used.gpu_tiles + 64);
 
         let mut other = renderer(CanvasSize::new(10, 10));
-        let note = load(&mut other, &path, BUDGET).unwrap();
-        assert_eq!(note.as_deref(), Some("note"));
+        let meta = load(&mut other, &path, BUDGET).unwrap();
+        assert_eq!((meta.note.as_deref(), meta.painted), (Some("note"), 7));
         assert_eq!(other.canvas.layers(), &layers);
         assert!(tiles(&mut other) == pixels, "saving is not lossless");
         assert_looks_like(&mut other, &picture);
@@ -574,7 +638,7 @@ mod tests {
         let mut r = renderer(CanvasSize::new(300, 300));
         let nowhere = path("missing-folder").join("a.icreate");
         let mut saver = Saver::default();
-        saver.save(&mut r, Target::Document(nowhere.clone()), None);
+        saver.save(&mut r, Target::Document(nowhere.clone()), None, 0);
         saver.export(&mut r, nowhere).unwrap();
         let done = saver.finish(&mut r);
         assert_eq!(done.len(), 2);
@@ -590,6 +654,7 @@ mod tests {
                 bytes: 5,
                 modified: 1 << 80,
             }),
+            ..Default::default()
         };
         assert_eq!(document.name(), "b \u{e9}");
         let same = Document::from_note(&document.to_note(3), 9);
@@ -608,6 +673,7 @@ mod tests {
             path: Some(path.clone()),
             saved: Some(1),
             stamp: Stamp::of(&path),
+            ..Default::default()
         };
         assert!(!document.was_touched() && !document.was_replaced());
         std::fs::write(&path, "theirs").unwrap();
@@ -628,7 +694,7 @@ mod tests {
         assert!(all.len() > BUDGET.gpu_tiles as usize, "that is too easy");
         let path = path("copies.icreate");
         let mut saver = Saver::default();
-        saver.save(&mut r, Target::Document(path.clone()), None);
+        saver.save(&mut r, Target::Document(path.clone()), None, 0);
         saver.finish(&mut r).remove(0).result.unwrap();
         load(&mut r, &path, BUDGET).unwrap();
         assert!(r.canvas.memory_use().gpu_tiles <= used);
@@ -644,7 +710,7 @@ mod tests {
         let mut expected = Vec::new();
         for path in &paths {
             expected.push(tiles(&mut r));
-            saver.save(&mut r, Target::Document(path.clone()), None);
+            saver.save(&mut r, Target::Document(path.clone()), None, 0);
             assert!(saver.is_saving(path));
             scribble(&mut r, 2);
         }
@@ -675,7 +741,7 @@ mod tests {
         let path = path("large.icreate");
         let mut saver = Saver::default();
         let started = Instant::now();
-        saver.save(&mut r, Target::Session(path.clone()), None);
+        saver.save(&mut r, Target::Session(path.clone()), None, 0);
         let begun = started.elapsed();
         saver.finish(&mut r).remove(0).result.unwrap();
         let saved = started.elapsed();

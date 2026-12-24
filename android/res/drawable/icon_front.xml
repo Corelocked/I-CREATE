@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A stroke that turns into an i. Everything important is in the middle 66 of 108. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M30,71 C38,60 44,78 54,68 C62,60 56,50 60,44"
+        android:strokeWidth="9" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:strokeColor="#F0965F" />
+    <path android:pathData="M60,44 C64,58 60,74 76,70"
+        android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:strokeColor="#E2E0DC" />
+    <path android:pathData="M63,31 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0"
+        android:fillColor="#E2E0DC" />
+</vector>

@@ -2,11 +2,16 @@
 //! platforms drive through [`EngineHandle`].
 
 mod app;
+mod brush_preview;
+mod brush_view;
 mod demo;
 mod engine;
 mod files;
+mod gallery;
+mod gallery_view;
 mod icons;
 mod import;
+mod new_canvas;
 mod shelf;
 mod stats;
 mod ui;
@@ -16,9 +21,13 @@ pub use core_engine::CanvasSize;
 pub use document_io::EXTENSION as DOCUMENT_EXTENSION;
 
 pub use app::{Action, App, CanvasOp, EditKey, InputEvent, KeyPress, LayerOp, PenStatus, ToolMode};
+pub use brush_preview::BrushPreviews;
 pub use demo::fill_test_layers;
 pub use engine::{BenchReport, BenchScene, EngineConfig, EngineHandle, InputSender, SurfaceInfo};
 pub use files::{FileCommand, FileRequest, Leave, ShellRequest};
+pub use gallery::{Artwork, Gallery, GalleryOp, Orientation, PictureKey};
+pub use gallery_view::GalleryInfo;
+pub use new_canvas::NewCanvas;
 pub use shelf::Shelf;
 pub use stats::{FrameStats, Summary};
 pub use ui::{AppUi, StatsInfo, UiInfo};

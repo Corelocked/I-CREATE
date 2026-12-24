@@ -1,4 +1,5 @@
-//! The settings backup (`.ipcfg`) of ibis Paint.
+//! What ibis Paint exports: its settings backup (`.ipcfg`), and QR codes with a brush or a
+//! palette.
 //!
 //! There is no official description. This follows from a backup its owner provided, and agrees
 //! with what is known about the QR codes for brushes. The file is `IPCF` followed by a raw
@@ -6,13 +7,18 @@
 //! check the negative of length + 8. Between blocks there are fields we do not know, so blocks
 //! are searched for rather than expected in fixed places.
 //!
-//! Tip and texture images are not part of a backup, only references to them.
+//! A code has four letters, the version of the app, and then a single one of these blocks,
+//! which for brushes is deflated.
+//!
+//! Tip and texture images are not part of either, only references to them.
 
 use crate::{Error, Palette};
 use flate2::read::DeflateDecoder;
 use std::io::Read;
 
 const MAX_BYTES: u64 = 64 << 20;
+/// Of what is in a QR code.
+const MAX_CODE_BYTES: u64 = 64 << 10;
 const FRAME: usize = 12;
 
 const TOOL_BRUSHES: u32 = 0x0300_0a00;
@@ -39,6 +45,13 @@ pub struct Brush {
     pub flow: f32,
     /// Degrees.
     pub angle: f32,
+    /// How much of the size depends on the pressure, 0..=1. More at light pressure if below 0.
+    /// This and the next two follow from comparing brushes, so they are less certain.
+    pub pressure_to_size: f32,
+    /// The same for the flow.
+    pub pressure_to_flow: f32,
+    /// Whether the tip turns with the stroke.
+    pub follows_stroke: bool,
     /// Identifies the tip image, which the user has to provide.
     pub tip: [u8; 16],
 }
@@ -51,16 +64,47 @@ impl Brush {
     }
 }
 
-pub fn read_backup(file: &[u8]) -> Result<Backup, Error> {
-    let packed = file.strip_prefix(b"IPCF").ok_or(Error::WrongKind)?;
+/// What a QR code can hold.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Code {
+    Brush(Brush),
+    Palette(Palette),
+}
+
+/// From the bytes of a QR code. [`Error::WrongKind`] if it is not from ibis Paint.
+pub fn read_code(content: &[u8]) -> Result<Code, Error> {
+    if let Some(rest) = content.strip_prefix(b"IPBZ") {
+        let packed = rest.get(4..).ok_or(Error::Unreadable)?;
+        let data = inflate(packed, MAX_CODE_BYTES)?;
+        return match block_at(&data, 0) {
+            Some((BRUSH, body, _)) => brush(body).map(Code::Brush).ok_or(Error::Unreadable),
+            _ => Err(Error::Unreadable),
+        };
+    }
+    let rest = content.strip_prefix(b"IPCP").ok_or(Error::WrongKind)?;
+    match block_at(rest, 4) {
+        Some((PALETTE, body, _)) => plain_palette(body)
+            .map(Code::Palette)
+            .ok_or(Error::Unreadable),
+        _ => Err(Error::Unreadable),
+    }
+}
+
+fn inflate(packed: &[u8], most: u64) -> Result<Vec<u8>, Error> {
     let mut data = Vec::new();
     DeflateDecoder::new(packed)
-        .take(MAX_BYTES + 1)
+        .take(most + 1)
         .read_to_end(&mut data)
         .map_err(|_| Error::Unreadable)?;
-    if data.len() as u64 > MAX_BYTES {
+    if data.len() as u64 > most {
         return Err(Error::TooLarge);
     }
+    Ok(data)
+}
+
+pub fn read_backup(file: &[u8]) -> Result<Backup, Error> {
+    let packed = file.strip_prefix(b"IPCF").ok_or(Error::WrongKind)?;
+    let data = inflate(packed, MAX_BYTES)?;
     let (_, content, _) = block_at(&data, 0).ok_or(Error::Unreadable)?;
     // The brush comes first, followed by other tools that have the same brushes again.
     let brushes = blocks(content, TOOL_BRUSHES).next().unwrap_or_default();
@@ -109,6 +153,30 @@ fn palette(body: &[u8]) -> Option<Palette> {
     })
 }
 
+/// In a QR code, colours follow each other without blocks around them. Nobody knows yet what an
+/// empty slot looks like there, so both ways it could be are tried.
+fn plain_palette(body: &[u8]) -> Option<Palette> {
+    let (name, at) = text_at(body, 4)?;
+    let count = u32_at(body, at)? as usize;
+    let list = &body[at + 4..];
+    let slots = |empty: usize| {
+        let mut rest = list;
+        let mut colors = Vec::new();
+        while let [used, after @ ..] = rest {
+            let filled = *used != 0;
+            let (color, later) = after.split_at_checked(if filled { 4 } else { empty })?;
+            colors.push(match color {
+                [r, g, b, a] if filled => Some([*r, *g, *b, *a]),
+                _ => None,
+            });
+            rest = later;
+        }
+        (colors.len() == count).then_some(colors)
+    };
+    let colors = slots(4).or_else(|| slots(0))?;
+    Some(Palette { name, colors })
+}
+
 fn brush(body: &[u8]) -> Option<Brush> {
     /// Says whether a copy of the unmodified brush follows, in a block of its own.
     const HAS_ORIGINAL: usize = 0x4b;
@@ -135,6 +203,9 @@ fn brush(body: &[u8]) -> Option<Brush> {
         angle: number(0x24, -360.0, 360.0)?,
         spacing: number(0x28, 0.0, 100.0)?,
         flow: number(0x2c, 0.0, 1.0)?,
+        pressure_to_size: number(0x34, -1.0, 1.0)?,
+        pressure_to_flow: number(0x38, -1.0, 1.0)?,
+        follows_stroke: u32_at(&body, 0x30)? & 2 != 0,
         tip: body.get(0x98..0xa8)?.try_into().ok()?,
     })
 }
@@ -261,6 +332,104 @@ mod tests {
         assert_eq!((fur.size, fur.angle), (12.0, 45.0), "not the original's");
         assert_eq!((fur.spacing, fur.flow, fur.tip), (0.05, 0.5, [7; 16]));
         assert!(!fur.is_round());
+    }
+
+    fn brush_code(record: &[u8]) -> Vec<u8> {
+        let mut out = b"IPBZ\0\x02\x23\x44".to_vec();
+        let mut encoder = DeflateEncoder::new(&mut out, Compression::default());
+        encoder.write_all(record).unwrap();
+        encoder.finish().unwrap();
+        out
+    }
+
+    #[test]
+    fn codes_hold_a_brush_or_a_palette() {
+        let mut body = brush_body(b"Leaf \xed\xa0\xbd\xed\xb8\x80", 30.0, [9; 16], None);
+        body[0x33] = 3;
+        body[0x34..0x38].copy_from_slice(&2f32.to_be_bytes());
+        body[0x38..0x3c].copy_from_slice(&(-0.5f32).to_be_bytes());
+        let content = brush_code(&block(BRUSH, &body));
+        // All the way through a picture.
+        let picture = crate::qr::tests::picture(&[&content], 3);
+        let codes = crate::qr::read_codes(&picture).unwrap();
+        assert_eq!(codes.contents, [&content[..]]);
+        let Code::Brush(leaf) = read_code(&content).unwrap() else {
+            panic!("this is a brush")
+        };
+        assert_eq!((leaf.name.as_str(), leaf.size), ("Leaf \u{1f600}", 30.0));
+        assert_eq!((leaf.pressure_to_size, leaf.pressure_to_flow), (1.0, -0.5));
+        assert!(leaf.follows_stroke);
+
+        // An empty slot with or without a colour.
+        for empty in [&[0, 0, 0, 0, 0][..], &[0]] {
+            let colors = [&[1, 255, 149, 231, 255][..], empty, &[1, 1, 2, 3, 4]].concat();
+            let body = [&[0; 4][..], &text(b"Sample"), &[0, 0, 0, 3], &colors].concat();
+            let content = [b"IPCP\0\x01\xfc\x3d", &block(PALETTE, &body)[..]].concat();
+            let Code::Palette(palette) = read_code(&content).unwrap() else {
+                panic!("this is a palette")
+            };
+            assert_eq!(palette.name, "Sample");
+            let expected = [Some([255, 149, 231, 255]), None, Some([1, 2, 3, 4])];
+            assert_eq!(palette.colors, expected);
+        }
+    }
+
+    #[test]
+    fn other_and_damaged_codes_are_errors() {
+        assert_eq!(read_code(b"https://example.com"), Err(Error::WrongKind));
+        let body = brush_body(b"Leaf", 30.0, [9; 16], None);
+        let good = brush_code(&block(BRUSH, &body));
+        for length in 0..good.len() {
+            assert!(read_code(&good[..length]).is_err(), "cut at {length}");
+        }
+        for i in 0..good.len() {
+            for flip in [1, 0x80, 0xff] {
+                let mut bad = good.clone();
+                bad[i] ^= flip;
+                let _ = read_code(&bad);
+            }
+        }
+        let bomb = brush_code(&vec![0; MAX_CODE_BYTES as usize + 1]);
+        assert_eq!(read_code(&bomb), Err(Error::TooLarge));
+    }
+
+    /// `IBIS_CODES=folder cargo test -p switch-io -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs real pictures with codes"]
+    fn what_is_in_real_codes() {
+        let folder = std::env::var_os("IBIS_CODES").expect("set IBIS_CODES");
+        let mut folders = vec![std::path::PathBuf::from(folder)];
+        let (mut pictures, mut read) = (0, 0);
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let kind = path.extension().and_then(|e| e.to_str());
+                if !matches!(kind, Some("png" | "jpg" | "jpeg")) {
+                    continue;
+                }
+                let started = std::time::Instant::now();
+                let codes = crate::qr::read_codes(&std::fs::read(&path).unwrap());
+                let time = started.elapsed().as_millis();
+                pictures += 1;
+                let name = path.file_name().unwrap().to_string_lossy();
+                match codes {
+                    Ok(codes) => {
+                        println!("{name}: {} unreadable, {time} ms", codes.unreadable);
+                        for content in &codes.contents {
+                            let code = read_code(content);
+                            read += code.is_ok() as usize;
+                            println!("    {code:?}");
+                        }
+                    }
+                    Err(e) => println!("{name}: {e}"),
+                }
+            }
+        }
+        println!("{read} codes in {pictures} pictures");
     }
 
     #[test]

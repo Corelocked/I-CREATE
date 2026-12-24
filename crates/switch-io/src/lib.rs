@@ -1,6 +1,7 @@
 //! Reads what other painting apps export, for people who switch from them.
 
 pub mod ibis;
+pub mod qr;
 
 use std::fmt;
 

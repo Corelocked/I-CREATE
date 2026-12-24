@@ -16,6 +16,8 @@ egui.workspace = true
 glam.workspace = true
 gpu-renderer.workspace = true
 log.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 switch-io.workspace = true
 
 [dev-dependencies]

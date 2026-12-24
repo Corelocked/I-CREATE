@@ -14,7 +14,7 @@ pub use error::Error;
 pub use file::{read_brushes, write_brushes};
 pub use library::{BrushId, Library, Opened};
 pub use palette::Palette;
-pub use picture::tip_from_png;
+pub use picture::{has_transparency, tip_from_png};
 
 /// Without the dot.
 pub const EXTENSION: &str = "icbrushes";

@@ -50,6 +50,29 @@ pub fn brush_folder() -> Option<PathBuf> {
     Some(data_folder()?.join("brushes"))
 }
 
+pub fn gallery_folder() -> Option<PathBuf> {
+    Some(data_folder()?.join("gallery"))
+}
+
+/// Open the system's file manager with this file selected, where that is possible.
+pub fn show(path: &Path) {
+    #[cfg(windows)]
+    let started = {
+        use std::os::windows::process::CommandExt;
+        // It does not understand the usual way of quoting.
+        std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()
+    };
+    #[cfg(not(windows))]
+    let started = std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn();
+    if let Err(e) = started {
+        log::error!("could not show {}: {e}", path.display());
+    }
+}
+
 /// Show a file dialog without blocking the window. `answer` is called from another thread.
 pub fn ask(
     window: &Window,
@@ -58,9 +81,14 @@ pub fn ask(
 ) {
     // The window can only be named as the parent from here, its own thread.
     let dialog = FileDialog::new().set_parent(window);
-    let documents = |dialog: FileDialog| dialog.add_filter("I-CREATE", &[DOCUMENT_EXTENSION]);
+    let documents = |dialog: FileDialog| dialog.add_filter("iCreate", &[DOCUMENT_EXTENSION]);
     let choose: Box<dyn FnOnce() -> Option<FileCommand> + Send> = match request {
-        ShellRequest::Quit => return,
+        // Computers have a keyboard, and files can be written anywhere.
+        ShellRequest::Quit | ShellRequest::Keyboard(_) | ShellRequest::HandOver(_) => return,
+        ShellRequest::ShowFile(path) => {
+            show(&path);
+            return;
+        }
         ShellRequest::ChooseFileToOpen => {
             let dialog = documents(dialog);
             Box::new(|| dialog.pick_file().map(FileCommand::Open))
@@ -76,11 +104,15 @@ pub fn ask(
             Box::new(|| choose_name(dialog, "png").map(FileCommand::Export))
         }
         ShellRequest::ChooseFilesToImport => {
-            let kinds = [BRUSHES_EXTENSION, "ipcfg", "png"];
+            let kinds = [BRUSHES_EXTENSION, "ipcfg", "png", "jpg", "jpeg"];
             let dialog = dialog
                 .add_filter("Brushes, ibis Paint backups, pictures", &kinds)
                 .add_filter("All files", &["*"]);
             Box::new(|| dialog.pick_files().map(FileCommand::Import))
+        }
+        ShellRequest::ChoosePicturesWithCodes => {
+            let dialog = dialog.add_filter("Pictures with QR codes", &["png", "jpg", "jpeg"]);
+            Box::new(|| dialog.pick_files().map(FileCommand::ImportCodes))
         }
         ShellRequest::ChooseFileToExportBrush(name) => {
             let dialog = dialog

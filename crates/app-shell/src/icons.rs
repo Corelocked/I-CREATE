@@ -19,6 +19,11 @@ pub enum Icon {
     Delete,
     Up,
     Down,
+    Grid,
+    List,
+    Star,
+    Folder,
+    More,
 }
 
 /// Draw an icon into the middle of `rect`. The shapes are laid out on a 20 by 20 grid.
@@ -53,6 +58,42 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Menu => {
             for y in [5.0, 10.0, 15.0] {
                 line(&[(3.5, y), (16.5, y)]);
+            }
+        }
+        Icon::Grid => {
+            for (x, y) in [(4.0, 4.0), (12.0, 4.0), (4.0, 12.0), (12.0, 12.0)] {
+                let (x, y) = (x - 0.5, y - 0.5);
+                let (right, bottom) = (x + 5.0, y + 5.0);
+                closed(&[(x, y), (right, y), (right, bottom), (x, bottom)]);
+            }
+        }
+        Icon::List => {
+            for y in [4.5, 10.0, 15.5] {
+                painter.circle_filled(at(4.0, y), 1.4 * scale, color);
+                line(&[(8.0, y), (17.0, y)]);
+            }
+        }
+        Icon::Star => {
+            let points = (0..10).map(|i| {
+                let angle = PI * (i as f32 / 5.0 - 0.5);
+                let radius = if i % 2 == 0 { 8.0 } else { 3.6 };
+                (10.0 + radius * angle.cos(), 10.5 + radius * angle.sin())
+            });
+            closed(&points.collect::<Vec<_>>());
+        }
+        Icon::Folder => {
+            closed(&[
+                (2.5, 4.5),
+                (8.0, 4.5),
+                (10.0, 7.0),
+                (17.5, 7.0),
+                (17.5, 16.0),
+                (2.5, 16.0),
+            ]);
+        }
+        Icon::More => {
+            for x in [4.0, 10.0, 16.0] {
+                painter.circle_filled(at(x, 10.0), 1.7 * scale, color);
             }
         }
         Icon::Undo => {

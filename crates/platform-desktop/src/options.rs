@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const USAGE: &str = "\
-usage: i-create [options] [file]
+usage: icreate [options] [file]
 
   --fullscreen           cover the whole display
   --present fifo|mailbox swapchain mode (default: fifo)

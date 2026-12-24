@@ -1,4 +1,4 @@
-use crate::image::write_png;
+use crate::image::{read_png, write_png};
 use crate::{Error, Picture, temporary_path};
 use core_engine::{
     Background, BlendMode, CanvasSize, Layer, LayerId, LayerStack, TILE_SIZE, TileCoord, TileId,
@@ -16,6 +16,9 @@ const TILE_BYTES: usize = (TILE_SIZE * TILE_SIZE * 4) as usize;
 /// Far more than any document needs, but not enough to exhaust memory.
 const MAX_META_BYTES: u64 = 16 << 20;
 const MAX_SIDE: u32 = 32768;
+const MAX_PICTURE_BYTES: u64 = 64 << 20;
+const PREVIEW: &str = "preview.png";
+const LARGE: &str = "large.png";
 
 /// Everything about a document except its pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +27,8 @@ pub struct Meta {
     pub layers: LayerStack,
     /// Free for the app to use. Kept as it is.
     pub note: Option<String>,
+    /// Seconds spent on it so far.
+    pub painted: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -37,6 +42,8 @@ struct FileMeta {
     active: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    #[serde(default)]
+    painted: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,7 +75,13 @@ pub struct DocumentWriter {
 }
 
 impl DocumentWriter {
-    pub fn create(target: &Path, meta: &Meta, preview: &Picture) -> Result<Self, Error> {
+    /// `large` is for showing the document without loading it, if that is worth the space.
+    pub fn create(
+        target: &Path,
+        meta: &Meta,
+        preview: &Picture,
+        large: Option<&Picture>,
+    ) -> Result<Self, Error> {
         let temporary = temporary_path(target);
         let file = BufWriter::with_capacity(1 << 20, File::create(&temporary)?);
         let mut writer = Self {
@@ -81,10 +94,10 @@ impl DocumentWriter {
         writer
             .entry("document.json", CompressionMethod::Deflated)?
             .write_all(&meta)?;
-        write_png(
-            preview,
-            writer.entry("preview.png", CompressionMethod::Stored)?,
-        )?;
+        write_png(preview, writer.entry(PREVIEW, CompressionMethod::Stored)?)?;
+        if let Some(large) = large {
+            write_png(large, writer.entry(LARGE, CompressionMethod::Stored)?)?;
+        }
         Ok(writer)
     }
 
@@ -153,18 +166,7 @@ pub struct DocumentReader {
 impl DocumentReader {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let mut zip = ZipArchive::new(BufReader::with_capacity(1 << 20, File::open(path)?))?;
-        let mut text = Vec::new();
-        zip.by_name("document.json")?
-            .take(MAX_META_BYTES)
-            .read_to_end(&mut text)?;
-        let invalid = |e: serde_json::Error| Error::Invalid(e.to_string());
-        // On its own first: the rest of a newer file may well not parse.
-        let version: FileVersion = serde_json::from_slice(&text).map_err(invalid)?;
-        if version.version > VERSION {
-            return Err(Error::TooNew);
-        }
-        let meta: FileMeta = serde_json::from_slice(&text).map_err(invalid)?;
-        let meta = Meta::try_from(meta)?;
+        let meta = parse_meta(&mut zip)?;
 
         let (columns, rows) = meta.size.tile_counts();
         let mut tiles = Vec::new();
@@ -211,6 +213,41 @@ impl DocumentReader {
     }
 }
 
+fn parse_meta(zip: &mut ZipArchive<BufReader<File>>) -> Result<Meta, Error> {
+    let mut text = Vec::new();
+    zip.by_name("document.json")?
+        .take(MAX_META_BYTES)
+        .read_to_end(&mut text)?;
+    let invalid = |e: serde_json::Error| Error::Invalid(e.to_string());
+    // On its own first: the rest of a newer file may well not parse.
+    let version: FileVersion = serde_json::from_slice(&text).map_err(invalid)?;
+    if version.version > VERSION {
+        return Err(Error::TooNew);
+    }
+    let meta: FileMeta = serde_json::from_slice(&text).map_err(invalid)?;
+    Meta::try_from(meta)
+}
+
+/// What a document is like, without reading its pixels.
+pub fn read_meta(path: &Path) -> Result<Meta, Error> {
+    parse_meta(&mut ZipArchive::new(BufReader::new(File::open(path)?))?)
+}
+
+/// The picture of the whole document that is stored with it. Older files only have a small one.
+pub fn read_preview(path: &Path, large: bool) -> Result<Picture, Error> {
+    let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
+    let name = if large && zip.index_for_name(LARGE).is_some() {
+        LARGE
+    } else {
+        PREVIEW
+    };
+    let mut bytes = Vec::new();
+    zip.by_name(name)?
+        .take(MAX_PICTURE_BYTES)
+        .read_to_end(&mut bytes)?;
+    read_png(&bytes)
+}
+
 #[derive(Deserialize)]
 struct FileVersion {
     version: u32,
@@ -254,6 +291,7 @@ impl From<&Meta> for FileMeta {
                 .collect(),
             active: layers.active().id.0,
             note: meta.note.clone(),
+            painted: meta.painted,
         }
     }
 }
@@ -294,6 +332,7 @@ impl TryFrom<FileMeta> for Meta {
             size: CanvasSize::new(file.width, file.height),
             layers,
             note: file.note,
+            painted: file.painted,
         })
     }
 }
@@ -349,6 +388,7 @@ mod tests {
             size: CanvasSize::new(700, 400),
             layers: stack,
             note: Some("hello".into()),
+            painted: 4321,
         };
         (meta, tiles)
     }
@@ -359,7 +399,7 @@ mod tests {
             height: 1,
             rgba: vec![255; 8],
         };
-        let mut writer = DocumentWriter::create(path, meta, &preview).unwrap();
+        let mut writer = DocumentWriter::create(path, meta, &preview, None).unwrap();
         for (id, rgba) in tiles {
             writer.tile(*id, rgba).unwrap();
         }
@@ -392,6 +432,28 @@ mod tests {
     }
 
     #[test]
+    fn details_and_previews_are_read_on_their_own() {
+        let folder = Folder::new("previews");
+        let path = folder.0.join("picture.icreate");
+        let (meta, _) = document(3);
+        let picture = |width: u32, value: u8| Picture {
+            width,
+            height: 2,
+            rgba: vec![value; width as usize * 8],
+        };
+        let (small, large) = (picture(3, 255), picture(9, 80));
+        let width = |large| read_preview(&path, large).unwrap().width;
+        for (given, expected) in [(None, 3), (Some(&large), 9)] {
+            let writer = DocumentWriter::create(&path, &meta, &small, given).unwrap();
+            writer.finish().unwrap();
+            assert_eq!((width(false), width(true)), (3, expected));
+        }
+        assert_eq!(read_preview(&path, true).unwrap().rgba, large.rgba);
+        assert_eq!(read_preview(&path, false).unwrap().rgba, small.rgba);
+        assert!(read_meta(&path).unwrap() == meta);
+    }
+
+    #[test]
     fn an_abandoned_save_keeps_the_old_file() {
         let folder = Folder::new("abandoned");
         let path = folder.0.join("picture.icreate");
@@ -403,7 +465,7 @@ mod tests {
             height: 1,
             rgba: vec![0; 4],
         };
-        drop(DocumentWriter::create(&path, &other, &preview).unwrap());
+        drop(DocumentWriter::create(&path, &other, &preview, None).unwrap());
         assert!(load(&path).unwrap() == (meta, tiles));
         assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 1);
     }

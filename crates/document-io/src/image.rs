@@ -1,6 +1,6 @@
 use crate::{Error, temporary_path};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
 
 /// Tightly packed RGBA8, not premultiplied.
@@ -49,6 +49,36 @@ pub fn write_png(picture: &Picture, to: impl Write) -> Result<(), Error> {
     }
     writer.finish()?;
     Ok(())
+}
+
+/// Of the kinds that [`write_png`] writes.
+pub fn read_png(bytes: &[u8]) -> Result<Picture, Error> {
+    const MAX_SIDE: u32 = 4096;
+    let invalid = |e: png::DecodingError| Error::Invalid(e.to_string());
+    let mut reader = png::Decoder::new(Cursor::new(bytes))
+        .read_info()
+        .map_err(invalid)?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    if width.max(height) > MAX_SIDE {
+        return Err(Error::Invalid("the picture is too large".into()));
+    }
+    let size = reader.output_buffer_size().unwrap_or_default();
+    let mut pixels = vec![0; size];
+    let info = reader.next_frame(&mut pixels).map_err(invalid)?;
+    pixels.truncate(info.buffer_size());
+    let rgba = match (info.color_type, info.bit_depth) {
+        (png::ColorType::Rgba, png::BitDepth::Eight) => pixels,
+        (png::ColorType::Rgb, png::BitDepth::Eight) => {
+            let pixels = pixels.as_chunks::<3>().0.iter();
+            pixels.flat_map(|&[r, g, b]| [r, g, b, 255]).collect()
+        }
+        _ => return Err(Error::Invalid("unexpected kind of picture".into())),
+    };
+    Ok(Picture {
+        width,
+        height,
+        rgba,
+    })
 }
 
 #[cfg(test)]

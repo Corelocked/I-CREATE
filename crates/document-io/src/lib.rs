@@ -3,6 +3,7 @@
 //! A document is a zip archive with
 //! - `document.json`: canvas size, background and layers, see [`Meta`],
 //! - `preview.png`: a small picture of the whole canvas,
+//! - `large.png`: a larger one, not in all documents,
 //! - `tiles/LAYER/X_Y`: one 256 by 256 tile of premultiplied RGBA8, for every tile with paint.
 
 mod document;
@@ -11,7 +12,7 @@ mod image;
 
 use std::path::{Path, PathBuf};
 
-pub use document::{DocumentReader, DocumentWriter, Meta};
+pub use document::{DocumentReader, DocumentWriter, Meta, read_meta, read_preview};
 pub use error::Error;
 pub use image::{Picture, save_png};
 

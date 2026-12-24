@@ -52,6 +52,7 @@ impl Screen {
             redo_steps: 0,
             document: "Untitled",
             unsaved: true,
+            gallery: None,
             stats: self.stats.then(|| StatsInfo {
                 gpu: &gpu,
                 present_mode: "offscreen",
@@ -236,12 +237,19 @@ fn unsaved_changes_are_asked_about() {
 fn sizes_can_be_typed() {
     let mut s = Screen::new();
     s.click("menu");
+    s.click("new canvas");
+    s.shot("new-canvas");
     let digit = |c| KeyPress {
         text: Some(c),
         action: Some(Action::ActualSize),
         ..Default::default()
     };
-    assert!(!s.ui.key(&digit('1')), "nothing is being edited yet");
+    let undo = KeyPress {
+        action: Some(Action::Undo),
+        ..Default::default()
+    };
+    assert!(s.ui.key(&undo), "nothing reaches the artwork behind it");
+    assert!(s.ui.key(&digit('1')));
     s.click("width");
     for c in "1000".chars() {
         assert!(s.ui.key(&digit(c)));
@@ -260,17 +268,26 @@ fn sizes_can_be_typed() {
     s.run();
     assert!(s.ui.key(&key(EditKey::Enter)));
     s.run();
-    assert!(!s.ui.key(&digit('1')), "shortcuts work again");
     s.click("create");
+    assert!(!s.ui.key(&digit('1')), "shortcuts work again");
+    assert!(!s.ui.key(&undo));
     let size = CanvasSize::new(1000, 700);
-    let expected = [FileRequest::Leave(Leave::New(size))];
-    assert_eq!(s.app.take_file_requests(), expected);
+    let asked = s.app.take_file_requests();
+    let [FileRequest::Leave(Leave::New(new))] = &asked[..] else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(new.size, size);
+    assert!(
+        !s.pointer(Phase::Down, Vec2::new(900.0, 600.0)),
+        "still open"
+    );
+    s.pointer(Phase::Up, Vec2::new(900.0, 600.0));
 
-    // So does drawing, which takes the keyboard away from the field.
     s.click("menu");
-    s.click("width");
-    assert!(!s.pointer(Phase::Down, Vec2::new(900.0, 600.0)));
-    assert!(!s.ui.key(&digit('1')));
+    s.click("new canvas");
+    assert!(s.ui.key(&key(EditKey::Escape)));
+    s.run();
+    assert!(!s.ui.new_canvas.is_open());
 }
 
 #[test]

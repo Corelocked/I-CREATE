@@ -160,6 +160,8 @@ pub struct App {
     pub canvas: CanvasSize,
     pub view: ViewTransform,
     pub show_ui: bool,
+    /// The gallery is in front of the canvas.
+    pub in_gallery: bool,
     pub show_stats: bool,
     /// Whether the active layer can be seen. Nobody means to draw on one that cannot.
     pub layer_visible: bool,
@@ -195,6 +197,7 @@ impl App {
             canvas,
             view: ViewTransform::fit(canvas, viewport),
             show_ui: true,
+            in_gallery: false,
             show_stats: false,
             layer_visible: true,
             pen: PenStatus::default(),
@@ -221,6 +224,10 @@ impl App {
             ops: Vec::new(),
             auto_fit: true,
         }
+    }
+
+    pub fn ui_shown(&self) -> bool {
+        self.show_ui || self.in_gallery
     }
 
     pub fn viewport(&self) -> Vec2 {
@@ -400,6 +407,10 @@ impl App {
     }
 
     pub fn act(&mut self, action: Action) {
+        if self.in_gallery && !matches!(action, Action::ToggleStats | Action::OpenFile) {
+            // Meant for a canvas that cannot be seen.
+            return;
+        }
         let center = self.viewport * 0.5;
         match action {
             Action::FitView => {

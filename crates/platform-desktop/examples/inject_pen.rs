@@ -1,4 +1,4 @@
-//! Draws in a running I-CREATE window with a synthetic Windows pen, to exercise the real
+//! Draws in a running iCreate window with a synthetic Windows pen, to exercise the real
 //! `WM_POINTER` path without a tablet: `cargo run -p platform-desktop --example inject_pen`.
 
 #[cfg(not(windows))]
@@ -40,13 +40,13 @@ mod windows {
     }
 
     pub fn run() -> Result<(), String> {
-        let title: Vec<u16> = "I-CREATE\0".encode_utf16().collect();
+        let title: Vec<u16> = "iCreate\0".encode_utf16().collect();
         // SAFETY: plain Win32 calls with pointers to live locals.
         unsafe {
             SetProcessDPIAware();
             let window = FindWindowW(null_mut(), title.as_ptr());
             if window.is_null() {
-                return Err("start I-CREATE first".into());
+                return Err("start iCreate first".into());
             }
             raise(window, HWND_TOPMOST);
             std::thread::sleep(Duration::from_millis(300));
@@ -149,7 +149,7 @@ mod windows {
             unsafe {
                 // Never draw into some other program that happens to be in front.
                 if GetAncestor(WindowFromPoint(at), GA_ROOT) != self.window {
-                    return Err("another window covers I-CREATE".into());
+                    return Err("another window covers iCreate".into());
                 }
                 if InjectSyntheticPointerInput(self.device, &input, 1) == 0 {
                     return Err(format!("injection failed: error {}", GetLastError()));

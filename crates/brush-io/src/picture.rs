@@ -35,6 +35,14 @@ fn decode(bytes: &[u8]) -> Result<Pixels, Error> {
     })
 }
 
+/// Whether there is anything one could see through in a PNG.
+pub fn has_transparency(png: &[u8]) -> bool {
+    decode(png).is_ok_and(|picture| {
+        let mut pixels = picture.samples.chunks_exact(picture.channels);
+        picture.channels.is_multiple_of(2) && pixels.any(|p| p[picture.channels - 1] < 255)
+    })
+}
+
 /// A tip from any picture. If parts of it are transparent, the rest is the shape. If not,
 /// the shape is whatever stands out from the colour along the border, so black on white works
 /// as well as white on black. Empty space around the shape is cut off.

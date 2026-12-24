@@ -14,8 +14,10 @@ crate-type = ["cdylib"]
 android_logger = "0.15"
 app-shell.workspace = true
 gpu-renderer.workspace = true
+core-engine.workspace = true
+glam.workspace = true
 # Must stay on the jni-sys major that `ndk` uses.
-jni-sys = "0.3"
+jni = { version = "0.21", default-features = false }
 log.workspace = true
 ndk = { version = "0.9", features = ["rwh_06"] }
 raw-window-handle.workspace = true

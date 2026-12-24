@@ -1,12 +1,15 @@
 use crate::files::{self, Document, Done, Saver, Stamp, Target};
-use crate::import::{self, import};
+use crate::gallery::{Gallery, GalleryOp, PictureKey, file_name};
+use crate::gallery_view::GalleryInfo;
+use crate::import::{self, Imported, import};
 use crate::shelf::ShelfKeeper;
 use crate::{
-    App, AppUi, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent, LayerOp, Leave,
-    ShellRequest, StatsInfo, Summary, ToolMode, UiInfo, fill_test_layers,
+    App, AppUi, BrushPreviews, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent, LayerOp,
+    Leave, ShellRequest, StatsInfo, Summary, ToolMode, UiInfo, fill_test_layers,
 };
 use brush_io::BrushId;
-use core_engine::{CanvasSize, InputSample, Phase, PointerButton, Tool};
+use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Tool};
+use document_io::Picture;
 use glam::Vec2;
 use gpu_renderer::{
     Acquired, GpuCanvas, GpuContext, PresentPreference, Renderer, TileBudget, WindowSurface, wgpu,
@@ -22,6 +25,10 @@ const STATS_INTERVAL: Duration = Duration::from_millis(250);
 const AUTOSAVE_PAUSE: Duration = Duration::from_secs(2);
 /// ...but not more often than this.
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
+/// A longer pause between strokes than this does not count as time spent painting.
+const LONGEST_THOUGHT: Duration = Duration::from_secs(60);
+/// The most between the two clicks of one.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const BENCH_WARM_UP: Duration = Duration::from_millis(500);
 
 pub struct EngineConfig {
@@ -38,9 +45,15 @@ pub struct EngineConfig {
     pub on_bench_done: Option<Box<dyn FnOnce(BenchReport) + Send>>,
     /// Where to keep the current state between runs.
     pub session: Option<PathBuf>,
+    /// The folder with all artworks. Only for one instance at a time. Without it, documents are
+    /// just files that the user opens and saves.
+    pub gallery: Option<PathBuf>,
     /// A folder for brushes and palettes. They are only written there if there is a `session`,
     /// so that several windows do not get in each other's way.
     pub brushes: Option<PathBuf>,
+    /// Where apps cannot write files wherever the user likes, they are written to this folder
+    /// and then handed over.
+    pub outbox: Option<PathBuf>,
     /// Called on the render thread. Has to return at once and answer through
     /// [`EngineHandle::file`].
     pub on_request: Box<dyn Fn(ShellRequest) + Send>,
@@ -80,7 +93,10 @@ enum Message {
     /// Replies with the number of frames presented to the surface.
     SurfaceDestroyed(SyncSender<u64>),
     ReleasePointers,
+    Pause,
     File(FileCommand),
+    /// One that the gallery asked for, or `None` if there is none.
+    Picture(PictureKey, Option<Picture>),
     Shutdown,
 }
 
@@ -105,9 +121,10 @@ pub struct EngineHandle {
 impl EngineHandle {
     pub fn spawn(instance: wgpu::Instance, config: EngineConfig) -> Self {
         let (sender, receiver) = channel();
+        let own_sender = sender.clone();
         let thread = std::thread::Builder::new()
             .name("render".into())
-            .spawn(move || Engine::new(instance, config, receiver).run())
+            .spawn(move || Engine::new(instance, config, own_sender, receiver).run())
             .expect("could not start the render thread");
         Self {
             sender,
@@ -144,6 +161,11 @@ impl EngineHandle {
 
     pub fn release_pointers(&self) {
         self.send(Message::ReleasePointers);
+    }
+
+    /// The program may be ended without notice from now on, so everything is saved.
+    pub fn pause(&self) {
+        self.send(Message::Pause);
     }
 
     pub fn file(&self, command: FileCommand) {
@@ -192,6 +214,8 @@ struct Bench {
 struct Engine {
     // Kept outside the renderer because the device is only created with the first surface.
     instance: wgpu::Instance,
+    /// For threads that have something to tell this one.
+    sender: Sender<Message>,
     receiver: Receiver<Message>,
     config: EngineConfig,
     app: App,
@@ -207,15 +231,29 @@ struct Engine {
     ui_lost: bool,
     bench: Option<Bench>,
     document: Document,
+    gallery: Option<Gallery>,
+    /// Once there was something to show.
+    previews: Option<BrushPreviews>,
+    /// The user asked for the save that is going on.
+    announce: bool,
+    last_stroke: Option<Instant>,
     saver: Saver,
     shelf_keeper: Option<ShelfKeeper>,
     /// Waiting for the user to choose a picture.
     tip_for: Option<BrushId>,
+    /// Where the platform was told that something can be typed.
+    typing: Option<[f32; 4]>,
     /// The canvas revision in the session file.
     session_revision: u64,
     last_autosave: Instant,
     /// To be done once the document is saved.
     after_save: Option<Leave>,
+    /// The last version of an artwork that was handed over for saving.
+    handed_over: Option<(PathBuf, u64)>,
+    /// When the canvas took the place of the gallery.
+    arrived: Option<Instant>,
+    /// Pointer that was pressed too early to be meant for the canvas.
+    too_early: Option<u64>,
     last_input: Instant,
     /// The stroke on screen extends past the last sample.
     predicting: bool,
@@ -224,9 +262,15 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(instance: wgpu::Instance, config: EngineConfig, receiver: Receiver<Message>) -> Self {
+    fn new(
+        instance: wgpu::Instance,
+        config: EngineConfig,
+        sender: Sender<Message>,
+        receiver: Receiver<Message>,
+    ) -> Self {
         Self {
             instance,
+            sender,
             receiver,
             app: App::new(config.canvas),
             ui: AppUi::default(),
@@ -246,12 +290,20 @@ impl Engine {
             }),
             config,
             document: Document::default(),
+            gallery: None,
+            previews: None,
+            announce: false,
+            last_stroke: None,
             saver: Saver::default(),
             shelf_keeper: None,
             tip_for: None,
+            typing: None,
             session_revision: 0,
             last_autosave: Instant::now(),
             after_save: None,
+            handed_over: None,
+            arrived: None,
+            too_early: None,
             last_input: Instant::now(),
             predicting: false,
             dirty: false,
@@ -261,6 +313,7 @@ impl Engine {
 
     fn run(mut self) {
         self.open_shelf();
+        self.open_gallery();
         while self.running {
             let result = if self.active.is_some() && (self.dirty || self.bench.is_some()) {
                 self.frame()
@@ -311,16 +364,17 @@ impl Engine {
             // Come back soon to collect what is on its way to RAM.
             return Ok(());
         }
-        if self.saver.is_busy() {
+        // What comes after saving would end a stroke, so that waits.
+        if self.saver.is_busy() && !self.app.is_drawing() {
             self.pump_saver();
             return Ok(());
         }
         self.keep_shelf();
-        let ui_shown = self.active.is_some() && self.app.show_ui;
+        let ui_shown = self.active.is_some() && self.app.ui_shown();
         let ui_due = self.ui.due().filter(|_| ui_shown);
         let autosave_due = self.autosave_due();
         if autosave_due.is_some_and(|due| due <= Instant::now()) {
-            self.save_session();
+            self.autosave();
             return Ok(());
         }
         let message = match ui_due.into_iter().chain(autosave_due).min() {
@@ -358,9 +412,20 @@ impl Engine {
             Message::ReleasePointers => {
                 self.app.release_pointers();
                 self.ui.release_pointers();
+                self.too_early = None;
                 self.dirty = true;
             }
+            Message::Pause => {
+                self.app.release_pointers();
+                self.update_canvas(Duration::ZERO);
+                self.keep_shelf();
+                self.save_everything();
+            }
             Message::File(command) => self.file_command(command),
+            Message::Picture(key, picture) => {
+                self.ui.show_picture(key, picture);
+                self.dirty |= self.app.in_gallery;
+            }
             Message::Shutdown => {
                 self.destroy_surface();
                 self.finish_saving();
@@ -373,7 +438,7 @@ impl Engine {
     fn input(&mut self, event: InputEvent) {
         self.last_input = Instant::now();
         // Even once hidden, the interface has to see the end of what started on it.
-        let taken = (self.app.show_ui || self.ui.is_holding())
+        let taken = (self.app.ui_shown() || self.ui.is_holding())
             && match &event {
                 InputEvent::Pointer(sample) => self.ui.pointer(sample, self.app.is_drawing()),
                 InputEvent::Wheel { pos, steps, .. } => self.ui.wheel(*pos, *steps),
@@ -387,10 +452,11 @@ impl Engine {
                     false
                 }
             };
-        if !taken {
+        let action = matches!(event, InputEvent::Action(_) | InputEvent::Key(_));
+        if !taken && (action || !self.app.in_gallery) && !self.is_too_early(&event) {
             self.dirty |= self.app.handle(event);
         }
-        self.dirty |= self.app.show_ui && self.ui.needs_run();
+        self.dirty |= self.app.ui_shown() && self.ui.needs_run();
     }
 
     fn create_surface(
@@ -535,6 +601,8 @@ impl Engine {
             active.frames += 1;
         }
         self.finish_bench(started);
+        // Something in the interface is moving.
+        self.dirty |= self.app.ui_shown() && self.ui.needs_run();
         if self.saver.is_busy() && !self.app.is_drawing() {
             self.pump_saver();
         }
@@ -555,6 +623,13 @@ impl Engine {
         if ops.iter().any(|op| !matches!(op, CanvasOp::Dabs(_))) {
             self.ui.invalidate();
             self.dirty = true;
+        }
+        if ops.iter().any(|op| matches!(op, CanvasOp::Dabs(_))) {
+            let pause = self
+                .last_stroke
+                .replace(Instant::now())
+                .map(|t| t.elapsed());
+            self.document.painted += pause.filter(|t| *t < LONGEST_THOUGHT).unwrap_or_default();
         }
         let mut warning = None;
         for op in ops {
@@ -597,7 +672,7 @@ impl Engine {
         if let Some(notice) = self.app.take_notice() {
             self.warn(notice);
         }
-        if !self.app.show_ui {
+        if !self.app.ui_shown() {
             self.ui_lost = true;
             self.stats_stale = false;
             return;
@@ -612,6 +687,9 @@ impl Engine {
         if !(self.ui_lost || stats_due || self.ui.needs_run()) {
             return;
         }
+        if let Some(own) = self.gallery.as_mut().and_then(|g| g.take_found_plans()) {
+            self.ui.new_canvas.set_own(own);
+        }
         let memory = renderer.canvas.memory_use();
         let (gpu, present_mode) = (
             renderer.gpu.describe(),
@@ -622,6 +700,16 @@ impl Engine {
             undo_steps: memory.undo_steps,
             redo_steps: memory.redo_steps,
             document: &self.document.name(),
+            gallery: self.gallery.as_ref().map(|gallery| GalleryInfo {
+                artworks: &gallery.artworks,
+                folders: &gallery.folders,
+                kept: self
+                    .document
+                    .path
+                    .as_ref()
+                    .is_none_or(|path| gallery.contains(path)),
+                open: self.document.path.as_deref(),
+            }),
             unsaved: self.document.saved != Some(renderer.canvas.revision()),
             stats: show_stats.then(|| StatsInfo {
                 gpu: &gpu,
@@ -632,8 +720,32 @@ impl Engine {
             }),
         };
         let pixels_per_point = active.info.pixels_per_point;
+        let was_in_gallery = self.app.in_gallery;
         let frame = self.ui.run(&mut self.app, &info, pixels_per_point);
+        if was_in_gallery && !self.app.in_gallery {
+            self.arrived = Some(Instant::now());
+        }
         renderer.update_ui(active.surface.size(), frame);
+        let typing = self.ui.text_field();
+        if self.typing != typing {
+            self.typing = typing;
+            (self.config.on_request)(ShellRequest::Keyboard(typing));
+        }
+        for (id, brush) in self.ui.take_wanted_strokes() {
+            let gpu = &renderer.gpu;
+            let previews = (self.previews).get_or_insert_with(|| BrushPreviews::new(gpu));
+            if let Some(picture) = previews.draw(gpu, &brush) {
+                self.ui.show_stroke(id, brush, &picture);
+            }
+        }
+        if let Some(gallery) = &mut self.gallery {
+            for key in self.ui.gallery.take_wanted() {
+                gallery.ask_for(key);
+            }
+            if let Some(canvases) = self.ui.new_canvas.take_changes() {
+                gallery.set_canvases(canvases);
+            }
+        }
         self.ui_lost = false;
         if show_stats {
             self.stats_drawn = Some(Instant::now());
@@ -652,16 +764,59 @@ impl Engine {
             active.surface.format(),
             size,
             &self.app.view,
-            self.app.show_ui,
+            self.app.ui_shown(),
         );
+    }
+
+    /// The second half of a double click that opened an artwork is no brush stroke.
+    fn is_too_early(&mut self, event: &InputEvent) -> bool {
+        let InputEvent::Pointer(sample) = event else {
+            return false;
+        };
+        if sample.phase == Phase::Down {
+            let early = self.arrived.is_some_and(|t| t.elapsed() < DOUBLE_CLICK);
+            // Also forgets an earlier press that never ended.
+            if early || self.too_early == Some(sample.pointer_id) {
+                self.too_early = early.then_some(sample.pointer_id);
+            }
+            return early;
+        }
+        let early = self.too_early == Some(sample.pointer_id);
+        if early && matches!(sample.phase, Phase::Up | Phase::Cancel) {
+            self.too_early = None;
+        }
+        early
+    }
+
+    fn leave_gallery(&mut self) {
+        if std::mem::take(&mut self.app.in_gallery) {
+            self.arrived = Some(Instant::now());
+        }
+    }
+
+    /// Whether the canvas still is what the user wants to see when opening `path`.
+    fn is_open(&self, path: &Path) -> bool {
+        self.is_kept()
+            && self.document.path.as_deref() == Some(path)
+            && (self.is_unsaved() || self.saver.is_saving(path) || !self.document.was_replaced())
     }
 
     fn file_request(&mut self, request: FileRequest) {
         self.after_save = None;
         let name = self.document.name();
         match request {
+            FileRequest::Leave(Leave::Open(path)) if self.is_open(&path) => {
+                // It never left. Unless the file did, and then it is needed again.
+                if !self.saver.is_saving(&path) && self.document.was_touched() {
+                    (self.document.saved, self.document.stamp) = (None, None);
+                }
+                self.leave_gallery();
+            }
             FileRequest::Leave(leave) => {
-                if self.is_unsaved() {
+                if self.is_unsaved() && self.is_kept() {
+                    self.save_kept();
+                    self.after_save = Some(leave);
+                } else if self.is_unsaved() {
                     self.app.show_ui = true;
                     self.ui.ask_before(leave);
                 } else {
@@ -674,6 +829,10 @@ impl Engine {
                 self.file_request(FileRequest::Save);
                 self.after_save = Some(leave);
             }
+            FileRequest::Save if self.is_kept() => {
+                self.announce = true;
+                self.save_kept();
+            }
             FileRequest::Save => match self.document.path.clone() {
                 Some(path) if !self.saver.is_saving(&path) && self.document.was_replaced() => {
                     self.warn(format!("{name} was changed by another program"));
@@ -682,11 +841,40 @@ impl Engine {
                 Some(path) => self.save(Target::Document(path)),
                 None => self.file_request(FileRequest::SaveAs),
             },
+            FileRequest::SaveAs if self.config.outbox.is_some() => {
+                if let Some(path) = self.outgoing(&name, document_io::EXTENSION) {
+                    self.save(Target::Copy(path));
+                }
+            }
             FileRequest::SaveAs => (self.config.on_request)(ShellRequest::ChooseFileToSave(name)),
+            FileRequest::Export if self.config.outbox.is_some() => {
+                if let Some(path) = self.outgoing(&name, "png") {
+                    self.export(path);
+                }
+            }
             FileRequest::Export => (self.config.on_request)(ShellRequest::ChooseFileToExport(name)),
+            FileRequest::ShowGallery => self.show_gallery(),
+            FileRequest::ShowBrushes => {
+                self.show_gallery();
+                self.ui.gallery.show_brushes();
+            }
+            FileRequest::Keep => self.keep_document(),
+            FileRequest::Gallery(op) => self.change_gallery(&op),
+            FileRequest::ShowFile(path) => {
+                (self.config.on_request)(ShellRequest::ShowFile(path));
+            }
             FileRequest::Import => (self.config.on_request)(ShellRequest::ChooseFilesToImport),
+            FileRequest::ImportCodes => {
+                (self.config.on_request)(ShellRequest::ChoosePicturesWithCodes);
+            }
             FileRequest::ExportBrush => {
                 let name = file_name(&self.app.shelf.brush().name);
+                if self.config.outbox.is_some() {
+                    if let Some(path) = self.outgoing(&name, brush_io::EXTENSION) {
+                        self.export_brush(path);
+                    }
+                    return;
+                }
                 (self.config.on_request)(ShellRequest::ChooseFileToExportBrush(name));
             }
             FileRequest::ChooseTip => {
@@ -706,30 +894,89 @@ impl Engine {
         self.update_canvas(Duration::ZERO);
         match command {
             FileCommand::Open(path) => self.file_request(FileRequest::Leave(Leave::Open(path))),
+            FileCommand::SaveAs(path) if self.is_kept() => {
+                if self.document.path.as_ref() == Some(&path) {
+                    self.save_kept();
+                } else {
+                    self.save(Target::Copy(path));
+                }
+            }
             FileCommand::SaveAs(path) => self.save(Target::Document(path)),
-            FileCommand::Export(path) => {
-                if let Some(renderer) = &mut self.renderer
-                    && self.saver.export(renderer, path).is_err()
-                {
-                    // Says the same, but not what it was for.
-                    renderer.canvas.take_ran_out();
-                    self.warn("Not enough graphics memory to export. Merge or delete layers first");
+            FileCommand::Export(path) => self.export(path),
+            FileCommand::Import(paths) => self.import(&paths, import),
+            FileCommand::ImportCodes(paths) => self.import(&paths, import::import_codes),
+            FileCommand::Dropped(paths) => {
+                let is_artwork = |path: &PathBuf| {
+                    let extension = path.extension();
+                    extension.is_some_and(|e| e == document_io::EXTENSION)
+                };
+                let (artworks, others): (Vec<_>, Vec<_>) = paths.into_iter().partition(is_artwork);
+                if let Some(path) = artworks.into_iter().next() {
+                    self.file_request(FileRequest::Leave(Leave::Open(path)));
+                }
+                // All at once, so that there is one message about all of them.
+                if !others.is_empty() {
+                    self.import(&others, import);
                 }
             }
-            FileCommand::Import(paths) => self.import(&paths),
-            FileCommand::ExportBrush(path) => {
-                let saved = brush_io::write_brushes([self.app.shelf.brush()])
-                    .and_then(|bytes| Ok(std::fs::write(&path, bytes)?));
-                match saved {
-                    Ok(()) => self.ui.notify(format!("Exported {}", path.display())),
-                    Err(e) => self.warn(format!("Could not save {}: {e}", path.display())),
-                }
-            }
+            FileCommand::ExportBrush(path) => self.export_brush(path),
             FileCommand::SetTip(path) => self.set_tip(&path),
             FileCommand::Quit => self.file_request(FileRequest::Leave(Leave::Quit)),
+            FileCommand::Back => {
+                if !self.ui.go_back() {
+                    if self.app.in_gallery || self.gallery.is_none() {
+                        (self.config.on_request)(ShellRequest::Quit);
+                    } else {
+                        self.file_request(FileRequest::ShowGallery);
+                    }
+                }
+            }
             FileCommand::Cancelled => self.after_save = None,
         }
         self.dirty = true;
+    }
+
+    /// A place in the outbox.
+    fn outgoing(&mut self, name: &str, extension: &str) -> Option<PathBuf> {
+        let folder = self.config.outbox.clone()?;
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            self.warn(format!("Could not save {name}: {e}"));
+            return None;
+        }
+        Some(folder.join(format!("{name}.{extension}")))
+    }
+
+    /// Tell the user about a finished file, or let them decide what happens to it.
+    fn written(&mut self, path: PathBuf, what: &str) {
+        if self
+            .config
+            .outbox
+            .as_ref()
+            .is_some_and(|f| path.starts_with(f))
+        {
+            (self.config.on_request)(ShellRequest::HandOver(path));
+        } else {
+            self.ui.notify(format!("{what} {}", path.display()));
+        }
+    }
+
+    fn export(&mut self, path: PathBuf) {
+        if let Some(renderer) = &mut self.renderer
+            && self.saver.export(renderer, path).is_err()
+        {
+            // Says the same, but not what it was for.
+            renderer.canvas.take_ran_out();
+            self.warn("Not enough graphics memory to export. Merge or delete layers first");
+        }
+    }
+
+    fn export_brush(&mut self, path: PathBuf) {
+        let saved = brush_io::write_brushes([self.app.shelf.brush()])
+            .and_then(|bytes| Ok(std::fs::write(&path, bytes)?));
+        match saved {
+            Ok(()) => self.written(path, "Exported"),
+            Err(e) => self.warn(format!("Could not save {}: {e}", path.display())),
+        }
     }
 
     fn open_shelf(&mut self) {
@@ -766,17 +1013,20 @@ impl Engine {
         }
     }
 
-    fn import(&mut self, paths: &[PathBuf]) {
+    fn import(&mut self, paths: &[PathBuf], read: fn(&Path) -> Result<Imported, String>) {
         let (mut brushes, mut palettes, mut failed) = (Vec::new(), Vec::new(), None);
+        let mut unreadable = 0;
         for path in paths {
-            match import(path) {
+            match read(path) {
                 Ok(imported) => {
+                    unreadable += imported.unreadable;
                     brushes.extend(imported.brushes);
                     palettes.extend(imported.palettes);
                 }
                 Err(e) => {
                     log::error!("could not import {}: {e}", path.display());
-                    failed = Some(format!("Could not import {}: {e}", path.display()));
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    failed = Some(format!("{name}: {e}"));
                 }
             }
         }
@@ -785,18 +1035,37 @@ impl Engine {
         let palettes = self.app.shelf.add_palettes(palettes);
         if brushes > 0 {
             self.app.set_mode(ToolMode::Paint);
-        }
-        self.warn(match failed {
-            Some(text) => text,
-            None if brushes + palettes == 0 => "There was nothing new in it".into(),
-            None => {
-                let mut text = format!("Imported {brushes} brushes and {palettes} palettes");
-                if missing > 0 {
-                    text += &format!(". {missing} still need a picture of their tip");
-                }
-                text
+            if self.app.in_gallery {
+                self.ui.gallery.show_brushes();
             }
-        });
+        }
+        let count = |n: usize, one: &str, more: &str| match n {
+            1 => format!("1 {one}"),
+            _ => format!("{n} {more}"),
+        };
+        let new_brushes = count(brushes, "brush", "brushes");
+        let new_palettes = count(palettes, "palette", "palettes");
+        let mut parts = Vec::new();
+        if brushes > 0 && palettes > 0 {
+            parts.push(format!("Imported {new_brushes} and {new_palettes}"));
+        } else if brushes > 0 {
+            parts.push(format!("Imported {new_brushes}"));
+        } else if palettes > 0 {
+            parts.push(format!("Imported {new_palettes}"));
+        } else if failed.is_none() {
+            parts.push("You have all of this already".into());
+        }
+        if missing > 0 && brushes > 0 {
+            parts.push("The picture of the tip is not included, so you have to add it".into());
+        }
+        if unreadable > 0 {
+            parts.push(format!(
+                "{} could not be read",
+                count(unreadable, "QR code", "QR codes")
+            ));
+        }
+        parts.extend(failed);
+        self.warn(parts.join(". "));
     }
 
     fn set_tip(&mut self, path: &Path) {
@@ -834,30 +1103,48 @@ impl Engine {
             return;
         };
         match leave {
-            Leave::New(size) => {
-                renderer.canvas = GpuCanvas::new(&renderer.gpu, size, self.config.budget);
+            Leave::New(new) => {
+                renderer.canvas = GpuCanvas::new(&renderer.gpu, new.size, self.config.budget);
+                let mut layers = LayerStack::default();
+                layers.background = new.background;
+                renderer.canvas.load_layers(layers);
                 self.document = Document {
+                    // Nothing is there until something is painted.
+                    path: (self.gallery.as_ref()).map(|g| g.free_path(&new.name, None)),
                     saved: Some(renderer.canvas.revision()),
+                    title: (!new.name.trim().is_empty()).then(|| file_name(&new.name)),
                     ..Default::default()
                 };
             }
             Leave::Open(path) => {
                 // Before reading it, so that changes in the meantime do not go unnoticed.
                 let stamp = Stamp::of(&path);
-                if let Err(e) = files::load(renderer, &path, self.config.budget) {
-                    self.warn(format!("Could not open {}: {e}", path.display()));
-                    return;
-                }
+                let meta = match files::load(renderer, &path, self.config.budget) {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        self.warn(format!("Could not open {}: {e}", path.display()));
+                        if self.is_kept() && self.document.path.as_ref() == Some(&path) {
+                            // Then the canvas has the only good copy. It gets a file of its own.
+                            (self.document.saved, self.document.stamp) = (None, None);
+                            self.leave_gallery();
+                        }
+                        return;
+                    }
+                };
                 self.document = Document {
                     path: Some(path),
                     saved: Some(renderer.canvas.revision()),
                     stamp,
+                    painted: Duration::from_secs(meta.painted),
+                    title: None,
                 };
             }
             Leave::Quit => unreachable!("handled above"),
         }
         // The session file still holds the old document.
         self.session_revision = u64::MAX;
+        self.leave_gallery();
+        self.tidy_session();
         self.canvas_replaced();
     }
 
@@ -876,22 +1163,37 @@ impl Engine {
         };
         let note = matches!(target, Target::Session(_))
             .then(|| self.document.to_note(renderer.canvas.revision()));
-        self.saver.save(renderer, target, note);
+        let painted = self.document.painted.as_secs();
+        self.saver.save(renderer, target, note, painted);
     }
 
     fn pump_saver(&mut self) {
         if let Some(renderer) = &mut self.renderer {
-            for done in self.saver.pump(renderer) {
-                self.saved(done);
-            }
+            let done = self.saver.pump(renderer);
+            self.all_saved(done);
         }
     }
 
     fn finish_jobs(&mut self) {
         if let Some(renderer) = &mut self.renderer {
-            for done in self.saver.finish(renderer) {
-                self.saved(done);
-            }
+            let done = self.saver.finish(renderer);
+            self.all_saved(done);
+        }
+    }
+
+    fn all_saved(&mut self, done: Vec<Done>) {
+        let is_document = |done: &Done| matches!(done.target, Target::Document(_));
+        let ended = done.iter().any(|d| is_document(d) && d.result.is_ok());
+        for done in done {
+            self.saved(done);
+        }
+        // Only now, as all of these belong to the document that is put away.
+        let path = self.document.path.as_deref();
+        if ended
+            && !path.is_some_and(|path| self.saver.is_saving(path))
+            && let Some(leave) = self.after_save.take()
+        {
+            self.file_request(FileRequest::Leave(leave));
         }
     }
 
@@ -909,33 +1211,239 @@ impl Engine {
             }
             (Target::Document(path), None) => {
                 self.document = Document {
+                    painted: self.document.painted,
                     stamp: Stamp::of(&path),
                     path: Some(path),
                     saved: Some(done.revision),
+                    title: None,
                 };
-                self.ui.notify(format!("Saved {}", self.document.name()));
+                if std::mem::take(&mut self.announce) || !self.is_kept() {
+                    self.ui.notify(format!("Saved {}", self.document.name()));
+                }
+                if let Some(gallery) = &mut self.gallery {
+                    gallery.scan();
+                    self.ui.invalidate();
+                }
                 // Its note about the document is out of date.
                 self.session_revision = u64::MAX;
-                if let Some(leave) = self.after_save.take() {
-                    self.file_request(FileRequest::Leave(leave));
-                }
+                self.tidy_session();
+            }
+            (Target::Copy(path), None) => {
+                self.written(path, "Saved a copy as");
             }
             (Target::Export(path), None) => {
-                self.ui.notify(format!("Exported {}", path.display()));
+                self.written(path, "Exported");
             }
-            (Target::Document(path) | Target::Export(path), Some(e)) => {
-                self.after_save = None;
+            (Target::Document(path) | Target::Copy(path) | Target::Export(path), Some(e)) => {
+                self.announce = false;
+                let leave = self.after_save.take();
                 self.warn(format!("Could not save {}: {e}", path.display()));
+                // Not stuck with it, if it can never be saved.
+                if let Some(leave) = leave.filter(|_| self.is_kept()) {
+                    self.ui.ask_before(leave);
+                }
             }
         }
         self.dirty |= self.active.is_some();
     }
 
-    /// When to save the session if nothing else happens, or `None` if it is up to date.
+    /// Whether the document is in the gallery, where it is saved without asking.
+    fn is_kept(&self) -> bool {
+        let path = self.document.path.as_ref();
+        path.is_some_and(|path| self.gallery.as_ref().is_some_and(|g| g.contains(path)))
+    }
+
+    fn save_kept(&mut self) {
+        let (Some(gallery), Some(mut path)) = (&self.gallery, self.document.path.clone()) else {
+            return;
+        };
+        if !self.saver.is_saving(&path) && self.document.was_replaced() {
+            let name = self.document.name();
+            path = gallery.free_path(&name, None);
+            self.document.path = Some(path.clone());
+            (self.document.saved, self.document.stamp) = (None, None);
+            self.warn(format!(
+                "{name} was changed by another program, so this is now {}",
+                self.document.name()
+            ));
+        } else if gallery.lost_folder(&path) {
+            path = gallery.free_path(&self.document.name(), None);
+            self.document.path = Some(path.clone());
+            (self.document.saved, self.document.stamp) = (None, None);
+            let name = self.document.name();
+            self.warn(format!(
+                "The folder of {name} is gone, so it is outside now"
+            ));
+        }
+        self.last_autosave = Instant::now();
+        let revision = self.renderer.as_ref().map(|r| r.canvas.revision());
+        let version = revision.map(|revision| (path.clone(), revision));
+        // Once is enough.
+        if !(self.saver.is_saving(&path) && self.handed_over == version) {
+            self.handed_over = version;
+            self.save(Target::Document(path));
+        }
+    }
+
+    /// Move a document that is just a file, or none at all, into the gallery.
+    fn keep_document(&mut self) {
+        if self.gallery.is_some() && !self.is_kept() {
+            self.finish_jobs();
+            self.document.path = self
+                .gallery
+                .as_ref()
+                .map(|g| g.free_path(&self.document.name(), None));
+            (self.document.saved, self.document.stamp) = (None, None);
+            self.announce = true;
+            self.save_kept();
+        }
+    }
+
+    fn open_gallery(&mut self) {
+        let Some(folder) = &self.config.gallery else {
+            return;
+        };
+        let sender = self.sender.clone();
+        let loaded = move |key, picture| drop(sender.send(Message::Picture(key, picture)));
+        match Gallery::open(folder, loaded) {
+            Ok(gallery) => {
+                self.ui.new_canvas.set_settings(gallery.canvases().clone());
+                self.gallery = Some(gallery);
+            }
+            Err(e) => {
+                log::error!("could not open {}: {e}", folder.display());
+                self.ui.notify(format!("The gallery is not available: {e}"));
+            }
+        }
+    }
+
+    fn show_gallery(&mut self) {
+        let Some(gallery) = &mut self.gallery else {
+            return;
+        };
+        gallery.scan();
+        self.app.release_pointers();
+        self.app.in_gallery = true;
+        self.ui.invalidate();
+        if self.is_kept() && self.is_unsaved() {
+            self.save_kept();
+        }
+        // Saving may have given it another name.
+        self.ui.gallery.select(self.document.path.clone());
+    }
+
+    fn change_gallery(&mut self, op: &GalleryOp) {
+        let path = match op {
+            GalleryOp::Rename(path, _)
+            | GalleryOp::Duplicate(path)
+            | GalleryOp::Move(path, _)
+            | GalleryOp::Favorite(path, _)
+            | GalleryOp::Delete(path)
+            | GalleryOp::Erase(path) => Some(path),
+            GalleryOp::AddFolder(_) => None,
+            // The document may be in it.
+            GalleryOp::RemoveFolder(_) => self.document.path.as_ref(),
+        };
+        let path = path.cloned();
+        let is_current = path.is_some() && path == self.document.path && self.is_kept();
+        if !matches!(op, GalleryOp::Favorite(..) | GalleryOp::AddFolder(_)) {
+            // What is being written only gets its name at the end.
+            self.finish_jobs();
+        }
+        if is_current && !matches!(op, GalleryOp::Favorite(..)) {
+            if self.is_unsaved() {
+                self.save_kept();
+            }
+            self.finish_jobs();
+            if self.is_unsaved() {
+                // It said why.
+                return;
+            }
+        }
+        let Some(gallery) = &mut self.gallery else {
+            return;
+        };
+        let result = gallery.apply(op, self.document.path.as_deref());
+        let name = self
+            .document
+            .path
+            .as_ref()
+            .and_then(|path| path.file_name());
+        let moved = match (op, &result) {
+            (GalleryOp::RemoveFolder(_), _) if is_current => {
+                // Found by its contents, as it may have got another name.
+                let stamp = self.document.stamp;
+                let same = |a: &&crate::gallery::Artwork| Some(a.stamp) == stamp;
+                let mut found = gallery.artworks.iter().filter(same);
+                let exact = found.clone().find(|a| a.path.file_name() == name);
+                exact.or_else(|| found.next()).map(|a| a.path.clone())
+            }
+            (_, Ok(moved)) => moved.clone(),
+            (_, Err(_)) => None,
+        };
+        if let (Some(from), Some(to)) = (&path, &moved) {
+            self.ui.gallery.moved(from, to);
+        }
+        let deletes = matches!(op, GalleryOp::Delete(_) | GalleryOp::Erase(_));
+        let deleted = deletes && result.is_ok();
+        if is_current && deleted {
+            self.document = Document {
+                saved: self.renderer.as_ref().map(|r| r.canvas.revision()),
+                ..Default::default()
+            };
+        } else if is_current && moved.is_some() {
+            self.document.path = moved;
+        }
+        match result {
+            Ok(Some(_)) if deleted => self.ui.notify("Moved to Recently deleted"),
+            Ok(_) => {}
+            Err(e) => self.warn(format!("That did not work: {e}")),
+        }
+        self.ui.invalidate();
+    }
+
+    /// Remove the session file if there is nothing in it that is not elsewhere as well.
+    fn tidy_session(&mut self) {
+        let has_no_file = self.document.path.is_none();
+        if self.gallery.is_some()
+            && self.renderer.is_some()
+            && !self.is_unsaved()
+            && (self.is_kept() || has_no_file)
+            && let Some(path) = &self.config.session
+            && path.exists()
+            && let Err(e) = std::fs::remove_file(path)
+        {
+            log::error!("could not remove {}: {e}", path.display());
+        }
+    }
+
+    /// Whether the session file is out of date, as far as it matters.
+    fn needs_session(&self) -> bool {
+        let Some(renderer) = &self.renderer else {
+            return false;
+        };
+        let has_document = self.document.path.is_some() || self.is_unsaved();
+        self.config.session.is_some()
+            && renderer.canvas.revision() != self.session_revision
+            && (self.gallery.is_none() || has_document)
+    }
+
+    fn autosave(&mut self) {
+        if self.is_kept() {
+            self.save_kept();
+        } else {
+            self.save_session();
+        }
+    }
+
+    /// When to save if nothing else happens, or `None` if everything is on disk.
     fn autosave_due(&self) -> Option<Instant> {
-        self.config.session.as_ref()?;
-        let revision = self.renderer.as_ref()?.canvas.revision();
-        (revision != self.session_revision && !self.app.is_drawing()).then(|| {
+        let due = if self.is_kept() {
+            self.is_unsaved()
+        } else {
+            self.needs_session()
+        };
+        (due && !self.app.is_drawing()).then(|| {
             let pause = self.last_input + AUTOSAVE_PAUSE;
             pause.max(self.last_autosave + AUTOSAVE_INTERVAL)
         })
@@ -952,15 +1460,27 @@ impl Engine {
 
     /// Before the program ends.
     fn finish_saving(&mut self) {
+        // There is no other document after this one.
+        self.after_save = None;
         self.keep_shelf();
         // Waits for it to finish.
         self.shelf_keeper = None;
+        self.save_everything();
+    }
+
+    /// Returns once it is on disk.
+    fn save_everything(&mut self) {
         self.finish_jobs();
-        let revision = self.renderer.as_ref().map(|r| r.canvas.revision());
-        if revision.is_some_and(|revision| revision != self.session_revision) {
+        if self.is_kept() && self.is_unsaved() {
+            self.save_kept();
+            self.finish_jobs();
+        }
+        // Also the way out if the gallery is on a disk that is full.
+        if self.needs_session() && !(self.is_kept() && !self.is_unsaved()) {
             self.save_session();
             self.finish_jobs();
         }
+        self.tidy_session();
     }
 
     /// Continue where the last run ended.
@@ -969,13 +1489,17 @@ impl Engine {
             return;
         };
         self.document.saved = Some(renderer.canvas.revision());
+        self.app.in_gallery = self.gallery.is_some();
         let Some(path) = self.config.session.as_ref().filter(|path| path.exists()) else {
             return;
         };
         match files::load(renderer, path, self.config.budget) {
-            Ok(note) => {
+            Ok(meta) => {
                 let revision = renderer.canvas.revision();
-                self.document = Document::from_note(&note.unwrap_or_default(), revision);
+                self.document = Document {
+                    painted: Duration::from_secs(meta.painted),
+                    ..Document::from_note(&meta.note.unwrap_or_default(), revision)
+                };
                 self.session_revision = revision;
                 if self.document.was_touched() {
                     self.document.saved = None;
@@ -986,6 +1510,11 @@ impl Engine {
                     }
                 }
                 self.canvas_replaced();
+                if self.document.path.is_none() {
+                    self.keep_document();
+                }
+                self.app.in_gallery = self.is_kept();
+                self.ui.gallery.select(self.document.path.clone());
             }
             Err(e) => {
                 log::error!("could not restore {}: {e}", path.display());
@@ -1131,12 +1660,480 @@ fn change_layers(
     Ok(())
 }
 
-/// Something to suggest as the name of a file.
-fn file_name(name: &str) -> String {
-    let allowed = |c: char| !c.is_control() && !r#"\/:*?"<>|"#.contains(c);
-    let name: String = name.chars().filter(|&c| allowed(c)).collect();
-    match name.trim().trim_end_matches('.') {
-        "" => "Brush".into(),
-        name => name.into(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NewCanvas;
+    use core_engine::Background;
+
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn folder(name: &str) -> Folder {
+        let name = format!("i-create-{}-engine-{name}", std::process::id());
+        let folder = Folder(std::env::temp_dir().join(name));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        folder
+    }
+
+    /// As it is after the first window appeared, but without one.
+    fn engine(folder: &Folder, with_gallery: bool) -> Engine {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let config = EngineConfig {
+            canvas: CanvasSize::new(300, 200),
+            budget: TileBudget {
+                gpu_tiles: 64,
+                undo_gpu_tiles: 8,
+                undo_ram_bytes: 1 << 20,
+            },
+            present: PresentPreference::Fifo,
+            frame_latency: 1,
+            bench: None,
+            bench_layers: 0,
+            on_bench_done: None,
+            outbox: None,
+            session: Some(folder.0.join("session.icreate")),
+            gallery: with_gallery.then(|| folder.0.join("gallery")),
+            brushes: None,
+            on_request: Box::new(|_| ()),
+            on_error: Box::new(|e| panic!("{e}")),
+        };
+        let gpu = GpuContext::new(instance.clone(), None).expect("this test needs a GPU adapter");
+        let (sender, receiver) = channel();
+        let renderer = Renderer::new(gpu, config.canvas, config.budget);
+        let mut engine = Engine::new(instance, config, sender, receiver);
+        engine.open_gallery();
+        engine.renderer = Some(renderer);
+        engine.restore_session();
+        engine.app.set_viewport(Vec2::new(300.0, 200.0), 1.0);
+        engine
+    }
+
+    fn small(name: &str, visible: bool) -> NewCanvas {
+        NewCanvas {
+            name: name.into(),
+            size: CanvasSize::new(300, 200),
+            background: Background {
+                color: [1.0; 3],
+                visible,
+            },
+        }
+    }
+
+    impl Engine {
+        fn draw_line(&mut self) {
+            assert!(!self.app.in_gallery);
+            for (phase, x) in [
+                (Phase::Down, 100.0),
+                (Phase::Move, 150.0),
+                (Phase::Up, 200.0),
+            ] {
+                self.app.handle(InputEvent::Pointer(InputSample {
+                    pointer_id: 1,
+                    tool: Tool::Mouse,
+                    phase,
+                    button: PointerButton::Primary,
+                    pos: Vec2::new(x, 100.0),
+                    pressure: 1.0,
+                    tilt: 0.0,
+                    azimuth: 0.0,
+                    timestamp: Duration::ZERO,
+                }));
+            }
+            self.update_canvas(Duration::ZERO);
+            assert!(self.is_unsaved());
+        }
+
+        fn ask(&mut self, request: FileRequest) {
+            self.file_request(request);
+            // What the idle loop does, until nothing is left to do.
+            while self.saver.is_busy() {
+                self.pump_saver();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// By how many pixels are not white.
+        fn paint(&mut self) -> usize {
+            let renderer = self.renderer.as_mut().unwrap();
+            let pixels = renderer.canvas.flat_pixels(&renderer.gpu).unwrap();
+            pixels.chunks(4).filter(|p| p[..3] != [255; 3]).count()
+        }
+
+        fn names(&self) -> Vec<&str> {
+            let artworks = &self.gallery.as_ref().unwrap().artworks;
+            let mut names: Vec<_> = artworks.iter().map(|a| a.name.as_str()).collect();
+            names.sort();
+            names
+        }
+
+        fn new_canvas(&mut self) {
+            self.ask(FileRequest::Leave(Leave::New(small("", true))));
+        }
+    }
+
+    #[test]
+    fn artworks_are_saved_whichever_way_they_are_left() {
+        let folder = folder("leave");
+        let mut e = engine(&folder, true);
+        assert!(e.app.in_gallery && e.autosave_due().is_none());
+        e.new_canvas();
+        assert_eq!(e.names(), [""; 0], "nothing is painted yet");
+        e.draw_line();
+        assert!(e.autosave_due().is_some());
+        // For another new one...
+        e.new_canvas();
+        assert_eq!(e.names(), ["Untitled"]);
+        assert_eq!(e.paint(), 0);
+        e.draw_line();
+        e.draw_line();
+        // ...for the gallery...
+        e.ask(FileRequest::ShowGallery);
+        assert!(e.app.in_gallery && !e.is_unsaved());
+        assert_eq!(e.names(), ["Untitled", "Untitled 2"]);
+        let second = e.document.path.clone().unwrap();
+        // ...for the same one again, which keeps its undo steps...
+        e.ask(FileRequest::Leave(Leave::Open(second.clone())));
+        assert_eq!(
+            e.renderer.as_ref().unwrap().canvas.memory_use().undo_steps,
+            2
+        );
+        e.app.set_rgb([1.0, 0.0, 0.0]);
+        e.draw_line();
+        let paint = e.paint();
+        // ...and because the program ends.
+        e.finish_saving();
+        assert!(!folder.0.join("session.icreate").exists());
+        drop(e);
+
+        let mut e = engine(&folder, true);
+        assert_eq!(e.names(), ["Untitled", "Untitled 2"]);
+        e.ask(FileRequest::Leave(Leave::Open(second)));
+        assert!(!e.app.in_gallery && !e.is_unsaved());
+        assert_eq!(e.paint(), paint);
+    }
+
+    #[test]
+    fn the_last_picture_from_before_there_was_a_gallery_moves_there_once() {
+        let folder = folder("upgrade");
+        let mut e = engine(&folder, false);
+        assert!(!e.app.in_gallery);
+        e.draw_line();
+        let paint = e.paint();
+        e.finish_saving();
+        drop(e);
+        assert!(folder.0.join("session.icreate").exists());
+        for _ in 0..2 {
+            let mut e = engine(&folder, true);
+            e.finish_saving();
+            assert_eq!(e.names(), ["Untitled"]);
+            let path = e.gallery.as_ref().unwrap().artworks[0].path.clone();
+            e.ask(FileRequest::Leave(Leave::Open(path)));
+            assert_eq!(e.paint(), paint);
+        }
+    }
+
+    #[test]
+    fn files_from_elsewhere_stay_there_until_they_are_added() {
+        let folder = folder("elsewhere");
+        let file = folder.0.join("mine.icreate");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        // A copy does not change where the artwork is.
+        e.file_command(FileCommand::SaveAs(file.clone()));
+        e.finish_jobs();
+        assert!(e.is_kept() && file.exists());
+        let before = std::fs::read(&file).unwrap();
+
+        e.ask(FileRequest::Leave(Leave::Open(file.clone())));
+        assert!(!e.is_kept() && !e.app.in_gallery);
+        assert_eq!(e.names(), ["Untitled"]);
+        e.app.set_rgb([1.0, 0.0, 0.0]);
+        e.draw_line();
+        // Not saved, so this asks first.
+        e.new_canvas();
+        assert_eq!(e.document.path.as_ref(), Some(&file));
+        e.finish_saving();
+        drop(e);
+        assert!(std::fs::read(&file).unwrap() == before);
+
+        let mut e = engine(&folder, true);
+        assert!(!e.app.in_gallery && e.is_unsaved());
+        e.ask(FileRequest::Keep);
+        assert!(e.is_kept() && !e.is_unsaved());
+        assert_eq!(e.names(), ["Untitled", "mine"]);
+        assert!(std::fs::read(&file).unwrap() == before);
+        assert!(!folder.0.join("session.icreate").exists());
+    }
+
+    #[test]
+    fn the_open_artwork_can_be_changed_in_the_gallery() {
+        let folder = folder("change");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        e.ask(FileRequest::ShowGallery);
+        let path = |e: &Engine| e.document.path.clone().unwrap();
+        for op in [
+            GalleryOp::Rename(path(&e), "Fox".into()),
+            GalleryOp::AddFolder("Animals".into()),
+        ] {
+            e.ask(FileRequest::Gallery(op));
+        }
+        let op = GalleryOp::Move(path(&e), Some("Animals".into()));
+        e.ask(FileRequest::Gallery(op));
+        assert!(path(&e).ends_with("gallery/Animals/Fox.icreate"));
+        // Goes on in the same file.
+        let same = Leave::Open(path(&e));
+        e.ask(FileRequest::Leave(same));
+        e.draw_line();
+        e.ask(FileRequest::ShowGallery);
+        assert_eq!(e.names(), ["Fox"]);
+        let op = GalleryOp::RemoveFolder("Animals".into());
+        e.ask(FileRequest::Gallery(op));
+        assert!(path(&e).ends_with("gallery/Fox.icreate") && path(&e).exists());
+
+        // Another program writes to it: neither version gets lost.
+        let same = Leave::Open(path(&e));
+        e.ask(FileRequest::Leave(same));
+        std::fs::write(path(&e), b"something else").unwrap();
+        e.draw_line();
+        e.ask(FileRequest::ShowGallery);
+        assert_eq!(e.names(), ["Fox", "Fox 2"]);
+
+        let op = GalleryOp::Delete(path(&e));
+        e.ask(FileRequest::Gallery(op));
+        assert!(e.document.path.is_none() && e.autosave_due().is_none());
+        e.finish_saving();
+        let artworks = &e.gallery.as_ref().unwrap().artworks;
+        assert_eq!(artworks.iter().filter(|a| a.deleted).count(), 1);
+        assert_eq!(artworks.len(), 2, "it came back");
+    }
+
+    #[test]
+    fn a_new_canvas_is_what_was_asked_for() {
+        let folder = folder("new");
+        let mut e = engine(&folder, true);
+        e.ask(FileRequest::Leave(Leave::New(small("My: fox", false))));
+        assert!(!e.is_unsaved());
+        e.draw_line();
+        e.ask(FileRequest::ShowGallery);
+        assert_eq!(e.names(), ["My fox"]);
+        let path = e.document.path.clone().unwrap();
+        drop(e);
+        let mut e = engine(&folder, true);
+        e.ask(FileRequest::Leave(Leave::Open(path)));
+        let layers = e.renderer.as_ref().unwrap().canvas.layers();
+        assert!(!layers.background.visible);
+    }
+
+    /// The way it works on Android.
+    #[test]
+    fn devices_without_free_access_to_files_work_too() {
+        let folder = folder("outbox");
+        let mut e = engine(&folder, true);
+        let outbox = folder.0.join("out");
+        let (sender, asked) = channel();
+        e.config.outbox = Some(outbox.clone());
+        e.config.on_request = Box::new(move |request| sender.send(request).unwrap());
+        e.ask(FileRequest::Leave(Leave::New(small("Fox", true))));
+        e.draw_line();
+        for (request, name) in [
+            (FileRequest::Export, "Fox.png"),
+            (FileRequest::SaveAs, "Fox.icreate"),
+        ] {
+            e.ask(request);
+            let file = outbox.join(name);
+            assert!(file.is_file());
+            assert_eq!(asked.try_recv(), Ok(ShellRequest::HandOver(file)));
+        }
+        e.ask(FileRequest::ExportBrush);
+        let Ok(ShellRequest::HandOver(brush)) = asked.try_recv() else {
+            panic!("the brush was not handed over")
+        };
+        assert!(brush.is_file());
+        assert!(e.is_kept(), "it goes on in the gallery");
+
+        // Nothing is lost if the system ends the app while it is out of sight.
+        e.draw_line();
+        assert!(e.is_unsaved());
+        e.handle(Message::Pause).unwrap();
+        assert!(!e.is_unsaved() && !e.saver.is_busy());
+
+        // Back leads to the gallery first, and out of the app from there.
+        e.file_command(FileCommand::Back);
+        assert!(e.app.in_gallery && asked.try_recv().is_err());
+        e.file_command(FileCommand::Back);
+        assert_eq!(asked.try_recv(), Ok(ShellRequest::Quit));
+    }
+
+    #[test]
+    fn files_that_hold_nothing_useful_are_refused_kindly() {
+        let folder = folder("codes");
+        let mut e = engine(&folder, true);
+        let before = e.app.shelf.brushes().len();
+        for (name, content) in [("a.jpg", &b"\xff\xd8\xff"[..]), ("b.txt", b"hello")] {
+            let path = folder.0.join(name);
+            std::fs::write(&path, content).unwrap();
+            e.file_command(FileCommand::ImportCodes(vec![path.clone()]));
+            e.file_command(FileCommand::Dropped(vec![path]));
+        }
+        assert_eq!(e.app.shelf.brushes().len(), before);
+    }
+
+    /// Impatient users do not wait for anything to be saved.
+    #[test]
+    fn nothing_is_overwritten_while_saving() {
+        let folder = folder("hurry");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        // Two versions are on their way when the program ends.
+        e.file_request(FileRequest::ShowGallery);
+        e.app.in_gallery = false;
+        e.app.set_rgb([1.0, 0.0, 0.0]);
+        e.draw_line();
+        let paint = e.paint();
+        e.file_request(FileRequest::Leave(Leave::New(small("", true))));
+        e.finish_saving();
+        drop(e);
+        let mut e = engine(&folder, true);
+        let old = e.gallery.as_ref().unwrap().artworks[0].path.clone();
+        e.ask(FileRequest::Leave(Leave::Open(old.clone())));
+        assert_eq!((e.names().len(), e.paint()), (1, paint));
+
+        // Coming back under a name that another one is about to get.
+        e.ask(FileRequest::Gallery(GalleryOp::Delete(old)));
+        let gone = e.gallery.as_ref().unwrap().artworks[0].path.clone();
+        e.new_canvas();
+        e.app.set_rgb([0.0, 0.0, 1.0]);
+        e.draw_line();
+        e.file_request(FileRequest::ShowGallery);
+        e.ask(FileRequest::Gallery(GalleryOp::Move(gone, None)));
+        assert_eq!(e.names(), ["Untitled", "Untitled 2"]);
+    }
+
+    #[test]
+    fn an_empty_canvas_does_not_hide_an_artwork() {
+        let folder = folder("empty");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        let paint = e.paint();
+        e.ask(FileRequest::ShowGallery);
+        let old = e.document.path.clone().unwrap();
+        e.ask(FileRequest::Gallery(GalleryOp::Delete(old)));
+        let gone = e.gallery.as_ref().unwrap().artworks[0].path.clone();
+        e.new_canvas();
+        e.ask(FileRequest::ShowGallery);
+        // Someone else puts a file there.
+        let path = e.document.path.clone().unwrap();
+        std::fs::copy(&gone, &path).unwrap();
+        e.ask(FileRequest::Leave(Leave::Open(path.clone())));
+        assert_eq!(e.paint(), paint);
+        // And takes it away again, but it is still on the canvas.
+        std::fs::remove_file(&path).unwrap();
+        e.ask(FileRequest::ShowGallery);
+        e.ask(FileRequest::Leave(Leave::Open(path.clone())));
+        assert!(e.is_unsaved() && e.paint() == paint);
+        e.ask(FileRequest::ShowGallery);
+        assert!(path.exists());
+        // Broken by someone else, while the canvas still has it.
+        std::fs::write(&path, b"oops").unwrap();
+        e.ask(FileRequest::Leave(Leave::Open(path.clone())));
+        assert!(!e.app.in_gallery && e.is_unsaved() && e.paint() == paint);
+        e.ask(FileRequest::ShowGallery);
+        assert_eq!(e.names(), ["Untitled", "Untitled", "Untitled 2"]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"oops");
+        // Erased for good, it does not come back by itself.
+        e.ask(FileRequest::Leave(Leave::Open(gone.clone())));
+        e.ask(FileRequest::ShowGallery);
+        e.ask(FileRequest::Gallery(GalleryOp::Erase(gone.clone())));
+        e.finish_saving();
+        assert!(!gone.exists() && e.document.path.is_none());
+    }
+
+    #[test]
+    fn an_artwork_survives_its_folder() {
+        let folder = folder("homeless");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        e.ask(FileRequest::ShowGallery);
+        e.ask(FileRequest::Gallery(GalleryOp::AddFolder("Pets".into())));
+        let path = e.document.path.clone().unwrap();
+        let op = GalleryOp::Move(path, Some("Pets".into()));
+        e.ask(FileRequest::Gallery(op));
+        std::fs::remove_dir_all(folder.0.join("gallery/Pets")).unwrap();
+        e.ask(FileRequest::Leave(Leave::Open(
+            e.document.path.clone().unwrap(),
+        )));
+        e.draw_line();
+        e.new_canvas();
+        assert_eq!((e.paint(), e.names().len()), (0, 1));
+        assert!(folder.0.join("gallery/Untitled.icreate").exists());
+    }
+
+    #[test]
+    fn a_double_click_in_the_gallery_does_not_paint() {
+        let folder = folder("double");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.app.show_ui = false;
+        let press = |e: &mut Engine, phases: &[Phase]| {
+            for &phase in phases {
+                e.input(InputEvent::Pointer(InputSample {
+                    pointer_id: 1,
+                    tool: Tool::Mouse,
+                    phase,
+                    button: PointerButton::Primary,
+                    pos: Vec2::new(150.0, 100.0),
+                    pressure: 1.0,
+                    tilt: 0.0,
+                    azimuth: 0.0,
+                    timestamp: Duration::ZERO,
+                }));
+            }
+            e.update_canvas(Duration::ZERO);
+        };
+        press(&mut e, &[Phase::Down, Phase::Up]);
+        assert!(!e.is_unsaved());
+        // This one never ends, for example because another window came up.
+        press(&mut e, &[Phase::Down]);
+        assert!(!e.app.is_drawing());
+        e.arrived = Instant::now().checked_sub(DOUBLE_CLICK);
+        press(&mut e, &[Phase::Down, Phase::Up]);
+        assert!(e.is_unsaved() && !e.app.is_drawing());
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_saved_is_not_given_up() {
+        let folder = folder("full");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        let paint = e.paint();
+        // Nothing can be written there any more.
+        let gallery = folder.0.join("gallery");
+        std::fs::remove_dir_all(&gallery).unwrap();
+        std::fs::write(&gallery, b"in the way").unwrap();
+        e.new_canvas();
+        assert_eq!(e.paint(), paint, "it went away");
+        // Only if the user does not want it.
+        assert!(e.ui.is_asking());
+        e.finish_saving();
+        drop(e);
+        std::fs::remove_file(&gallery).unwrap();
+        let mut e = engine(&folder, true);
+        assert_eq!(e.paint(), paint);
+        e.finish_saving();
+        assert_eq!(e.names(), ["Untitled"]);
     }
 }
