@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+core-engine = { path = "crates/core-engine" }
+brush-engine = { path = "crates/brush-engine" }
+gpu-renderer = { path = "crates/gpu-renderer" }
+app-shell = { path = "crates/app-shell" }
+
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+log = "0.4"
+pollster = "1.0"
+raw-window-handle = "0.6"
+
+# egui-wgpu decides which wgpu major we can use. Upgrade these three together.
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "dx12"] }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+# Tile code is unusably slow at opt-level 0.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

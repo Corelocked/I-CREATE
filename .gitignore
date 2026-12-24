@@ -1,0 +1,6 @@
+/target*/
+/android/.gradle/
+/android/build/
+/android/app/build/
+*.png.tmp
+/.claude/worktrees/

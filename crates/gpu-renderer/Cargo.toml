@@ -1,0 +1,20 @@
+[package]
+name = "gpu-renderer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+brush-engine.workspace = true
+bytemuck.workspace = true
+core-engine.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+glam.workspace = true
+log.workspace = true
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+pollster.workspace = true
+wgpu.workspace = true

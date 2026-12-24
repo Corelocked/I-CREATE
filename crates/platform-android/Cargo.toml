@@ -1,0 +1,21 @@
+[package]
+name = "platform-android"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+app-shell.workspace = true
+gpu-renderer.workspace = true
+# Must stay on the jni-sys major that `ndk` uses.
+jni-sys = "0.3"
+log.workspace = true
+ndk = { version = "0.9", features = ["rwh_06"] }
+raw-window-handle.workspace = true
