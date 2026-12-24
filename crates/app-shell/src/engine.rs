@@ -1,15 +1,17 @@
+use crate::adding::{Adding, Loaded};
 use crate::files::{self, Document, Done, Saver, Stamp, Target};
 use crate::film::{Film, Recorder};
 use crate::gallery::{Gallery, GalleryOp, PictureKey, file_name};
 use crate::gallery_view::GalleryInfo;
 use crate::import::{self, Imported, import};
 use crate::pad::Pad;
+use crate::photo;
 use crate::shelf::ShelfKeeper;
 use crate::video::{self, Length, VideoMaker};
 use crate::{
     App, AppUi, BrushPreviews, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent,
-    Interface, LayerOp, Leave, SelectionOp, ShellRequest, StatsInfo, Summary, ToolMode, UiInfo,
-    fill_test_layers,
+    Interface, LayerOp, Leave, Placement, SelectionOp, ShellRequest, StatsInfo, Summary, ToolMode,
+    UiInfo, fill_test_layers,
 };
 use brush_engine::TipImage;
 use brush_io::BrushId;
@@ -17,8 +19,8 @@ use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Sel
 use document_io::Picture;
 use glam::Vec2;
 use gpu_renderer::{
-    Acquired, GpuCanvas, GpuContext, LiftError, PendingPixels, PresentPreference, Renderer,
-    TileBudget, WindowSurface, wgpu,
+    Acquired, AdjustError, GpuCanvas, GpuContext, LiftError, PendingPixels, PictureError, PoolFull,
+    PresentPreference, Renderer, TileBudget, WindowSurface, wgpu,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +43,8 @@ const BENCH_WARM_UP: Duration = Duration::from_millis(500);
 const BACK_PEN_GUARD: Duration = Duration::from_millis(500);
 /// Second Back within this window leaves the canvas for the gallery on tablets.
 const BACK_CONFIRM: Duration = Duration::from_secs(2);
+const READING: &str = "Reading the picture...";
+const TOO_MANY_LAYERS: &str = "There is no room for more layers";
 
 pub struct EngineConfig {
     pub interface: Interface,
@@ -115,6 +119,8 @@ enum Message {
     VideoProgress(f32),
     /// With what would have stopped it.
     VideoDone(PathBuf, Result<(), String>, Arc<AtomicBool>),
+    /// With what would have stopped it.
+    PictureLoaded(Result<Loaded, String>, Arc<AtomicBool>),
     Shutdown,
 }
 
@@ -223,8 +229,8 @@ enum Part {
 struct Timelapse {
     recorder: Recorder,
     size: (u32, u32),
-    /// A picture that is not here yet.
-    pending: Option<PendingPixels>,
+    /// A picture that is not here yet, and its size.
+    pending: Option<(PendingPixels, (u32, u32))>,
     /// The canvas revision that was seen last.
     seen: u64,
     /// Since the last picture.
@@ -254,16 +260,18 @@ impl Timelapse {
 
     fn collect(&mut self, renderer: &Renderer, wait: bool) {
         self.pending = match self.pending.take() {
-            Some(pending) if wait => {
-                self.recorder.picture(pending.wait(&renderer.gpu));
+            Some((pending, size)) if wait => {
+                self.recorder.picture(pending.wait(&renderer.gpu), size);
                 None
             }
-            Some(pending) => match pending.try_take(&renderer.gpu) {
+            Some((pending, size)) => match pending.try_take(&renderer.gpu) {
                 Ok(pixels) => {
-                    pixels.into_iter().for_each(|p| self.recorder.picture(p));
+                    pixels
+                        .into_iter()
+                        .for_each(|p| self.recorder.picture(p, size));
                     None
                 }
-                Err(pending) => Some(pending),
+                Err(pending) => Some((pending, size)),
             },
             None => None,
         };
@@ -284,7 +292,8 @@ impl Timelapse {
         };
         if due {
             self.changes = 0;
-            self.pending = Some(renderer.picture(self.size, true));
+            let size = Film::fit(self.size, renderer.canvas.size());
+            self.pending = Some((renderer.picture(size, true), size));
             if all {
                 self.collect(renderer, true);
             }
@@ -352,10 +361,14 @@ struct Engine {
     shelf_keeper: Option<ShelfKeeper>,
     /// Waiting for the user to choose a picture.
     tip_for: Option<(BrushId, Part)>,
+    /// A picture that is about to get a layer.
+    adding: Option<Adding>,
     /// To try brushes on in the brush maker.
     pad: Pad,
     /// Where the platform was told that something can be typed.
     typing: Option<[f32; 4]>,
+    /// The pictures in the layers panel have to wait for the end of a stroke.
+    pictures_wait: bool,
     /// The canvas revision in the session file.
     session_revision: u64,
     last_autosave: Instant,
@@ -422,8 +435,10 @@ impl Engine {
             video_length: Length::default(),
             shelf_keeper: None,
             tip_for: None,
+            adding: None,
             pad: Pad::default(),
             typing: None,
+            pictures_wait: false,
             session_revision: 0,
             last_autosave: Instant::now(),
             after_save: None,
@@ -477,6 +492,11 @@ impl Engine {
         self.stats.pause();
         if self.predicting && self.active.is_some() {
             // The pen stopped: take back what it was expected to draw.
+            self.dirty = true;
+            return Ok(());
+        }
+        if self.pictures_wait && self.active.is_some() && !self.is_layer_busy() {
+            // Nothing else may ask for another frame.
             self.dirty = true;
             return Ok(());
         }
@@ -579,8 +599,10 @@ impl Engine {
                     self.video_done(path, result);
                 }
             }
+            Message::PictureLoaded(result, stop) => self.picture_loaded(result, &stop),
             Message::Shutdown => {
                 self.stop_video();
+                self.adding.take().into_iter().for_each(Adding::finish);
                 self.destroy_surface();
                 self.finish_saving();
                 self.running = false;
@@ -629,7 +651,12 @@ impl Engine {
         let action = matches!(event, InputEvent::Action(_) | InputEvent::Key(_));
         let covered = self.app.in_gallery || self.app.in_maker;
         if !taken && (action || !covered) && !self.is_too_early(&event) {
+            let crop = self.app.crop().copied();
             self.dirty |= self.app.handle(event);
+            // Its size is shown.
+            if self.app.crop().copied() != crop {
+                self.ui.invalidate();
+            }
         }
         self.dirty |= self.app.ui_shown() && self.ui.needs_run();
     }
@@ -751,6 +778,7 @@ impl Engine {
         let refresh = Duration::from_secs_f64(1.0 / self.stats.refresh_hz());
         let moving = self.app.is_drawing() && self.last_input.elapsed() < refresh * 2;
         self.predicting = moving;
+        self.place_picture();
         self.run_ui();
         self.update_pad();
         let since = self.last_hold.replace(started).unwrap_or(started);
@@ -768,6 +796,7 @@ impl Engine {
                 self.file_request(request);
             }
         }
+        self.update_layer_pictures();
         self.draw(&frame);
         if let Some(renderer) = &self.renderer {
             renderer.gpu.queue.present(frame);
@@ -785,6 +814,7 @@ impl Engine {
         self.record();
         // Something in the interface is moving.
         self.dirty |= self.app.ui_shown() && self.ui.needs_run();
+        self.dirty |= self.can_place_picture();
         if self.saver.is_busy() && !self.app.is_drawing() {
             self.pump_saver();
         }
@@ -850,20 +880,63 @@ impl Engine {
                 }
                 CanvasOp::Place => canvas.end_move(gpu, true),
                 CanvasOp::PutBack => canvas.end_move(gpu, false),
+                CanvasOp::FrameSelection => {
+                    self.app.frame(canvas.selection().map(|s| s.bounds()));
+                }
+                CanvasOp::Crop { origin, size } => {
+                    warning = reshaped(canvas.crop(gpu, origin, size), canvas).or(warning);
+                }
+                CanvasOp::Resize(size) => {
+                    warning = reshaped(canvas.resize(gpu, size), canvas).or(warning);
+                }
+                CanvasOp::Adjust => {
+                    let ready = canvas.begin_adjust(gpu).map_err(|e| match e {
+                        AdjustError::Empty if canvas.selection().is_some() => {
+                            "There is no paint to adjust where you selected"
+                        }
+                        AdjustError::Empty => "There is no paint to adjust on this layer",
+                        AdjustError::PoolFull => {
+                            "Not enough graphics memory to adjust this. Merge or delete layers first"
+                        }
+                    });
+                    self.app.adjust_ready(ready);
+                }
+                CanvasOp::EndAdjust(adjustment) => {
+                    if let Some(adjustment) = adjustment {
+                        canvas.set_adjust(adjustment, false);
+                    }
+                    canvas.end_adjust(gpu, adjustment.is_some());
+                }
                 op => warning = use_selection(gpu, canvas, op).err().or(warning),
             }
             // Before the next one puts it down.
             if let Some(change) = self.app.change() {
                 canvas.set_move(change);
             }
+            if let Some(adjusting) = self.app.adjusting() {
+                canvas.set_adjust(adjusting.adjustment, false);
+            }
+        }
+        // Undo can do that as well.
+        if let Some(change) = canvas.take_reshaped() {
+            self.app.reshaped(canvas.size(), change);
         }
         if let Some(change) = self.app.change() {
             canvas.set_move(change);
         }
+        if let Some(adjusting) = self.app.adjusting() {
+            // Without the button, nobody can let go of it.
+            let original = adjusting.original && self.app.ui_shown();
+            canvas.set_adjust(adjusting.adjustment, original);
+        }
         canvas.flush_move(gpu);
-        if self.app.moving().is_some() && !canvas.is_moving() {
+        if (self.app.moving().is_some() && !canvas.is_moving())
+            || (self.app.adjusting().is_some() && !canvas.is_adjusting())
+        {
             // Saving, for example, puts it down.
             self.app.put_down();
+            self.ui.invalidate();
+            self.dirty = true;
         }
         if !self.app.is_liquifying() {
             canvas.end_warp();
@@ -878,6 +951,25 @@ impl Engine {
             warning = Some("Out of graphics memory. Merge or delete layers to go on");
         }
         warning.into_iter().for_each(|text| self.warn(text));
+    }
+
+    /// Show in the layers panel what is painted on each. Not during strokes, which would make
+    /// them slower and the pictures out of date at once, and not while colours are adjusted,
+    /// as only what is in view has them.
+    fn update_layer_pictures(&mut self) {
+        let wanted = self.app.ui_shown() && self.ui.layer_pictures.are_wanted();
+        let busy = self.is_layer_busy();
+        self.pictures_wait = wanted && busy;
+        if let Some(renderer) = &mut self.renderer
+            && self.app.ui_shown()
+            && !busy
+        {
+            self.dirty |= self.ui.update_layer_pictures(renderer);
+        }
+    }
+
+    fn is_layer_busy(&self) -> bool {
+        self.app.is_drawing() || self.app.adjusting().is_some()
     }
 
     /// Tell the user something that should not be missed, even if the interface is hidden.
@@ -917,6 +1009,7 @@ impl Engine {
         );
         let info = UiInfo {
             layers: renderer.canvas.layers(),
+            // Putting back what is being moved counts too.
             undo_steps: memory.undo_steps,
             redo_steps: memory.redo_steps,
             document: &self.document.name(),
@@ -1034,6 +1127,7 @@ impl Engine {
     fn file_request(&mut self, request: FileRequest) {
         // What is being moved belongs to the document where it is now.
         self.app.place();
+        self.app.leave_crop();
         self.update_canvas(Duration::ZERO);
         self.after_save = None;
         let name = self.document.name();
@@ -1147,6 +1241,11 @@ impl Engine {
                 }
                 Err(e) => self.warn(e),
             },
+            FileRequest::AddPicture => {
+                if self.has_room_for_layer() {
+                    (self.config.on_request)(ShellRequest::ChoosePicture);
+                }
+            }
         }
         self.dirty = true;
     }
@@ -1186,7 +1285,19 @@ impl Engine {
                     let extension = path.extension();
                     extension.is_some_and(|e| e == document_io::EXTENSION)
                 };
-                let (artworks, others): (Vec<_>, Vec<_>) = paths.into_iter().partition(is_artwork);
+                let (artworks, mut others): (Vec<_>, Vec<_>) =
+                    paths.into_iter().partition(is_artwork);
+                if artworks.is_empty() && self.canvas_shown() {
+                    let pictures: Vec<_> =
+                        others.extract_if(.., |p| photo::is_picture(p)).collect();
+                    let more = pictures.len() > 1;
+                    if let Some(path) = pictures.into_iter().next() {
+                        self.add_picture(path);
+                    }
+                    if more && self.adding.is_some() {
+                        self.ui.notify("Pictures can only be added one at a time");
+                    }
+                }
                 if let Some(path) = artworks.into_iter().next() {
                     self.file_request(FileRequest::Leave(Leave::Open(path)));
                 }
@@ -1197,16 +1308,22 @@ impl Engine {
             }
             FileCommand::ExportBrush(path) => self.export_brush(path),
             FileCommand::SetTip(path) => self.set_tip(&path),
+            FileCommand::AddPicture(path) => self.add_picture(path),
             FileCommand::Quit => self.file_request(FileRequest::Leave(Leave::Quit)),
             FileCommand::Back => {
+                let resting = self
+                    .last_pen_at
+                    .is_some_and(|t| t.elapsed() < BACK_PEN_GUARD);
                 if !self.ui.go_back() {
-                    if self.app.in_gallery || self.gallery.is_none() {
+                    if self.app.crop().is_some() {
+                        if !resting || self.config.interface == Interface::Desktop {
+                            self.app.leave_crop();
+                            self.ui.invalidate();
+                        }
+                    } else if self.app.in_gallery || self.gallery.is_none() {
                         (self.config.on_request)(ShellRequest::Quit);
                     } else if self.config.interface == Interface::Tablet {
-                        if self
-                            .last_pen_at
-                            .is_some_and(|t| t.elapsed() < BACK_PEN_GUARD)
-                        {
+                        if resting {
                             return;
                         }
                         if self.back_asked.is_some_and(|t| t.elapsed() < BACK_CONFIRM) {
@@ -1266,7 +1383,7 @@ impl Engine {
         self.app.record_timelapse
             && self.bench.is_none()
             && !self.app.is_drawing()
-            && self.app.moving().is_none()
+            && !self.app.is_undecided()
     }
 
     /// The timelapse up to what can be seen now.
@@ -1287,7 +1404,7 @@ impl Engine {
         };
         let size = renderer.canvas.size();
         let film = path.and_then(|path| match document_io::read_timelapse(path) {
-            Ok(bytes) => Film::read(&bytes?, size),
+            Ok(bytes) => Film::read(&bytes?),
             Err(e) => {
                 log::error!("could not read the timelapse: {e}");
                 None
@@ -1503,6 +1620,114 @@ impl Engine {
         }
     }
 
+    /// Whether the canvas is in front, for something to be put on it.
+    fn canvas_shown(&self) -> bool {
+        self.renderer.is_some() && !self.app.in_gallery && !self.app.in_maker
+    }
+
+    /// Says so if not.
+    fn has_room_for_layer(&mut self) -> bool {
+        let layers = self.renderer.as_ref().map(|r| r.canvas.layers().layers());
+        let has_room = layers.is_none_or(|layers| layers.len() < LayerStack::MAX_LAYERS);
+        if !has_room {
+            self.warn(TOO_MANY_LAYERS);
+        }
+        has_room
+    }
+
+    /// Start reading a picture. It gets its layer in [`place_picture`](Self::place_picture).
+    fn add_picture(&mut self, path: PathBuf) {
+        if !self.canvas_shown() {
+            // On Android the app may have ended while the picture was chosen.
+            self.warn("Open an artwork first, then add the picture to it");
+            return;
+        }
+        if !self.has_room_for_layer() {
+            return;
+        }
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let sender = self.sender.clone();
+        let done = move |result, stop| drop(sender.send(Message::PictureLoaded(result, stop)));
+        match Adding::start(renderer.gpu.clone(), path, done) {
+            Ok(adding) => {
+                self.adding = Some(adding);
+                self.ui.notify_long(READING);
+            }
+            Err(e) => self.warn(format!("Could not add the picture: {e}")),
+        }
+    }
+
+    fn picture_loaded(&mut self, result: Result<Loaded, String>, stop: &Arc<AtomicBool>) {
+        // Those that were given up are of no interest any more.
+        let Some(adding) = self.adding.as_mut().filter(|a| a.is(stop)) else {
+            return;
+        };
+        if self.ui.notice_text() == Some(READING) {
+            self.ui.clear_notice();
+        }
+        match result {
+            Ok(picture) => {
+                adding.loaded = Some(picture);
+                self.dirty |= self.active.is_some();
+            }
+            Err(e) => {
+                let text = format!("Could not add {}: {e}", adding.file);
+                self.adding = None;
+                self.warn(text);
+            }
+        }
+    }
+
+    /// It was meant for the canvas that was shown so far.
+    fn give_up_picture(&mut self) {
+        if self.adding.take().is_some() && self.ui.notice_text() == Some(READING) {
+            self.ui.clear_notice();
+        }
+    }
+
+    /// Not in the middle of a stroke, or behind something else.
+    fn can_place_picture(&self) -> bool {
+        let loaded = self.adding.as_ref().is_some_and(|a| a.loaded.is_some());
+        loaded && !self.app.is_drawing() && self.canvas_shown() && !self.ui.has_window()
+    }
+
+    /// Put a picture that is loaded on a new layer, and let the user move it.
+    fn place_picture(&mut self) {
+        if !self.can_place_picture() {
+            return;
+        }
+        // What was being moved stays where it is.
+        self.app.place();
+        self.update_canvas(Duration::ZERO);
+        let adding = self.adding.take();
+        let (Some(renderer), Some(adding)) = (&mut self.renderer, adding) else {
+            return;
+        };
+        let Some((picture, reduced)) = &adding.loaded else {
+            return;
+        };
+        let (width, height) = picture.size();
+        let canvas = &mut renderer.canvas;
+        let size = Vec2::new(width as f32, height as f32);
+        let start = Placement::fitted(size, *reduced, canvas.size());
+        let added = canvas.begin_picture(&renderer.gpu, picture, &adding.name, start.change());
+        match added {
+            Ok(()) => self.app.place_picture(start),
+            Err(PictureError::TooManyLayers) => self.warn(TOO_MANY_LAYERS),
+            Err(PictureError::OutOfMemory) => {
+                // Says the same, but not what it was for.
+                renderer.canvas.take_ran_out();
+                self.warn(
+                    "Not enough graphics memory for this picture. Merge or delete layers first",
+                );
+            }
+        }
+        self.ui.invalidate();
+        self.dirty = true;
+    }
+
     /// From what is selected, or from everything.
     fn tip_from_canvas(&mut self) -> Result<TipImage, String> {
         let renderer = self.renderer.as_mut().ok_or("There is no canvas yet")?;
@@ -1598,7 +1823,9 @@ impl Engine {
     }
 
     fn canvas_replaced(&mut self) {
-        if let Some(renderer) = &self.renderer {
+        self.give_up_picture();
+        if let Some(renderer) = &mut self.renderer {
+            self.ui.forget_layer_pictures(renderer);
             self.app.set_canvas(renderer.canvas.size());
             self.app.layer_visible = renderer.canvas.layers().active().visible;
             self.app.has_selection = renderer.canvas.selection().is_some();
@@ -1777,6 +2004,7 @@ impl Engine {
             return;
         };
         gallery.scan();
+        self.give_up_picture();
         self.app.release_pointers();
         self.app.in_gallery = true;
         self.ui.invalidate();
@@ -1898,8 +2126,8 @@ impl Engine {
         } else {
             self.needs_session()
         };
-        // Saving would put down what is being moved.
-        (due && !self.app.is_drawing() && self.app.moving().is_none()).then(|| {
+        // Saving would put down what is being moved, and keep colours that are not decided yet.
+        (due && !self.app.is_drawing() && !self.app.is_undecided()).then(|| {
             let pause = self.last_input + AUTOSAVE_PAUSE;
             pause.max(self.last_autosave + AUTOSAVE_INTERVAL)
         })
@@ -2081,17 +2309,16 @@ fn change_layers(
     canvas: &mut GpuCanvas,
     op: LayerOp,
 ) -> Result<(), &'static str> {
-    const TOO_MANY: &str = "There is no room for more layers";
     let active = canvas.layers().active().id;
     match op {
         LayerOp::Select(id) => {
             canvas.select_layer(gpu, id);
         }
         LayerOp::Add => {
-            canvas.add_layer(gpu).ok_or(TOO_MANY)?;
+            canvas.add_layer(gpu).ok_or(TOO_MANY_LAYERS)?;
         }
         LayerOp::Duplicate => {
-            canvas.duplicate_layer(gpu, active).ok_or(TOO_MANY)?;
+            canvas.duplicate_layer(gpu, active).ok_or(TOO_MANY_LAYERS)?;
         }
         LayerOp::Remove => {
             canvas.remove_layer(gpu, active);
@@ -2120,6 +2347,15 @@ fn change_layers(
         }
     }
     Ok(())
+}
+
+/// What to say if cropping or resizing did not work.
+fn reshaped(result: Result<(), PoolFull>, canvas: &mut GpuCanvas) -> Option<&'static str> {
+    result.err().map(|_| {
+        // Says the same, but not what it was for.
+        canvas.take_ran_out();
+        "Not enough graphics memory for this size. Merge or delete layers first"
+    })
 }
 
 /// Everything about selections, and filling.
@@ -2610,6 +2846,253 @@ mod tests {
         assert!(e.paint() > 40_000, "the background is filled");
     }
 
+    impl Engine {
+        fn add(&mut self, path: &Path) {
+            self.file_command(FileCommand::AddPicture(path.into()));
+            self.wait_for_picture();
+        }
+
+        /// What the loop does until the picture is on the canvas, or refused.
+        fn wait_for_picture(&mut self) {
+            while self.adding.as_ref().is_some_and(|a| a.loaded.is_none()) {
+                let wait = Duration::from_secs(20);
+                let message = self.receiver.recv_timeout(wait).expect("it never comes");
+                self.handle(message).unwrap();
+            }
+            self.place_picture();
+            self.update_canvas(Duration::ZERO);
+        }
+
+        fn layer_names(&self) -> Vec<String> {
+            let layers = self.renderer.as_ref().unwrap().canvas.layers().layers();
+            layers.iter().map(|l| l.name.clone()).collect()
+        }
+
+        fn undo_steps(&self) -> usize {
+            let canvas = &self.renderer.as_ref().unwrap().canvas;
+            canvas.memory_use().undo_steps
+        }
+    }
+
+    fn blue_picture(folder: &Folder, name: &str, width: u32, height: u32) -> PathBuf {
+        let path = folder.0.join(name);
+        let rgba = [0, 0, 255, 255].repeat((width * height) as usize);
+        let picture = Picture {
+            width,
+            height,
+            rgba,
+        };
+        document_io::save_png(&picture, &path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_picture_becomes_a_layer_or_leaves_no_trace() {
+        let folder = folder("photo");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        e.save_everything();
+        let (line, paint, steps) = (e.pixels(), e.paint(), e.undo_steps());
+        let path = blue_picture(&folder, "My cat.png", 400, 400);
+        let film = |e: &mut Engine| e.whole_film().recv().unwrap().len();
+        let recorded = film(&mut e);
+
+        e.add(&path);
+        assert!(e.app.moving().is_some() && e.app.mode() == ToolMode::Move);
+        assert_eq!(e.layer_names(), ["Layer 1", "My cat"]);
+        assert!(e.autosave_due().is_none() && !e.can_record());
+        e.drag(&[(150.0, 100.0), (150.0, 90.0), (120.0, 100.0)]);
+        e.act(Action::Abandon);
+        assert!(e.app.moving().is_none());
+        assert_eq!(e.layer_names(), ["Layer 1"]);
+        assert_eq!((e.pixels(), e.undo_steps()), (line.clone(), steps));
+        assert!(!e.is_unsaved(), "nothing happened");
+        // Undo does the same as long as it is in the air, and hidden layers are hidden again.
+        let hide = |e: &mut Engine, visible| {
+            let layers = e.renderer.as_ref().unwrap().canvas.layers();
+            let mut layer = layers.active().clone();
+            layer.visible = visible;
+            e.app.layer(LayerOp::Update(layer));
+            e.app.layer(LayerOp::Commit);
+            e.update_canvas(Duration::ZERO);
+        };
+        hide(&mut e, false);
+        e.add(&path);
+        assert!(e.app.layer_visible);
+        e.act(Action::Undo);
+        assert!(!e.app.layer_visible);
+        assert_eq!(e.layer_names(), ["Layer 1"]);
+        hide(&mut e, true);
+
+        let steps = e.undo_steps();
+        e.add(&path);
+        e.act(Action::Confirm);
+        assert_eq!(e.undo_steps(), steps + 1);
+        assert_eq!(e.app.mode(), ToolMode::Paint);
+        assert!(e.is_unsaved() && e.can_record());
+        assert!(film(&mut e) > recorded);
+        // As high as the canvas, in the middle.
+        let pixels = e.pixels();
+        let at = |x: usize, y: usize| pixels[(y * 300 + x) * 4];
+        assert_eq!(
+            [at(49, 0), at(50, 0), at(249, 199), at(250, 199)],
+            [255, 0, 0, 255]
+        );
+        e.act(Action::Undo);
+        assert_eq!((e.pixels(), e.undo_steps()), (line, steps));
+        assert_eq!(e.paint(), paint);
+        e.act(Action::Redo);
+        assert_eq!(e.pixels(), pixels);
+    }
+
+    #[test]
+    fn whatever_ends_a_move_puts_the_picture_down() {
+        let folder = folder("photo-ends");
+        let mut e = engine(&folder, true);
+        let path = blue_picture(&folder, "a.png", 50, 50);
+        let ends: [fn(&mut Engine); 6] = [
+            |e| e.ask(FileRequest::ShowGallery),
+            |e| e.handle(Message::Pause).unwrap(),
+            |e| assert_eq!(e.destroy_surface(), 0),
+            |e| e.act(Action::UseTool(ToolMode::Fill)),
+            |e| e.app.layer(LayerOp::Add),
+            |e| e.save(Target::Copy(e.config.gallery.clone().unwrap().join("b"))),
+        ];
+        for end in ends {
+            e.new_canvas();
+            e.add(&path);
+            assert!(e.app.moving().is_some());
+            end(&mut e);
+            e.update_canvas(Duration::ZERO);
+            assert!(e.app.moving().is_none() && e.app.mode() != ToolMode::Move);
+            assert_eq!(e.paint(), 2500);
+            assert_eq!(e.layer_names()[1], "a");
+            e.finish_jobs();
+        }
+        // The first one was saved with it.
+        let first = e.gallery.as_ref().unwrap();
+        let first = first.artworks.iter().find(|a| a.name == "Untitled");
+        let first = first.unwrap().path.clone();
+        e.ask(FileRequest::Leave(Leave::Open(first)));
+        assert_eq!((e.paint(), e.layer_names().len()), (2500, 2));
+    }
+
+    #[test]
+    fn layers_can_be_changed_while_a_picture_is_in_the_air() {
+        let folder = folder("photo-layers");
+        let mut e = engine(&folder, true);
+        let path = blue_picture(&folder, "a.png", 50, 50);
+        e.new_canvas();
+        e.draw_line();
+        let (before, steps) = (e.pixels(), e.undo_steps());
+        // Each is a step of its own, after the one of the picture.
+        let changes = [
+            LayerOp::Remove,
+            LayerOp::Duplicate,
+            LayerOp::MergeDown,
+            LayerOp::MoveTo(0),
+            LayerOp::Flip { vertical: false },
+        ];
+        for change in changes {
+            e.add(&path);
+            e.app.layer(change.clone());
+            e.update_canvas(Duration::ZERO);
+            assert!(e.app.moving().is_none(), "{change:?}");
+            assert_eq!(e.undo_steps(), steps + 2, "{change:?}");
+            e.act(Action::Undo);
+            assert_eq!(e.layer_names(), ["Layer 1", "a"], "{change:?}");
+            assert_eq!(e.paint(), 2500 + before_outside(&before), "{change:?}");
+            e.act(Action::Undo);
+            assert_eq!((e.pixels(), e.undo_steps()), (before.clone(), steps));
+        }
+        // Taking the picture back does not take the way forward.
+        e.act(Action::Undo);
+        e.add(&path);
+        e.act(Action::Abandon);
+        e.act(Action::Redo);
+        assert_eq!(e.pixels(), before);
+    }
+
+    /// Paint that a small picture in the middle does not cover.
+    fn before_outside(pixels: &[u8]) -> usize {
+        let painted = pixels
+            .chunks(4)
+            .enumerate()
+            .filter(|(_, p)| p[..3] != [255; 3]);
+        let outside =
+            |i: usize| !((125..175).contains(&(i % 300)) && (75..125).contains(&(i / 300)));
+        painted.filter(|(i, _)| outside(*i)).count()
+    }
+
+    #[test]
+    fn pictures_only_land_on_a_canvas_that_can_be_seen() {
+        let folder = folder("photo-drop");
+        let mut e = engine(&folder, true);
+        let path = blue_picture(&folder, "a.png", 50, 50);
+        let brushes = e.app.shelf.brushes().len();
+        // In the gallery, it is a tip as before.
+        e.file_command(FileCommand::Dropped(vec![path.clone()]));
+        assert!(e.adding.is_none());
+        e.file_command(FileCommand::AddPicture(path.clone()));
+        assert!(e.adding.is_none());
+
+        let count = e.app.shelf.brushes().len();
+        assert!(count >= brushes);
+        e.new_canvas();
+        e.file_command(FileCommand::Dropped(vec![path.clone(), path.clone()]));
+        e.wait_for_picture();
+        assert_eq!(e.app.shelf.brushes().len(), count);
+        assert_eq!(e.layer_names(), ["Layer 1", "a"]);
+        e.act(Action::Confirm);
+
+        // It waits for the end of a stroke, and for the brush maker.
+        e.file_command(FileCommand::AddPicture(path.clone()));
+        e.app.in_maker = true;
+        e.wait_for_picture();
+        assert!(e.app.moving().is_none() && e.adding.is_some());
+        assert_eq!(e.ui.notice_text(), None, "it is read");
+        e.app.in_maker = false;
+        assert!(e.can_place_picture());
+        e.wait_for_picture();
+        assert!(e.app.moving().is_some());
+        e.act(Action::Abandon);
+
+        // Another artwork does not get it.
+        e.file_command(FileCommand::AddPicture(path.clone()));
+        assert_eq!(e.ui.notice_text(), Some(READING));
+        e.new_canvas();
+        assert!(e.adding.is_none() && e.ui.notice_text() != Some(READING));
+        while let Ok(message) = e.receiver.recv_timeout(Duration::from_millis(500)) {
+            e.handle(message).unwrap();
+        }
+        e.wait_for_picture();
+        assert_eq!(e.layer_names(), ["Layer 1"]);
+
+        // Nothing changes if it cannot be read, or if there is no room.
+        let bad = folder.0.join("bad.jpg");
+        for content in [
+            &b"\xff\xd8\xff\xe0 no"[..],
+            b"hello",
+            b"\0\0\0\x18ftypheic\0\0\0\0",
+        ] {
+            std::fs::write(&bad, content).unwrap();
+            e.add(&bad);
+            assert!(e.app.moving().is_none() && !e.is_unsaved());
+            let notice = e.ui.notice_text().unwrap();
+            assert!(notice.starts_with("Could not add bad.jpg: "), "{notice}");
+        }
+        e.add(&folder.0.join("gone.png"));
+        assert!(e.adding.is_none());
+        while e.layer_names().len() < LayerStack::MAX_LAYERS {
+            e.app.layer(LayerOp::Add);
+            e.update_canvas(Duration::ZERO);
+        }
+        e.add(&path);
+        assert_eq!(e.ui.notice_text(), Some(TOO_MANY_LAYERS));
+        assert!(e.app.moving().is_none());
+    }
+
     #[test]
     fn nothing_is_overwritten_while_saving() {
         let folder = folder("hurry");
@@ -3064,6 +3547,323 @@ mod tests {
         assert!(grown, "{before} {sizes:?}");
     }
 
+    #[test]
+    fn adjusted_colours_are_kept_whichever_way_it_ends() {
+        use crate::ToolMode;
+        let folder = folder("adjust");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.act(Action::UseTool(ToolMode::Adjust));
+        assert_eq!(e.app.mode(), ToolMode::Paint);
+        assert!(e.app.take_notice().is_some(), "there is no paint yet");
+        e.app.set_rgb([1.0, 0.0, 0.0]);
+        e.draw_line();
+        // Does not touch the canvas, unlike looking at its pixels.
+        let is_adjusting = |e: &Engine| {
+            let canvas = &e.renderer.as_ref().unwrap().canvas;
+            assert_eq!(canvas.is_adjusting(), e.app.adjusting().is_some());
+            canvas.is_adjusting()
+        };
+        let steps = |e: &Engine| e.renderer.as_ref().unwrap().canvas.memory_use().undo_steps;
+        let start = |e: &mut Engine| {
+            e.act(Action::UseTool(ToolMode::Adjust));
+            assert!(is_adjusting(e) && e.dirty && e.ui.needs_run());
+            e.app.adjusting_mut().unwrap().adjustment.hue = 120.0;
+            e.dirty = false;
+            e.update_canvas(Duration::ZERO);
+            assert!(is_adjusting(e) && !e.dirty, "no frames without a reason");
+        };
+        let red = e.pixels();
+        let before = steps(&e);
+
+        // Nothing is recorded or saved until it is decided.
+        e.ask(FileRequest::Save);
+        let recorded = film(&mut e).len();
+        start(&mut e);
+        assert!(!e.can_record() && e.autosave_due().is_none() && !e.is_unsaved());
+        e.record();
+        e.app.adjusting_mut().unwrap().original = true;
+        e.act(Action::Confirm);
+        assert!(!is_adjusting(&e) && e.can_record() && e.is_unsaved());
+        assert!(e.autosave_due().is_some());
+        assert_eq!(steps(&e), before + 1);
+        let green = e.pixels();
+        assert_ne!(green, red);
+        assert_eq!(film(&mut e).len(), recorded + 1);
+        e.act(Action::Undo);
+        assert_eq!(e.pixels(), red);
+
+        for action in [Action::Abandon, Action::Undo] {
+            start(&mut e);
+            e.act(action);
+            assert!(!is_adjusting(&e));
+            assert_eq!((e.pixels() == red, steps(&e)), (true, before));
+        }
+        // Keeping no change is no step either, and leaves redo alone.
+        e.act(Action::UseTool(ToolMode::Adjust));
+        e.act(Action::Confirm);
+        assert_eq!(steps(&e), before);
+        e.act(Action::Redo);
+        assert_eq!(e.pixels(), green);
+        e.act(Action::Undo);
+        // Redo while adjusting keeps the colours, and then there is nothing to redo.
+        start(&mut e);
+        e.act(Action::Redo);
+        assert!(!is_adjusting(&e));
+        assert_eq!((e.pixels() == green, steps(&e)), (true, before + 1));
+        e.act(Action::Undo);
+
+        // In the same moment: started, and something else.
+        e.app.act(Action::UseTool(ToolMode::Adjust));
+        e.app.act(Action::UseTool(ToolMode::Move));
+        e.update_canvas(Duration::ZERO);
+        assert!(!is_adjusting(&e) && e.app.moving().is_some());
+        e.act(Action::Abandon);
+        for op in [LayerOp::Add, LayerOp::Flip { vertical: false }] {
+            start(&mut e);
+            e.app.layer(op);
+            e.update_canvas(Duration::ZERO);
+            assert!(!is_adjusting(&e));
+            assert_eq!(steps(&e), before + 2);
+            e.act(Action::Undo);
+            assert_eq!(e.pixels(), green);
+            e.act(Action::Undo);
+            assert_eq!(e.pixels(), red);
+        }
+        // The app goes out of sight.
+        start(&mut e);
+        e.handle(Message::Pause).unwrap();
+        assert!(!is_adjusting(&e) && !e.is_unsaved());
+        assert_eq!(e.pixels(), green);
+        e.act(Action::Undo);
+        // Leaving keeps it too.
+        start(&mut e);
+        e.ask(FileRequest::ShowGallery);
+        assert!(!is_adjusting(&e));
+        let path = e.document.path.clone().unwrap();
+        e.finish_saving();
+        drop(e);
+        let mut e = engine(&folder, true);
+        e.ask(FileRequest::Leave(Leave::Open(path)));
+        assert_eq!(e.pixels(), green);
+    }
+
+    /// Runs frames until nothing asks for another one. Returns how many.
+    fn layer_frames(e: &mut Engine) -> usize {
+        for count in 0..100 {
+            if !e.dirty && !e.ui.needs_run() {
+                return count;
+            }
+            e.dirty = false;
+            let canvas = &e.renderer.as_ref().unwrap().canvas;
+            let info = UiInfo {
+                layers: canvas.layers(),
+                undo_steps: 0,
+                redo_steps: 0,
+                document: "",
+                unsaved: false,
+                stats: None,
+                gallery: None,
+            };
+            e.ui.run(&mut e.app, &info, 1.0).textures.clear();
+            e.update_canvas(Duration::ZERO);
+            e.update_layer_pictures();
+        }
+        panic!("the layers panel never comes to rest");
+    }
+
+    fn layer_picture(e: &Engine) -> Option<Vec<u8>> {
+        let renderer = e.renderer.as_ref().unwrap();
+        let active = renderer.canvas.layers().active().id;
+        Some(renderer.preview_pixels(active)?.1)
+    }
+
+    #[test]
+    fn layer_pictures_follow_the_canvas_and_then_rest() {
+        let folder = folder("layer-pictures");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.app.set_viewport(Vec2::new(900.0, 700.0), 1.0);
+        (e.app.view.zoom, e.app.view.pan) = (1.0, Vec2::ZERO);
+        e.drag(&[(50.0, 50.0), (100.0, 100.0)]);
+        layer_frames(&mut e);
+        assert_eq!(layer_picture(&e), None, "nobody looks at it");
+
+        e.ui.open = Some(crate::ui::Panel::Layers);
+        e.ui.invalidate();
+        assert!(layer_frames(&mut e) < 10);
+        let first = layer_picture(&e).expect("the panel is open");
+        let revision = e.renderer.as_ref().unwrap().canvas.revision();
+
+        // Only once the stroke is over, but then without anything else happening.
+        e.app.handle(mouse(Phase::Down, 200.0, 50.0));
+        e.app.handle(mouse(Phase::Move, 250.0, 150.0));
+        e.dirty = true;
+        layer_frames(&mut e);
+        assert!(layer_picture(&e).as_ref() == Some(&first));
+        assert!(e.pictures_wait);
+        e.app.handle(mouse(Phase::Up, 250.0, 150.0));
+        e.dirty = true;
+        assert!(layer_frames(&mut e) < 10);
+        let second = layer_picture(&e).unwrap();
+        assert!(second != first && !e.pictures_wait);
+        let canvas = &e.renderer.as_ref().unwrap().canvas;
+        assert_eq!(canvas.revision(), revision + 1);
+        assert_eq!(canvas.memory_use().undo_steps, 2);
+
+        e.app.act(Action::Undo);
+        e.dirty = true;
+        layer_frames(&mut e);
+        assert!(layer_picture(&e) == Some(first));
+
+        // Another document, whose layer has the same id.
+        e.new_canvas();
+        assert_eq!(e.renderer.as_ref().unwrap().previews().count(), 0);
+        assert!(layer_frames(&mut e) < 10);
+        assert_eq!(layer_picture(&e), None);
+    }
+
+    /// Everything that is undecided for a while, one after the other and in each other's way.
+    #[test]
+    fn new_tools_get_along() {
+        let folder = folder("get-along");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.app.set_viewport(Vec2::new(900.0, 700.0), 1.0);
+        e.app.set_rgb([1.0, 0.0, 0.0]);
+        e.draw_line();
+        e.ui.open = Some(crate::ui::Panel::Layers);
+        e.ui.invalidate();
+        layer_frames(&mut e);
+        let steps = |e: &Engine| e.renderer.as_ref().unwrap().canvas.memory_use().undo_steps;
+        let size = |e: &Engine| e.renderer.as_ref().unwrap().canvas.size();
+        let (line, count, whole) = (e.pixels(), steps(&e), size(&e));
+        let first = layer_picture(&e).unwrap();
+
+        // No picture of colours that are not decided, but one as soon as they are.
+        e.act(Action::UseTool(ToolMode::Adjust));
+        e.app.adjusting_mut().unwrap().adjustment.hue = 120.0;
+        e.update_canvas(Duration::ZERO);
+        e.dirty = true;
+        e.ui.invalidate();
+        layer_frames(&mut e);
+        assert!(layer_picture(&e).as_ref() == Some(&first) && e.pictures_wait);
+        // Cropping keeps the colours, and undo takes back one thing at a time.
+        e.act(Action::UseTool(ToolMode::Crop));
+        assert!(e.app.adjusting().is_none() && e.app.crop().is_some());
+        assert_eq!(steps(&e), count + 1);
+        let green = e.pixels();
+        assert_ne!(green, line);
+        e.app
+            .crop_mut()
+            .unwrap()
+            .set_frame([glam::IVec2::new(-20, 10), glam::IVec2::new(200, 150)]);
+        e.act(Action::Confirm);
+        assert_eq!(size(&e), CanvasSize::new(220, 140));
+        assert_eq!((e.app.canvas, steps(&e)), (size(&e), count + 2));
+        e.dirty = true;
+        layer_frames(&mut e);
+        assert!(layer_picture(&e).unwrap() != first && !e.pictures_wait);
+
+        // A picture that arrives while the frame of the next crop is there.
+        e.act(Action::UseTool(ToolMode::Crop));
+        e.add(&blue_picture(&folder, "blue.png", 40, 30));
+        assert!(e.app.crop().is_none() && e.app.moving().is_some());
+        assert_eq!(e.app.mode(), ToolMode::Move);
+        // Adjusting puts it down first, and is about the picture.
+        e.act(Action::UseTool(ToolMode::Adjust));
+        assert!(e.app.moving().is_none() && e.app.adjusting().is_some());
+        e.app.adjusting_mut().unwrap().adjustment.hue = 60.0;
+        // And one that arrives while adjusting keeps the colours.
+        e.add(&blue_picture(&folder, "blue.png", 40, 30));
+        assert!(e.app.adjusting().is_none() && e.app.moving().is_some());
+        e.app.resize(CanvasSize::new(440, 280));
+        e.update_canvas(Duration::ZERO);
+        assert!(e.app.moving().is_none());
+        assert_eq!(
+            e.renderer.as_ref().unwrap().canvas.layers().layers().len(),
+            3
+        );
+        assert_eq!(
+            (size(&e), steps(&e)),
+            (CanvasSize::new(440, 280), count + 6)
+        );
+        let last = e.pixels();
+
+        for _ in 0..5 {
+            e.act(Action::Undo);
+        }
+        assert_eq!((size(&e), e.pixels() == green), (whole, true));
+        e.act(Action::Undo);
+        assert_eq!((e.app.canvas, e.pixels() == line), (whole, true));
+        for _ in 0..6 {
+            e.act(Action::Redo);
+        }
+        assert_eq!(
+            (size(&e), e.pixels() == last),
+            (CanvasSize::new(440, 280), true)
+        );
+        e.dirty = true;
+        assert!(layer_frames(&mut e) < 10);
+        // It is all in the file.
+        e.ask(FileRequest::ShowGallery);
+        let path = e.document.path.clone().unwrap();
+        e.finish_saving();
+        drop(e);
+        let mut e = engine(&folder, true);
+        e.ask(FileRequest::Leave(Leave::Open(path)));
+        assert_eq!(
+            (size(&e), e.pixels() == last),
+            (CanvasSize::new(440, 280), true)
+        );
+    }
+
+    /// A picture that is ready while a window is open, or while something else is chosen.
+    #[test]
+    fn pictures_wait_for_open_windows() {
+        let folder = folder("photo-windows");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        let path = blue_picture(&folder, "a.png", 50, 50);
+        // Otherwise the new size would put it down before anyone saw it.
+        e.app.asks_for_size = true;
+        e.ui.invalidate();
+        layer_frames(&mut e);
+        e.add(&path);
+        assert!(e.app.moving().is_none() && e.adding.is_some());
+        assert!(!e.can_place_picture(), "no frames without a reason");
+        assert!(e.ui.go_back());
+        e.app.resize(CanvasSize::new(600, 400));
+        assert!(e.can_place_picture());
+        e.wait_for_picture();
+        assert!(e.app.moving().is_some() && e.size() == CanvasSize::new(600, 400));
+        e.act(Action::Abandon);
+        // Saving a video would do the same, and Escape would throw it away.
+        e.file_request(FileRequest::ShowTimelapse);
+        e.add(&path);
+        e.file_request(FileRequest::SaveVideo(Length::All));
+        assert!(e.app.moving().is_none() && e.adding.is_some());
+        assert!(e.ui.go_back());
+        e.wait_for_picture();
+        assert!(e.app.moving().is_some());
+    }
+
+    #[test]
+    fn tools_chosen_in_the_same_moment_work() {
+        let folder = folder("same-moment");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        e.app.act(Action::UseTool(ToolMode::Move));
+        e.app.act(Action::UseTool(ToolMode::Adjust));
+        e.update_canvas(Duration::ZERO);
+        let canvas = &e.renderer.as_ref().unwrap().canvas;
+        assert!(canvas.is_adjusting() && !canvas.is_moving());
+        assert!(e.app.adjusting().is_some() && e.app.moving().is_none());
+        assert_eq!(e.app.mode(), ToolMode::Adjust);
+    }
+
     fn mouse(phase: Phase, x: f32, y: f32) -> InputEvent {
         InputEvent::Pointer(InputSample {
             pointer_id: 1,
@@ -3076,5 +3876,177 @@ mod tests {
             azimuth: 0.0,
             timestamp: Duration::ZERO,
         })
+    }
+
+    impl Engine {
+        fn size(&self) -> CanvasSize {
+            self.renderer.as_ref().unwrap().canvas.size()
+        }
+
+        /// Crop with the mouse, by dragging the lower right corner to a place on the canvas.
+        fn crop_to(&mut self, x: f32, y: f32) {
+            self.act(Action::UseTool(ToolMode::Crop));
+            let size = Vec2::new(self.app.canvas.width as f32, self.app.canvas.height as f32);
+            let places = [size, Vec2::new(x, y)];
+            let points = places
+                .map(|p| self.app.view.to_screen(p))
+                .map(|p| (p.x, p.y));
+            self.drag(&points);
+        }
+
+        fn wait_for_film(&mut self) {
+            self.record();
+            while self.timelapse.is_waiting() || self.timelapse.recorder.is_busy() {
+                self.record();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_cropped_canvas_is_saved_opened_and_recorded() {
+        let folder = folder("crop");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.app.set_viewport(Vec2::new(900.0, 700.0), 1.0);
+        e.wait_for_film();
+        let line = |e: &mut Engine, y: f32| {
+            let points = [(10.0, y), (90.0, y)].map(|(x, y)| {
+                let p = e.app.view.to_screen(Vec2::new(x, y));
+                (p.x, p.y)
+            });
+            e.drag(&points);
+        };
+        line(&mut e, 50.0);
+        e.wait_for_film();
+        let (before, all) = (e.pixels(), e.size());
+
+        // Nothing happens to it until it is done.
+        e.crop_to(120.0, 80.0);
+        assert!(e.app.crop().unwrap().is_changed());
+        assert_eq!((e.size(), e.pixels() == before), (all, true));
+        e.act(Action::Abandon);
+        e.crop_to(120.0, 80.0);
+        e.act(Action::Confirm);
+        let small = CanvasSize::new(120, 80);
+        assert_eq!((e.size(), e.app.canvas), (small, small));
+        assert!(e.app.crop().is_none() && e.is_unsaved());
+        let cut = e.pixels();
+        for (cut, before) in cut.chunks(120 * 4).zip(before.chunks(300 * 4)) {
+            assert!(cut == &before[..120 * 4]);
+        }
+        e.wait_for_film();
+
+        // Undo changes the size as well, and can be on its way at the same time.
+        e.act(Action::Undo);
+        assert_eq!((e.app.canvas, e.pixels() == before), (all, true));
+        e.app.act(Action::Redo);
+        e.app.act(Action::Undo);
+        e.act(Action::Redo);
+        assert_eq!((e.app.canvas, e.pixels() == cut), (small, true));
+        e.app.set_rgb([1.0, 0.0, 0.0]);
+        line(&mut e, 20.0);
+        let red = e.pixels();
+        e.app.resize(CanvasSize::new(240, 160));
+        e.update_canvas(Duration::ZERO);
+        let large = e.pixels();
+        assert_eq!(large.len(), red.len() * 4);
+        assert!(!e.app.has_selection);
+        e.wait_for_film();
+        let steps = film(&mut e).len();
+        // The empty canvas, the line, the crop, and all since then.
+        assert_eq!(steps, 4);
+        e.ask(FileRequest::ShowGallery);
+        let artwork = &e.gallery.as_ref().unwrap().artworks[0];
+        assert_eq!(artwork.size, CanvasSize::new(240, 160));
+        let path = artwork.path.clone();
+        drop(e);
+
+        let mut e = engine(&folder, true);
+        e.ask(FileRequest::Leave(Leave::Open(path.clone())));
+        assert_eq!(e.app.canvas, CanvasSize::new(240, 160));
+        assert!(e.pixels() == large);
+        let old = film(&mut e);
+        // It began with 300 x 200, and goes on in that.
+        assert_eq!((old.len(), old.size()), (steps, (300, 200)));
+        e.draw_line();
+        let film = film(&mut e);
+        assert_eq!((film.len(), film.size()), (steps + 1, (300, 200)));
+        let mut shown = 0;
+        film.play(steps + 1, |_, rgb| {
+            assert_eq!(rgb.len(), 300 * 200 * 3);
+            shown += 1;
+            true
+        });
+        assert_eq!(shown, steps + 1);
+    }
+
+    #[test]
+    fn a_file_on_its_way_keeps_the_size_it_had() {
+        let folder = folder("crop-saving");
+        let file = folder.0.join("copy.icreate");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.draw_line();
+        let before = e.pixels();
+        e.file_command(FileCommand::SaveAs(file.clone()));
+        assert!(e.saver.is_busy());
+        e.app.resize(CanvasSize::new(100, 900));
+        e.update_canvas(Duration::ZERO);
+        assert_eq!(e.app.canvas, CanvasSize::new(100, 900));
+        assert!(e.saver.is_busy());
+        e.finish_jobs();
+        assert!(e.is_unsaved());
+        // And one that is saved automatically has the new one.
+        e.act(Action::UseTool(ToolMode::Crop));
+        e.autosave();
+        e.finish_jobs();
+        assert!(e.app.crop().is_some(), "nobody asked for that");
+        let kept = e.document.path.clone().unwrap();
+        e.ask(FileRequest::Leave(Leave::Open(file)));
+        assert_eq!(e.app.canvas, CanvasSize::new(300, 200));
+        assert!(e.app.crop().is_none());
+        assert!(e.pixels() == before);
+        e.ask(FileRequest::Leave(Leave::Open(kept)));
+        assert_eq!(e.app.canvas, CanvasSize::new(100, 900));
+    }
+
+    #[test]
+    fn going_back_leaves_the_crop_first() {
+        let folder = folder("crop-back");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.act(Action::Selection(SelectionOp::All));
+        e.crop_to(100.0, 100.0);
+        e.file_command(FileCommand::Back);
+        assert!(e.app.crop().is_none() && !e.app.in_gallery);
+        // Being away for a moment is no reason to lose it.
+        e.crop_to(100.0, 100.0);
+        let crop = e.app.crop().copied();
+        e.handle(Message::Pause).unwrap();
+        assert_eq!(e.app.crop().copied(), crop);
+        e.ask(FileRequest::ShowGallery);
+        assert!(e.app.crop().is_none() && e.app.in_gallery);
+        assert_eq!(e.size(), CanvasSize::new(300, 200));
+    }
+
+    #[test]
+    fn sizes_without_memory_are_refused_kindly() {
+        let folder = folder("crop-memory");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.app.selection(SelectionOp::All);
+        e.update_canvas(Duration::ZERO);
+        e.app.selection(SelectionOp::Fill);
+        e.update_canvas(Duration::ZERO);
+        let before = e.pixels();
+        // Far more tiles than there are.
+        e.app.resize(CanvasSize::new(8000, 8000));
+        e.update_canvas(Duration::ZERO);
+        assert_eq!(e.app.canvas, CanvasSize::new(300, 200));
+        assert!(e.pixels() == before && e.app.has_selection);
+        let renderer = e.renderer.as_mut().unwrap();
+        assert!(!renderer.canvas.take_ran_out(), "there was a message");
+        assert!(e.ui.notice().unwrap().contains("this size"));
     }
 }

@@ -1,7 +1,8 @@
 use crate::canvas::Look;
+use crate::layer_previews::{LayerPreviews, PreviewProgress};
 use crate::ui_layer::UiLayer;
 use crate::{GpuCanvas, GpuContext, TileBudget, UiFrame};
-use core_engine::{CanvasSize, ViewTransform};
+use core_engine::{CanvasSize, LayerId, ViewTransform};
 use glam::Vec2;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use wgpu::*;
@@ -27,6 +28,7 @@ pub struct Renderer {
     /// Only shown together with the interface.
     pub inset: Option<Inset>,
     ui: UiLayer,
+    previews: LayerPreviews,
 }
 
 impl Renderer {
@@ -35,12 +37,39 @@ impl Renderer {
             canvas: GpuCanvas::new(&gpu, size, budget),
             inset: None,
             ui: UiLayer::new(&gpu.device),
+            previews: LayerPreviews::default(),
             gpu,
         }
     }
 
     pub fn update_ui(&mut self, size: (u32, u32), frame: UiFrame) {
         self.ui.update(&self.gpu, size, frame);
+    }
+
+    /// Bring small pictures of the paint on `layers` up to date, a few at a time and the first
+    /// ones first. Neither changes the document nor ends anything that is in progress.
+    pub fn update_previews(&mut self, size: (u32, u32), layers: &[LayerId]) -> PreviewProgress {
+        let (egui, canvas) = (&mut self.ui.egui, &mut self.canvas);
+        self.previews.update(&self.gpu, egui, canvas, size, layers)
+    }
+
+    /// What the interface can show them as. Layers without paint have none.
+    pub fn previews(&self) -> impl Iterator<Item = (LayerId, egui::TextureId)> + '_ {
+        self.previews.textures()
+    }
+
+    /// Free their memory.
+    pub fn forget_previews(&mut self) {
+        self.previews.clear(&mut self.ui.egui);
+    }
+
+    /// The width of a preview and its premultiplied RGBA8, waiting for the GPU. For tests.
+    pub fn preview_pixels(&self, layer: LayerId) -> Option<(u32, Vec<u8>)> {
+        let texture = self.previews.texture(layer)?;
+        Some((
+            texture.width(),
+            read_back(&self.gpu, texture).wait(&self.gpu),
+        ))
     }
 
     /// Record and submit one frame.
@@ -148,40 +177,44 @@ impl Renderer {
         });
         let target = texture.create_view(&Default::default());
         self.render(&target, format, size, view, show_ui);
+        read_back(&self.gpu, &texture)
+    }
+}
 
-        let row = size.0 * 4;
-        let padded = row.next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.gpu.device.create_buffer(&BufferDescriptor {
-            label: Some("readback"),
-            size: padded as u64 * size.1 as u64,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: None,
-                },
+/// Start reading a texture with 4 bytes per pixel.
+fn read_back(gpu: &GpuContext, texture: &Texture) -> PendingPixels {
+    let row = texture.width() * 4;
+    let padded = row.next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = gpu.device.create_buffer(&BufferDescriptor {
+        label: Some("readback"),
+        size: padded as u64 * texture.height() as u64,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: None,
             },
-            extent,
-        );
-        self.gpu.queue.submit([encoder.finish()]);
-        let (sender, mapped) = channel();
-        buffer.slice(..).map_async(MapMode::Read, move |result| {
-            // Nobody may be waiting any more.
-            let _ = sender.send(result.is_ok());
-        });
-        PendingPixels {
-            buffer,
-            row,
-            padded,
-            mapped,
-        }
+        },
+        texture.size(),
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let (sender, mapped) = channel();
+    buffer.slice(..).map_async(MapMode::Read, move |result| {
+        // Nobody may be waiting any more.
+        let _ = sender.send(result.is_ok());
+    });
+    PendingPixels {
+        buffer,
+        row,
+        padded,
+        mapped,
     }
 }
 

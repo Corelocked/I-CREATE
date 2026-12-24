@@ -1,20 +1,24 @@
+mod reshape;
+
 use crate::GpuContext;
-use crate::compositor::Compositor;
-use crate::history::{Before, History, mapped_tiles, read_out};
+use crate::adjust::{AdjustError, AdjustPass};
+use crate::compositor::{Compositor, MAX_CACHED};
+use crate::history::{BATCH, Before, History, mapped_tiles, read_out};
 use crate::layer_tiles::LayerTiles;
 use crate::marks::{Mark, MarkPass};
 use crate::masks::Masks;
+use crate::picture::LoadedPicture;
 use crate::smear::SmearPass;
 use crate::snapshot::Snapshot;
 use crate::stroke::StrokePass;
 use crate::tile_pool::{MIP_LEVELS, PoolFull, TILE_BYTES, TilePool, TileSlot};
 use crate::tips::Tips;
-use crate::transform::{LiftError, TransformPass, flip_sources};
+use crate::transform::{LiftError, TransformPass, flip_sources, painted_bounds};
 use crate::warp::WarpPass;
 use brush_engine::{Dab, Paint, Smear, Warp};
 use bytemuck::{Pod, Zeroable};
 use core_engine::{
-    CanvasSize, Coverage, LayerId, LayerStack, Selection, TILE_SIZE, TileCoord, TileId,
+    Adjustment, CanvasSize, Coverage, LayerId, LayerStack, Selection, TILE_SIZE, TileCoord, TileId,
     ViewTransform, flood,
 };
 use glam::{Affine2, Vec2};
@@ -62,6 +66,13 @@ pub struct MemoryUse {
     pub undo_ram_bytes: usize,
 }
 
+/// Why a picture cannot be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureError {
+    TooManyLayers,
+    OutOfMemory,
+}
+
 /// What the canvas is drawn for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Look {
@@ -82,6 +93,8 @@ pub struct GpuCanvas {
     tiles: LayerTiles,
     compositor: Compositor,
     revision: u64,
+    /// Where things went since anyone asked, if the size changed.
+    reshaped: Option<Affine2>,
     /// The tiles in view when the last frame was drawn.
     visible: Vec<TileCoord>,
     stroke: StrokePass,
@@ -95,6 +108,9 @@ pub struct GpuCanvas {
     outline_width: f32,
     masks: Masks,
     transform: TransformPass,
+    adjust: AdjustPass,
+    /// The layers before the picture that is being placed got one.
+    before_picture: Option<LayerStack>,
     marks: MarkPass,
     pub(crate) look: Look,
     history: History,
@@ -170,14 +186,7 @@ impl GpuCanvas {
                 resource: view_buffer.as_entire_binding(),
             }],
         });
-        let (cols, rows) = size.tile_counts();
-        let instances = device.create_buffer(&BufferDescriptor {
-            label: Some("tile quads"),
-            // One quad per tile, plus the paper.
-            size: (cols as u64 * rows as u64 + 1) * size_of::<QuadInstance>() as u64,
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let instances = reshape::create_instances(device, size);
         let tips = Tips::new(gpu);
         let pool = TilePool::new(device, budget.gpu_tiles);
         Self {
@@ -192,6 +201,8 @@ impl GpuCanvas {
             outline_width: 1.5,
             masks: Masks::new(gpu),
             transform: TransformPass::new(gpu),
+            adjust: AdjustPass::new(gpu),
+            before_picture: None,
             marks: MarkPass::new(device),
             look: Look::Screen,
             history: History::new(budget.undo_gpu_tiles, budget.undo_ram_bytes),
@@ -200,6 +211,7 @@ impl GpuCanvas {
             tiles: LayerTiles::default(),
             compositor: Compositor::new(gpu),
             revision: 0,
+            reshaped: None,
             visible: Vec::new(),
             view_buffer,
             view_layout,
@@ -253,10 +265,11 @@ impl GpuCanvas {
         }
     }
 
-    /// End a stroke, or put down what is being moved.
+    /// End a stroke, put down what is being moved, or keep adjusted colours.
     fn finish(&mut self, gpu: &GpuContext) {
         self.end_stroke(gpu);
         self.end_move(gpu, true);
+        self.end_adjust(gpu, true);
     }
 
     /// Finish whatever is in progress, so that a new undo step can start.
@@ -403,6 +416,16 @@ impl GpuCanvas {
     /// Changes whenever the document does.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Changes whenever the paint on this layer does, also while a stroke is going on.
+    pub(crate) fn layer_version(&self, layer: LayerId) -> u64 {
+        self.tiles.version(layer)
+    }
+
+    /// The paint itself, to look at without ending what is in progress.
+    pub(crate) fn pixels(&mut self) -> (&mut TilePool, &mut LayerTiles) {
+        (&mut self.pool, &mut self.tiles)
     }
 
     /// Hold on to the current state, to read it back while drawing goes on. Ends any stroke or
@@ -852,6 +875,54 @@ impl GpuCanvas {
         )
     }
 
+    /// Put a picture on a new layer above the active one. Until [`end_move`](Self::end_move) it
+    /// can be moved like paint that was picked up, and keeps all of its pixels. `change` is where
+    /// it is at first, counted from the corner of the canvas. Nothing changes on errors.
+    pub fn begin_picture(
+        &mut self,
+        gpu: &GpuContext,
+        picture: &LoadedPicture,
+        name: &str,
+        change: Affine2,
+    ) -> Result<(), PictureError> {
+        self.settle(gpu);
+        // Holds on to memory that may be needed now.
+        self.end_warp();
+        let before = self.layers.clone();
+        let id = self.layers.add().ok_or(PictureError::TooManyLayers)?;
+        self.layers.get_mut(id).expect("just added").name = name.into();
+        self.transform.hold(id, picture, change);
+        let needed = self.transform.new_tiles_needed(self.size);
+        self.make_room(needed);
+        while self.pool.available() < needed {
+            if !self.history.evict(gpu, &mut self.pool) {
+                self.transform
+                    .finish(false, &mut self.pool, &mut self.tiles);
+                self.layers = before;
+                return Err(PictureError::OutOfMemory);
+            }
+        }
+        self.before_picture = Some(before);
+        Ok(())
+    }
+
+    /// Whatever is selected stays selected: it did not touch the picture.
+    fn end_picture(&mut self, gpu: &GpuContext, keep: bool, before: LayerStack) {
+        if keep {
+            self.flush_move(gpu);
+        }
+        // Better none of it than a part.
+        let failed = self.transform.is_incomplete();
+        let keep = keep && !failed;
+        let replaced = self.transform.finish(keep, &mut self.pool, &mut self.tiles);
+        if keep {
+            self.record(replaced, Some(before));
+        } else {
+            self.layers = before;
+            self.pool.ran_out |= failed;
+        }
+    }
+
     pub fn is_moving(&self) -> bool {
         self.transform.is_moving()
     }
@@ -863,6 +934,7 @@ impl GpuCanvas {
 
     /// Bring the canvas up to date with the move. Call once per frame.
     pub fn flush_move(&mut self, gpu: &GpuContext) {
+        self.make_room(self.transform.new_tiles_needed(self.size));
         self.transform.show(
             gpu,
             self.size,
@@ -878,6 +950,9 @@ impl GpuCanvas {
     pub fn end_move(&mut self, gpu: &GpuContext, keep: bool) {
         if !self.is_moving() {
             return;
+        }
+        if let Some(before) = self.before_picture.take() {
+            return self.end_picture(gpu, keep, before);
         }
         if keep {
             self.flush_move(gpu);
@@ -895,10 +970,64 @@ impl GpuCanvas {
         }
     }
 
+    /// Get ready to change the colours of the active layer, as far as it is selected. It stays
+    /// as it is until [`set_adjust`](Self::set_adjust).
+    pub fn begin_adjust(&mut self, gpu: &GpuContext) -> Result<(), AdjustError> {
+        self.settle(gpu);
+        // Holds on to memory that may be needed now.
+        self.end_warp();
+        let layer = self.layers.active().id;
+        let selection = self.selection.clone();
+        let region = selection.as_deref();
+        let mut sources: Vec<_> = self
+            .layer_tiles(layer)
+            .into_iter()
+            .filter(|(tile, _)| region.is_none_or(|r| r.coverage(tile.coord).is_some()))
+            .map(|(tile, slot)| (tile.coord, slot))
+            .collect();
+        sources.sort_unstable_by_key(|(coord, _)| *coord);
+        // Bit by bit, as the first few usually have some.
+        let painted = |part| painted_bounds(gpu, self.size, &self.pool, part, region).is_some();
+        if !sources.chunks(BATCH).any(painted) {
+            return Err(AdjustError::Empty);
+        }
+        // Looking at all of the canvas has to stay possible until it is decided.
+        let unseen = self
+            .compositor
+            .tiles_missing(gpu, &self.layers, &self.tiles, self.size);
+        while self.pool.available() < sources.len() + unseen {
+            if !self.history.evict(gpu, &mut self.pool) {
+                return Err(AdjustError::PoolFull);
+            }
+        }
+        let (masks, pool) = (&mut self.masks, &mut self.pool);
+        self.adjust
+            .begin(gpu, layer, selection.as_ref(), sources, masks, pool);
+        Ok(())
+    }
+
+    pub fn is_adjusting(&self) -> bool {
+        self.adjust.is_active()
+    }
+
+    /// How to change the colours, counted from what they were at first. With `original`, those
+    /// are shown for now.
+    pub fn set_adjust(&mut self, adjustment: Adjustment, original: bool) {
+        self.adjust.set(adjustment, original);
+    }
+
+    /// Keep the new colours, or go back to the old ones.
+    pub fn end_adjust(&mut self, gpu: &GpuContext, keep: bool) {
+        let (pool, tiles) = (&mut self.pool, &mut self.tiles);
+        let replaced = self.adjust.finish(gpu, keep, pool, tiles);
+        if !replaced.is_empty() {
+            self.record(replaced, None);
+        }
+    }
+
     /// Mirror the whole canvas left to right, or upside down.
     pub fn flip(&mut self, gpu: &GpuContext, vertical: bool) -> Result<(), PoolFull> {
         self.settle(gpu);
-        self.end_warp();
         self.flip_tiles(gpu, vertical)?;
         self.record_step(
             Vec::new(),
@@ -911,6 +1040,7 @@ impl GpuCanvas {
     }
 
     fn flip_tiles(&mut self, gpu: &GpuContext, vertical: bool) -> Result<(), PoolFull> {
+        self.end_warp();
         let ids: Vec<_> = self.layers.layers().iter().map(|l| l.id).collect();
         let plans: Vec<_> = ids
             .into_iter()
@@ -982,12 +1112,17 @@ impl GpuCanvas {
         {
             return false;
         }
+        let reshaped = self.history.next_reshaped(false);
+        if reshaped.is_some() {
+            self.compositor.release_hidden(&[], &mut self.pool);
+        }
         self.make_room(self.history.tiles_needed(false));
         let (pool, tiles, layers) = (&mut self.pool, &mut self.tiles, &mut self.layers);
         let selection = &mut self.selection;
         let done = self.history.undo(gpu, pool, tiles, layers, selection);
         if done {
             self.warp.stepped(gpu, false, &mut self.pool);
+            self.follow(gpu, reshaped, false);
         }
         self.revision += done as u64;
         done
@@ -1000,12 +1135,17 @@ impl GpuCanvas {
         {
             return false;
         }
+        let reshaped = self.history.next_reshaped(true);
+        if reshaped.is_some() {
+            self.compositor.release_hidden(&[], &mut self.pool);
+        }
         self.make_room(self.history.tiles_needed(true));
         let (pool, tiles, layers) = (&mut self.pool, &mut self.tiles, &mut self.layers);
         let selection = &mut self.selection;
         let done = self.history.redo(gpu, pool, tiles, layers, selection);
         if done {
             self.warp.stepped(gpu, true, &mut self.pool);
+            self.follow(gpu, reshaped, true);
         }
         self.revision += done as u64;
         done
@@ -1109,6 +1249,8 @@ impl GpuCanvas {
 
         self.visible.clear();
         self.visible.extend(view.visible_tiles(self.size, viewport));
+        self.adjust.show(gpu, &mut self.tiles, &self.visible);
+        // Adjusting changes all that is in view, and for too many tiles nothing can be reused.
         self.compositor.update(
             gpu,
             encoder,
@@ -1116,7 +1258,8 @@ impl GpuCanvas {
             self.stroke.is_active()
                 || self.smear.is_active()
                 || self.warp.is_active()
-                || self.transform.is_moving(),
+                || self.transform.is_moving()
+                || (self.adjust.is_active() && self.visible.len() <= MAX_CACHED),
             &mut self.tiles,
             &mut self.pool,
             &mut self.history,

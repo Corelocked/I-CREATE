@@ -1,9 +1,12 @@
 //! Shared application layer: app state, navigation, interface, and the render thread that both
 //! platforms drive through [`EngineHandle`].
 
+mod adding;
+mod adjust_view;
 mod app;
 mod brush_preview;
 mod brush_view;
+mod crop;
 mod demo;
 mod engine;
 mod files;
@@ -13,9 +16,12 @@ mod gallery;
 mod gallery_view;
 mod icons;
 mod import;
+mod layer_pictures;
 mod maker;
 mod new_canvas;
 mod pad;
+mod photo;
+mod resize_view;
 mod shelf;
 mod stats;
 mod symmetry;
@@ -29,10 +35,12 @@ pub use brush_io::EXTENSION as BRUSHES_EXTENSION;
 pub use core_engine::CanvasSize;
 pub use document_io::EXTENSION as DOCUMENT_EXTENSION;
 
+pub use adjust_view::Adjusting;
 pub use app::{
     Action, App, CanvasOp, EditKey, FingerPaint, InputEvent, KeyPress, LayerOp, PenStatus,
 };
 pub use brush_preview::BrushPreviews;
+pub use crop::{Crop, CropShape};
 pub use demo::fill_test_layers;
 pub use engine::{BenchReport, BenchScene, EngineConfig, EngineHandle, InputSender, SurfaceInfo};
 pub use files::{FileCommand, FileRequest, Leave, ShellRequest};

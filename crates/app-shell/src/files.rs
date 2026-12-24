@@ -60,6 +60,8 @@ pub enum FileRequest {
     TipFromCanvas,
     /// A picture as its paper.
     ChoosePaper,
+    /// A picture as a new layer.
+    AddPicture,
 }
 
 /// Ways to put the current document away.
@@ -84,6 +86,8 @@ pub enum ShellRequest {
     ShowFile(PathBuf),
     ChooseFileToExportBrush(String),
     ChooseTip,
+    /// Any that the platform can turn into a PNG, JPEG or WebP.
+    ChoosePicture,
     /// A finished file in the [`outbox`](crate::EngineConfig::outbox). Whoever gets this lets
     /// the user choose what happens to it.
     HandOver(PathBuf),
@@ -102,10 +106,12 @@ pub enum FileCommand {
     SaveVideo(PathBuf),
     Import(Vec<PathBuf>),
     ImportCodes(Vec<PathBuf>),
-    /// Let go over the window. Pictures and brushes are imported, artworks opened.
+    /// Let go over the window. Artworks are opened, pictures get a layer of the canvas if that
+    /// is shown, and everything else is imported.
     Dropped(Vec<PathBuf>),
     ExportBrush(PathBuf),
     SetTip(PathBuf),
+    AddPicture(PathBuf),
     /// The user wants to end the program. Only needed if it does not save automatically.
     Quit,
     /// The system's button or gesture for going back.

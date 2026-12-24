@@ -1,5 +1,5 @@
 use crate::{CanvasSize, TILE_SIZE, TileCoord};
-use glam::Vec2;
+use glam::{IVec2, Vec2};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -249,6 +249,53 @@ impl Selection {
         .expect("it was not empty before")
     }
 
+    /// Cut or moved together with the canvas, whose new corner is at `origin` on the old one.
+    /// `None` if nothing is left.
+    pub fn cropped(&self, origin: IVec2, size: CanvasSize) -> Option<Self> {
+        let mut old = vec![0u8; self.size.width as usize];
+        // What stays, on the old canvas.
+        let left = origin.x.max(0);
+        let right = (origin.x + size.width as i32).min(self.size.width as i32);
+        Self::from_rows(size, |y, row| {
+            let y = y as i32 + origin.y;
+            if left < right && (0..self.size.height as i32).contains(&y) {
+                self.read_row(y as usize, &mut old);
+                let kept = &old[left as usize..right as usize];
+                row[(left - origin.x) as usize..][..kept.len()].copy_from_slice(kept);
+            }
+        })
+    }
+
+    /// The smallest box around it, as its first pixel and the one after its last.
+    pub fn bounds(&self) -> [IVec2; 2] {
+        let end = IVec2::new(self.size.width as i32, self.size.height as i32);
+        let (mut min, mut max) = (end, IVec2::ZERO);
+        for (coord, coverage) in self.tiles() {
+            let origin = IVec2::from(coord.origin().map(|v| v as i32));
+            let mut add = |from: IVec2, to: IVec2| {
+                min = min.min(origin + from);
+                max = max.max((origin + to).min(end));
+            };
+            match coverage {
+                Coverage::Full => add(IVec2::ZERO, IVec2::splat(TILE as i32)),
+                Coverage::Part(pixels) => {
+                    for (y, row) in pixels.chunks(TILE).enumerate() {
+                        let first = row.iter().position(|v| *v > 0);
+                        let last = row.iter().rposition(|v| *v > 0);
+                        if let (Some(first), Some(last)) = (first, last) {
+                            let y = y as i32;
+                            add(
+                                IVec2::new(first as i32, y),
+                                IVec2::new(last as i32 + 1, y + 1),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        [min, max]
+    }
+
     fn read_row(&self, y: usize, row: &mut [u8]) {
         for (x, part) in row.chunks_mut(TILE).enumerate() {
             let coord = TileCoord {
@@ -481,6 +528,24 @@ mod tests {
         let low = boxed(5.0, 10.0, 50.0, 60.0);
         assert_eq!(low.flipped(true), boxed(5.0, 240.0, 50.0, 290.0));
         assert_eq!(low.flipped(true).flipped(true), low);
+    }
+
+    #[test]
+    fn it_is_cropped_with_the_canvas() {
+        let a = boxed(100.0, 50.0, 400.0, 250.0);
+        assert_eq!(a.bounds(), [IVec2::new(100, 50), IVec2::new(400, 250)]);
+        assert_eq!(
+            Selection::all(SIZE).bounds(),
+            [IVec2::ZERO, IVec2::new(600, 300)]
+        );
+        // Smaller on the left, larger at the bottom.
+        let size = CanvasSize::new(333, 700);
+        let cut = a.cropped(IVec2::new(150, -7), size).unwrap();
+        assert_eq!(cut.size(), size);
+        assert_eq!(cut.bounds(), [IVec2::new(0, 57), IVec2::new(250, 257)]);
+        assert_eq!((cut.at(249, 256), cut.at(250, 256)), (255, 0));
+        assert_eq!(a.cropped(IVec2::new(400, 0), size), None);
+        assert_eq!(a.cropped(IVec2::new(-900, 0), size), None);
     }
 
     #[test]

@@ -1,12 +1,14 @@
+use crate::adjust_view::Adjusting;
+use crate::crop::CropGrip;
 use crate::tools::{Grip, ring, shape_dabs, striped};
-use crate::{FileRequest, Placement, SelectionOp, Shelf, Symmetry, ToolMode};
+use crate::{Crop, FileRequest, Placement, SelectionOp, Shelf, Symmetry, ToolMode};
 use brush_engine::{Brush, Dab, Paint, Smear, Stroke, StrokePoint, Warp, WarpKind, predict};
 use brush_io::BrushId;
 use core_engine::{
-    Background, CanvasSize, Combine, Hsv, InputSample, Layer, LayerId, Phase, PointerButton, Tool,
-    ViewTransform,
+    Adjustment, Background, CanvasSize, Combine, Hsv, InputSample, Layer, LayerId, Phase,
+    PointerButton, Tool, ViewTransform,
 };
-use glam::{Affine2, Vec2};
+use glam::{Affine2, IVec2, Vec2};
 use gpu_renderer::Mark;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -28,6 +30,10 @@ const LEAST_SELECTION: f32 = 5.0;
 const OUTLINE: f32 = 1.5;
 /// Colour of the lines that show the symmetry.
 const GUIDE: [f32; 4] = [0.94, 0.45, 0.25, 0.7];
+
+/// Clear space around the canvas while cropping, in points: left, top, right, bottom. All edges
+/// have to be within reach, beside everything that is in front of the canvas.
+const CROP_ROOM: [f32; 4] = [96.0, 96.0, 96.0, 150.0];
 
 #[derive(Clone, Copy, Debug)]
 pub enum InputEvent {
@@ -93,9 +99,9 @@ pub enum Action {
     Selection(SelectionOp),
     /// See the canvas as in a mirror, without changing it.
     MirrorView,
-    /// Put down what is being moved.
+    /// Put down what is being moved, or keep the new colours.
     Confirm,
-    /// Put it back to where it was.
+    /// Put it back to where it was, or keep the old ones.
     Abandon,
 }
 
@@ -146,6 +152,19 @@ pub enum CanvasOp {
     Place,
     /// Put it back to where it was.
     PutBack,
+    /// Pass where the selection is to [`App::frame`].
+    FrameSelection,
+    /// Make the canvas another part of the plane, starting at a pixel of the one there is.
+    Crop {
+        origin: IVec2,
+        size: CanvasSize,
+    },
+    /// Scale all layers.
+    Resize(CanvasSize),
+    /// Get ready to change colours, and tell [`App::adjust_ready`].
+    Adjust,
+    /// Change them for good, or not at all.
+    EndAdjust(Option<Adjustment>),
 }
 
 /// Changes to the layers. Those without an id are about the active one.
@@ -252,6 +271,12 @@ enum Work {
         from: Vec2,
         start: Placement,
     },
+    /// Choosing what to crop.
+    Frame {
+        grip: CropGrip,
+        from: Vec2,
+        start: Crop,
+    },
 }
 
 /// Application state. Owns no GPU or platform resources.
@@ -287,12 +312,20 @@ pub struct App {
     pub placing_center: bool,
     /// The brush maker is in front of the canvas.
     pub in_maker: bool,
+    /// Ask how large the picture should be.
+    pub asks_for_size: bool,
     /// If that is for a new brush, the one that was chosen before.
     chosen_before: Option<BrushId>,
     /// Never `Pick`.
     tool: ToolMode,
     /// Paint that was picked up.
     moving: Option<Placement>,
+    /// What will be left of the canvas, or added to it.
+    crop: Option<Crop>,
+    /// What was seen before choosing that, unless all of it was.
+    view_before_crop: Option<ViewTransform>,
+    /// Colours that are not decided yet.
+    adjusting: Option<Adjusting>,
     color: Hsv,
     /// Newest first.
     recent_colors: Vec<[f32; 3]>,
@@ -340,9 +373,13 @@ impl App {
             lasso_erases: false,
             placing_center: false,
             in_maker: false,
+            asks_for_size: false,
             chosen_before: None,
             tool: ToolMode::Paint,
             moving: None,
+            crop: None,
+            view_before_crop: None,
+            adjusting: None,
             color: Hsv {
                 h: 0.64,
                 s: 0.44,
@@ -405,6 +442,9 @@ impl App {
         } else {
             self.view.pan += (size - self.viewport) * 0.5;
         }
+        if let Some(view) = &mut self.view_before_crop {
+            view.pan += (size - self.viewport) * 0.5;
+        }
         self.viewport = size;
         self.pixels_per_point = pixels_per_point;
     }
@@ -420,7 +460,13 @@ impl App {
     }
 
     fn fitted(&self, viewport: Vec2) -> ViewTransform {
-        let [left, top, right, bottom] = self.fit_inset;
+        let mut inset = self.fit_inset;
+        if self.crop.is_some() {
+            for (inset, room) in inset.iter_mut().zip(CROP_ROOM) {
+                *inset = inset.max(room * self.pixels_per_point);
+            }
+        }
+        let [left, top, right, bottom] = inset;
         let room = (viewport - Vec2::new(left + right, top + bottom)).max(Vec2::ONE);
         let mut view = ViewTransform::fit(self.canvas, room);
         if self.view.mirrored {
@@ -466,11 +512,14 @@ impl App {
     }
 
     pub fn set_mode(&mut self, mode: ToolMode) {
+        if mode != ToolMode::Crop {
+            self.leave_crop();
+        }
         self.picking = mode == ToolMode::Pick;
         if self.picking || self.tool == mode {
             return;
         }
-        if mode == ToolMode::Move && !self.layer_visible {
+        if matches!(mode, ToolMode::Move | ToolMode::Adjust) && !self.layer_visible {
             self.notice = Some("This layer is hidden");
             return;
         }
@@ -478,11 +527,139 @@ impl App {
         self.tool = mode;
         if mode == ToolMode::Move {
             self.ops.push(CanvasOp::Lift);
+        } else if mode == ToolMode::Adjust {
+            self.ops.push(CanvasOp::Adjust);
+        } else if mode == ToolMode::Crop {
+            self.start_crop();
         }
+    }
+
+    /// The answer to [`CanvasOp::Adjust`]: whether there is anything to adjust, or why not.
+    pub fn adjust_ready(&mut self, result: Result<(), &'static str>) {
+        if self.tool != ToolMode::Adjust {
+            // Something else was chosen at the same moment.
+            return;
+        }
+        match result {
+            Ok(()) => self.adjusting = Some(Adjusting::default()),
+            Err(notice) => {
+                self.notice = Some(notice);
+                self.put_down();
+            }
+        }
+    }
+
+    fn start_crop(&mut self) {
+        self.placing_center = false;
+        self.crop = Some(Crop::new(self.canvas));
+        self.view_before_crop = (!self.auto_fit).then_some(self.view);
+        self.act(Action::FitView);
+        self.frame_selection();
+    }
+
+    pub(crate) fn frame_selection(&mut self) {
+        if self.has_selection {
+            self.ops.push(CanvasOp::FrameSelection);
+        }
+    }
+
+    /// Scale the whole picture.
+    pub fn resize(&mut self, size: CanvasSize) {
+        if self.drawing.is_none() {
+            self.place();
+            self.leave_crop();
+            self.ops.push(CanvasOp::Resize(size));
+        }
+    }
+
+    pub fn crop(&self) -> Option<&Crop> {
+        self.crop.as_ref()
+    }
+
+    pub fn crop_mut(&mut self) -> Option<&mut Crop> {
+        self.crop.as_mut()
+    }
+
+    /// The answer to [`CanvasOp::FrameSelection`].
+    pub fn frame(&mut self, bounds: Option<[IVec2; 2]>) {
+        if let (Some(crop), Some(bounds)) = (&mut self.crop, bounds) {
+            crop.set_frame(bounds);
+        }
+    }
+
+    /// Crop the canvas to what was chosen.
+    fn finish_crop(&mut self) {
+        let crop = self.crop.filter(Crop::is_changed);
+        self.leave_crop();
+        if let Some(crop) = crop {
+            let (origin, size) = (crop.origin(), crop.size());
+            self.ops.push(CanvasOp::Crop { origin, size });
+        }
+    }
+
+    /// Go on painting without cropping. Returns false if that is what happens already.
+    pub fn leave_crop(&mut self) -> bool {
+        if self.crop.take().is_none() {
+            return false;
+        }
+        self.drawing
+            .take_if(|d| matches!(d.work, Work::Frame { .. }));
+        self.tool = ToolMode::Paint;
+        if let Some(mut view) = self.view_before_crop.take() {
+            if view.mirrored != self.view.mirrored {
+                view.mirror(self.viewport);
+            }
+            (self.view, self.auto_fit) = (view, false);
+        } else if self.auto_fit {
+            self.view = self.fitted(self.viewport);
+        }
+        true
+    }
+
+    /// The canvas has another size now, for example because of undo. `change` is from where
+    /// something was to where it is.
+    pub(crate) fn reshaped(&mut self, size: CanvasSize, change: Affine2) {
+        self.leave_crop();
+        // Whatever was just begun was meant for another place.
+        self.cancel_stroke();
+        let symmetry = &mut self.symmetry;
+        let untouched = symmetry
+            .center
+            .abs_diff_eq(crate::symmetry::middle(self.canvas), 0.01);
+        symmetry.center = if untouched && !symmetry.is_on() {
+            crate::symmetry::middle(size)
+        } else {
+            change.transform_point2(symmetry.center)
+        };
+        self.canvas = size;
+        self.auto_fit = true;
+        self.view = self.fitted(self.viewport);
+    }
+
+    pub fn adjusting(&self) -> Option<&Adjusting> {
+        self.adjusting.as_ref()
+    }
+
+    pub fn adjusting_mut(&mut self) -> Option<&mut Adjusting> {
+        self.adjusting.as_mut()
+    }
+
+    /// The canvas shows something that may still be taken back.
+    pub(crate) fn is_undecided(&self) -> bool {
+        self.moving.is_some() || self.adjusting.is_some()
+    }
+
+    /// Whether undo has something to give up before it takes back any steps.
+    pub(crate) fn can_abandon(&self) -> bool {
+        self.is_undecided() || self.crop.is_some()
     }
 
     /// The answer to [`CanvasOp::Lift`]: the box around the paint, or why there is none.
     pub fn lifted(&mut self, result: Result<[Vec2; 2], &'static str>) {
+        if self.tool != ToolMode::Move {
+            // Something else was chosen at the same moment.
+            return;
+        }
         match result {
             Ok(bounds) => self.moving = Some(Placement::new(bounds)),
             Err(notice) => {
@@ -492,28 +669,49 @@ impl App {
         }
     }
 
-    /// Finish moving, and go on painting.
+    /// A picture from outside is in the air now, over a layer of its own.
+    pub fn place_picture(&mut self, start: Placement) {
+        self.picking = false;
+        self.placing_center = false;
+        self.leave_crop();
+        self.adjusting = None;
+        self.tool = ToolMode::Move;
+        self.moving = Some(start);
+        // It has to be seen, and so do the buttons for it.
+        self.painted = true;
+        self.show_ui = true;
+    }
+
+    /// Finish moving or adjusting, and go on painting.
     pub fn place(&mut self) {
         if self.tool == ToolMode::Move {
             self.put_down();
             self.ops.push(CanvasOp::Place);
+        } else if self.tool == ToolMode::Adjust {
+            let adjustment = self.adjusting.unwrap_or_default().adjustment;
+            self.put_down();
+            self.ops.push(CanvasOp::EndAdjust(Some(adjustment)));
         }
     }
 
-    /// Take the move back.
+    /// Take the move back, or the new colours.
     pub fn put_back(&mut self) {
         if self.tool == ToolMode::Move {
             self.put_down();
             self.ops.push(CanvasOp::PutBack);
+        } else if self.tool == ToolMode::Adjust {
+            self.put_down();
+            self.ops.push(CanvasOp::EndAdjust(None));
         }
     }
 
-    /// Nothing is being moved any more.
+    /// Nothing is being moved or adjusted any more.
     pub(crate) fn put_down(&mut self) {
         self.drawing
             .take_if(|d| matches!(d.work, Work::Move { .. }));
         self.moving = None;
-        if self.tool == ToolMode::Move {
+        self.adjusting = None;
+        if matches!(self.tool, ToolMode::Move | ToolMode::Adjust) {
             self.tool = ToolMode::Paint;
         }
     }
@@ -571,9 +769,11 @@ impl App {
                 let (a, b) = (Vec2::new(to.x, from.y), Vec2::new(from.x, to.y));
                 striped(&[from, a, to, b, from], width)
             }
-            _ => self.moving.as_ref().map_or_else(Vec::new, |moving| {
-                moving.marks(&self.view, self.pixels_per_point)
-            }),
+            _ => match (&self.moving, &self.crop) {
+                (Some(moving), _) => moving.marks(&self.view, self.pixels_per_point),
+                (_, Some(crop)) => crop.marks(&self.view, self.viewport, self.pixels_per_point),
+                _ => Vec::new(),
+            },
         });
         marks
     }
@@ -606,11 +806,16 @@ impl App {
         self.recent_colors.truncate(RECENT_COLORS);
     }
 
+    pub fn canvas_size(&self) -> CanvasSize {
+        self.canvas
+    }
+
     /// Start over with a different document.
     pub fn set_canvas(&mut self, size: CanvasSize) {
         self.release_pointers();
         self.ops.clear();
         self.put_down();
+        self.leave_crop();
         self.canvas = size;
         self.symmetry.center = crate::symmetry::middle(size);
         self.placing_center = false;
@@ -706,8 +911,15 @@ impl App {
                 true
             }
             InputEvent::Key(press) => {
-                press.action.into_iter().for_each(|action| self.act(action));
-                press.action.is_some()
+                // Not all platforms have shortcuts.
+                let asks = self.crop.is_some() || self.is_undecided();
+                let action = press.action.or(match press.key {
+                    Some(EditKey::Enter) if asks => Some(Action::Confirm),
+                    Some(EditKey::Escape) if asks => Some(Action::Abandon),
+                    _ => None,
+                });
+                action.into_iter().for_each(|action| self.act(action));
+                action.is_some()
             }
             InputEvent::PointerLeft => false,
             InputEvent::HoldPicker(held) => {
@@ -742,8 +954,16 @@ impl App {
             Action::ToggleStats => self.show_stats = !self.show_stats,
             Action::ToggleUi => self.show_ui = !self.show_ui,
             // Undoing under a moving pen would only confuse.
-            Action::Undo if self.drawing.is_none() && self.tool == ToolMode::Move => {
+            Action::Undo
+                if self.drawing.is_none()
+                    && matches!(self.tool, ToolMode::Move | ToolMode::Adjust) =>
+            {
                 self.put_back();
+            }
+            Action::Undo | Action::Redo if self.crop.is_some() => {
+                if self.drawing.is_none() {
+                    self.leave_crop();
+                }
             }
             Action::Undo if self.drawing.is_none() => self.ops.push(CanvasOp::Undo),
             Action::Redo if self.drawing.is_none() => self.ops.push(CanvasOp::Redo),
@@ -766,6 +986,8 @@ impl App {
             Action::UseTool(tool) => self.set_mode(tool),
             Action::Selection(op) => self.selection(op),
             Action::MirrorView => self.view.mirror(self.viewport),
+            Action::Confirm if self.crop.is_some() => self.finish_crop(),
+            Action::Abandon if self.crop.is_some() => drop(self.leave_crop()),
             Action::Confirm => self.place(),
             Action::Abandon => self.put_back(),
         }
@@ -972,6 +1194,8 @@ impl App {
         });
         touch.most_fingers = touch.most_fingers.max(count);
         let finger_paints = match self.finger_paint {
+            // Nothing can go wrong with that.
+            _ if self.crop.is_some() => true,
             FingerPaint::UntilPen => self.pen.last_seen.is_none(),
             FingerPaint::Always => true,
             FingerPaint::Never => false,
@@ -1064,6 +1288,23 @@ impl App {
                 self.extend_stroke(point);
                 return true;
             }
+            if let Some(start) = self.crop {
+                if let Some(grip) = start.grip(&self.view, s.pos, self.pixels_per_point) {
+                    self.drawing = Some(Drawing {
+                        pointer_id: s.pointer_id,
+                        tool: s.tool,
+                        started: s.timestamp,
+                        work: Work::Frame {
+                            grip,
+                            from: point.pos,
+                            start,
+                        },
+                        recent: Vec::new(),
+                        smears: false,
+                    });
+                }
+                return true;
+            }
             if !self.layer_visible && !tool.selects() {
                 self.notice = Some("This layer is hidden");
                 return true;
@@ -1082,6 +1323,14 @@ impl App {
                     };
                     let grip = start.grip(&self.view, s.pos, self.pixels_per_point);
                     Work::Move { grip, from, start }
+                }
+                ToolMode::Adjust => {
+                    // Fingers may be about to pinch.
+                    let press = s.tool != Tool::Finger;
+                    if press {
+                        self.notice = Some("Choose Done or Cancel to go on painting");
+                    }
+                    return press;
                 }
                 ToolMode::Line | ToolMode::Rectangle | ToolMode::Ellipse => {
                     let brush = self.begin(tool, seed);
@@ -1107,6 +1356,7 @@ impl App {
                 | ToolMode::Smudge
                 | ToolMode::Blur
                 | ToolMode::Liquify
+                | ToolMode::Crop
                 | ToolMode::Pick => {
                     let brush = self.begin(tool, seed);
                     let scale = self.view.zoom / self.pixels_per_point;
@@ -1323,6 +1573,10 @@ impl App {
             Work::Move { grip, from, start } => {
                 self.moving = Some(start.dragged(*grip, *from, point.pos));
             }
+            Work::Frame { grip, from, start } => {
+                let scale = self.pixels_per_point / self.view.zoom;
+                self.crop = Some(start.dragged(*grip, *from, point.pos, scale));
+            }
         }
     }
 
@@ -1330,6 +1584,9 @@ impl App {
         if let Some(drawing) = self.drawing.take() {
             if matches!(drawing.work, Work::Center) {
                 self.placing_center = false;
+                return;
+            }
+            if matches!(drawing.work, Work::Frame { .. }) {
                 return;
             }
             self.painted = true;
@@ -1354,7 +1611,7 @@ impl App {
                     let (a, b) = (Vec2::new(to.x, from.y), Vec2::new(from.x, to.y));
                     return self.select(vec![from, a, to, b]);
                 }
-                Work::Tap(..) | Work::Move { .. } | Work::Center => return,
+                Work::Tap(..) | Work::Move { .. } | Work::Center | Work::Frame { .. } => return,
             }
             if !dabs.is_empty() {
                 self.ops.push(CanvasOp::Dabs(self.symmetry.repeat(dabs)));
@@ -1369,6 +1626,7 @@ impl App {
                 self.ops.push(CanvasOp::Cancel)
             }
             Some(Work::Move { start, .. }) => self.moving = Some(start),
+            Some(Work::Frame { start, .. }) => self.crop = Some(start),
             _ => {}
         }
     }
@@ -1433,6 +1691,12 @@ mod tests {
                 CanvasOp::Lift => Some("lift"),
                 CanvasOp::Place => Some("place"),
                 CanvasOp::PutBack => Some("put back"),
+                CanvasOp::FrameSelection => Some("frame selection"),
+                CanvasOp::Crop { .. } => Some("crop"),
+                CanvasOp::Resize(_) => Some("resize"),
+                CanvasOp::Adjust => Some("adjust"),
+                CanvasOp::EndAdjust(Some(_)) => Some("keep colours"),
+                CanvasOp::EndAdjust(None) => Some("old colours"),
             })
             .collect()
     }
@@ -1483,6 +1747,29 @@ mod tests {
         app.handle(touch(2, Phase::Move, 700.0, 500.0, 0));
         assert!(app.view.pan.is_finite() && app.view.zoom.is_finite());
         assert!(app.view.rotation.is_finite());
+    }
+
+    /// The one of the number pad, for example, is no shortcut.
+    #[test]
+    fn enter_and_escape_decide_everything_undecided() {
+        for (key, moved, colours) in [
+            (EditKey::Enter, "place", "keep colours"),
+            (EditKey::Escape, "put back", "old colours"),
+        ] {
+            let mut app = app();
+            let press = InputEvent::Key(KeyPress {
+                key: Some(key),
+                ..Default::default()
+            });
+            assert!(!app.handle(press));
+            app.act(Action::UseTool(ToolMode::Move));
+            app.lifted(Ok([Vec2::ZERO, Vec2::splat(9.0)]));
+            assert!(app.handle(press));
+            app.act(Action::UseTool(ToolMode::Adjust));
+            app.adjust_ready(Ok(()));
+            assert!(app.handle(press));
+            assert_eq!(ops(&mut app), ["lift", moved, "adjust", colours]);
+        }
     }
 
     #[test]
@@ -1682,6 +1969,87 @@ mod tests {
         app.layer_visible = false;
         app.set_mode(ToolMode::Move);
         assert_eq!(app.mode(), ToolMode::Paint);
+    }
+
+    #[test]
+    fn colours_are_kept_or_taken_back_like_a_move() {
+        let strong = Adjustment {
+            saturation: 40.0,
+            ..Default::default()
+        };
+        let start = |app: &mut App| {
+            app.set_mode(ToolMode::Adjust);
+            assert_eq!(app.take_ops(), [CanvasOp::Adjust]);
+            app.adjust_ready(Ok(()));
+            let adjusting = app.adjusting_mut().unwrap();
+            assert!(adjusting.adjustment.is_neutral(), "always starts anew");
+            adjusting.adjustment = strong;
+        };
+        let keep = CanvasOp::EndAdjust(Some(strong));
+        let mut app = app();
+        start(&mut app);
+        app.act(Action::Confirm);
+        assert_eq!(app.take_ops(), std::slice::from_ref(&keep));
+        assert_eq!((app.mode(), app.adjusting()), (ToolMode::Paint, None));
+        for action in [Action::Abandon, Action::Undo] {
+            start(&mut app);
+            app.act(action);
+            assert_eq!(app.take_ops(), [CanvasOp::EndAdjust(None)]);
+            assert_eq!((app.mode(), app.adjusting()), (ToolMode::Paint, None));
+        }
+        // Whatever comes next has to wait for it.
+        start(&mut app);
+        app.layer(LayerOp::Add);
+        assert_eq!(
+            app.take_ops(),
+            [keep.clone(), CanvasOp::Layer(LayerOp::Add)]
+        );
+        start(&mut app);
+        app.set_mode(ToolMode::Move);
+        assert_eq!(app.take_ops(), [keep.clone(), CanvasOp::Lift]);
+        app.set_mode(ToolMode::Paint);
+        app.take_ops();
+
+        // Nothing is painted until it is decided, but the view can be changed.
+        start(&mut app);
+        drag(&mut app, &[(500.0, 300.0), (700.0, 300.0)]);
+        assert!(app.take_ops().is_empty() && !app.is_drawing());
+        assert!(app.take_notice().is_some());
+        app.finger_paint = FingerPaint::Always;
+        let zoom = app.view.zoom;
+        app.handle(touch(1, Phase::Down, 600.0, 500.0, 5000));
+        app.handle(touch(2, Phase::Down, 900.0, 500.0, 5010));
+        app.handle(touch(2, Phase::Move, 1200.0, 500.0, 5020));
+        assert!(app.view.zoom > zoom * 1.5);
+        app.handle(touch(1, Phase::Up, 600.0, 500.0, 5030));
+        app.handle(touch(2, Phase::Up, 1200.0, 500.0, 5040));
+        assert!(app.take_ops().is_empty() && app.take_notice().is_none());
+        assert_eq!(app.adjusting().unwrap().adjustment, strong);
+        // The other end of the pen erases.
+        app.handle(sample(Tool::Eraser, 9, Phase::Down, 500.0, 400.0, 9000));
+        app.handle(sample(Tool::Eraser, 9, Phase::Up, 500.0, 400.0, 9010));
+        assert_eq!(ops(&mut app), ["keep colours", "begin erasing", "end"]);
+    }
+
+    #[test]
+    fn colours_that_cannot_be_adjusted() {
+        let mut app = app();
+        app.set_mode(ToolMode::Adjust);
+        app.adjust_ready(Err("Nothing there"));
+        assert_eq!((app.mode(), app.adjusting()), (ToolMode::Paint, None));
+        assert_eq!(app.take_notice(), Some("Nothing there"));
+        app.take_ops();
+        // Too late, as something else was chosen.
+        app.set_mode(ToolMode::Adjust);
+        app.set_mode(ToolMode::Move);
+        app.adjust_ready(Err("Nothing there"));
+        app.adjust_ready(Ok(()));
+        assert_eq!((app.mode(), app.adjusting()), (ToolMode::Move, None));
+        app.set_mode(ToolMode::Paint);
+        app.layer_visible = false;
+        app.set_mode(ToolMode::Adjust);
+        assert_eq!(app.mode(), ToolMode::Paint);
+        assert!(app.take_notice().is_some());
     }
 
     #[test]
@@ -1900,5 +2268,123 @@ mod tests {
         assert_eq!(app.marks().len(), 2);
         app.set_canvas(CanvasSize::new(100, 200));
         assert_eq!(app.symmetry.center, Vec2::new(50.0, 100.0));
+    }
+
+    #[test]
+    fn cropping_waits_for_done() {
+        let mut app = app();
+        app.navigate(Vec2::ZERO, Vec2::ZERO, 3.0, 0.2);
+        let view = app.view;
+        // A pen was here, so fingers do not paint.
+        app.handle(sample(Tool::Pen, 9, Phase::Hover, 0.0, 0.0, 0));
+        app.layer_visible = false;
+        app.act(Action::UseTool(ToolMode::Crop));
+        assert_eq!(app.mode(), ToolMode::Crop);
+        assert!(app.view != view, "all of it can be seen");
+        assert_eq!(app.crop().unwrap().size(), app.canvas);
+
+        // With a finger from the lower right corner.
+        let screen = |app: &App, x, y| app.view.to_screen(Vec2::new(x, y));
+        let from = screen(&app, 4096.0, 4096.0) - 8.0;
+        let to = screen(&app, 2000.0, 1000.0) - 8.0;
+        app.handle(touch(1, Phase::Down, from.x, from.y, 1000));
+        app.handle(touch(1, Phase::Move, to.x, to.y, 1100));
+        let CanvasSize { width, height } = app.crop().unwrap().size();
+        assert!(width.abs_diff(2000) < 3 && height.abs_diff(1000) < 3);
+        // A second one means zooming, and takes that back.
+        app.handle(touch(2, Phase::Down, 700.0, 100.0, 1120));
+        assert_eq!(app.crop().unwrap().size(), app.canvas);
+        let zoom = app.view.zoom;
+        app.handle(touch(2, Phase::Move, 100.0, 100.0, 1150));
+        assert!(app.view.zoom > zoom);
+        app.handle(touch(1, Phase::Up, to.x, to.y, 1160));
+        app.handle(touch(2, Phase::Up, 100.0, 100.0, 1170));
+        assert!(ops(&mut app).is_empty());
+
+        // All ways to leave it at that.
+        type Way = fn(&mut App);
+        let ways: [Way; 7] = [
+            |app| app.act(Action::Undo),
+            |app| app.act(Action::Redo),
+            |app| app.act(Action::Abandon),
+            |app| app.act(Action::NextBrush),
+            |app| app.act(Action::PickColor),
+            |app| {
+                app.handle(InputEvent::Key(KeyPress {
+                    key: Some(EditKey::Escape),
+                    ..Default::default()
+                }));
+            },
+            // Nothing was chosen.
+            |app| app.act(Action::Confirm),
+        ];
+        app.act(Action::Abandon);
+        app.view = view;
+        for way in ways {
+            app.act(Action::UseTool(ToolMode::Crop));
+            assert!(app.crop().is_some());
+            way(&mut app);
+            assert!(app.crop().is_none() && app.mode() != ToolMode::Crop);
+            assert_eq!(app.view, view, "back to what was seen before");
+            assert!(ops(&mut app).is_empty());
+            app.set_mode(ToolMode::Paint);
+        }
+
+        app.has_selection = true;
+        app.act(Action::UseTool(ToolMode::Crop));
+        assert_eq!(ops(&mut app), ["frame selection"]);
+        let bounds = [IVec2::new(10, 20), IVec2::new(210, 120)];
+        app.frame(Some(bounds));
+        app.handle(InputEvent::Key(KeyPress {
+            key: Some(EditKey::Enter),
+            ..Default::default()
+        }));
+        let crop = CanvasOp::Crop {
+            origin: bounds[0],
+            size: CanvasSize::new(200, 100),
+        };
+        assert_eq!(app.take_ops(), [crop]);
+        assert!(app.crop().is_none());
+    }
+
+    #[test]
+    fn the_view_from_before_cropping_follows() {
+        let mut app = app();
+        app.navigate(Vec2::ZERO, Vec2::new(30.0, 0.0), 3.0, 0.2);
+        let (view, viewport) = (app.view, app.viewport());
+        // The tablet is turned in the meantime.
+        app.act(Action::UseTool(ToolMode::Crop));
+        let turned = Vec2::new(viewport.y, viewport.x);
+        app.set_viewport(turned, 1.0);
+        app.act(Action::Abandon);
+        let middle = view.to_canvas(viewport * 0.5);
+        assert!(app.view.to_canvas(turned * 0.5).distance(middle) < 0.1);
+
+        app.set_viewport(viewport, 1.0);
+        app.act(Action::UseTool(ToolMode::Crop));
+        app.act(Action::MirrorView);
+        app.act(Action::Abandon);
+        assert!(app.view.mirrored, "that was asked for");
+        assert!(app.view.to_canvas(viewport * 0.5).distance(middle) < 0.1);
+    }
+
+    #[test]
+    fn symmetry_stays_with_the_picture() {
+        let mut app = app();
+        let small = CanvasSize::new(1000, 500);
+        let cut = Affine2::from_translation(Vec2::new(-100.0, -300.0));
+        // Nobody chose the middle yet.
+        app.reshaped(small, cut);
+        assert_eq!(app.canvas, small);
+        assert_eq!(app.symmetry.center, Vec2::new(500.0, 250.0));
+        app.symmetry.kind = crate::SymmetryKind::LeftRight;
+        app.symmetry.center.x = 50.0;
+        let twice = Affine2::from_scale(Vec2::splat(2.0));
+        app.reshaped(CanvasSize::new(2000, 1000), twice);
+        assert_eq!(app.symmetry.center, Vec2::new(100.0, 500.0));
+        app.reshaped(small, cut);
+        assert_eq!(app.symmetry.center, Vec2::new(0.0, 200.0));
+        app.reshaped(CanvasSize::new(2000, 1000), cut.inverse());
+        assert_eq!(app.symmetry.center, Vec2::new(100.0, 500.0));
     }
 }

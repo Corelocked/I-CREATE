@@ -139,6 +139,12 @@ pub fn ask(
             let dialog = dialog.add_filter("Pictures", &["png", "jpg", "jpeg"]);
             Box::new(|| dialog.pick_file().map(FileCommand::SetTip))
         }
+        ShellRequest::ChoosePicture => {
+            let dialog = dialog
+                .add_filter("Pictures", &["png", "jpg", "jpeg", "jfif", "webp"])
+                .add_filter("All files", &["*"]);
+            Box::new(|| dialog.pick_file().map(FileCommand::AddPicture))
+        }
     };
     let shown = std::thread::Builder::new()
         .name("file dialog".into())

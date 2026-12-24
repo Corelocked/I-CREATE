@@ -1,6 +1,7 @@
 //! Platform- and GPU-independent core: tile geometry, layers and blending, view transform,
 //! input types.
 
+mod adjust;
 mod blend;
 mod color;
 mod input;
@@ -9,6 +10,7 @@ mod selection;
 mod tile;
 mod view;
 
+pub use adjust::{AdjustFactors, Adjustment};
 pub use blend::BlendMode;
 pub use color::Hsv;
 pub use input::{InputSample, Phase, PointerButton, Tool};

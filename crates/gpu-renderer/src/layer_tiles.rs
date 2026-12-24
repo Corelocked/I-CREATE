@@ -1,6 +1,10 @@
 use crate::tile_pool::TileSlot;
-use core_engine::TileId;
+use core_engine::{LayerId, TileId};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Shared by all canvases, so that no two of them ever have the same version of a layer.
+static VERSIONS: AtomicU64 = AtomicU64::new(1);
 
 /// The pixels of all layers, and what has to be refreshed because of changes to them.
 ///
@@ -13,6 +17,7 @@ pub struct LayerTiles {
     pub changed: HashSet<TileId>,
     /// Refreshed when next seen from a distance.
     pub stale_mips: HashSet<TileSlot>,
+    versions: HashMap<LayerId, u64>,
 }
 
 impl LayerTiles {
@@ -22,7 +27,7 @@ impl LayerTiles {
 
     /// Returns the tile that was there before, which the caller now owns.
     pub fn set(&mut self, id: TileId, slot: Option<TileSlot>) -> Option<TileSlot> {
-        self.changed.insert(id);
+        self.touch(id);
         match slot {
             Some(slot) => self.map.insert(id, slot),
             None => self.map.remove(&id),
@@ -31,8 +36,19 @@ impl LayerTiles {
 
     /// The pixels in `slot`, which `id` uses, are different now.
     pub fn repainted(&mut self, id: TileId, slot: TileSlot) {
-        self.changed.insert(id);
+        self.touch(id);
         self.stale_mips.insert(slot);
+    }
+
+    fn touch(&mut self, id: TileId) {
+        self.changed.insert(id);
+        let version = VERSIONS.fetch_add(1, Ordering::Relaxed);
+        self.versions.insert(id.layer, version);
+    }
+
+    /// Changes whenever the pixels of the layer do. 0 if it never had any.
+    pub fn version(&self, layer: LayerId) -> u64 {
+        self.versions.get(&layer).copied().unwrap_or(0)
     }
 
     pub fn len(&self) -> usize {

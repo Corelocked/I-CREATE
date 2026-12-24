@@ -108,9 +108,22 @@ impl Symmetry {
             let y = reach(self.center.y, way.y, size.y);
             [self.center, self.center + way * x.min(y).max(0.0)]
         };
+        // Cropping can leave the middle outside.
+        let inside = self.center.cmpge(Vec2::ZERO).all() && self.center.cmple(size).all();
+        let far = self.center.length() + size.length();
+        let ray = |angle: f32| {
+            if inside {
+                return Some(ray(angle));
+            }
+            clipped(
+                self.center,
+                self.center + Vec2::from_angle(angle) * far,
+                size,
+            )
+        };
         let rays = |first: f32, step: f32, count: u32| {
             (0..count)
-                .map(|i| ray(first + step * i as f32))
+                .filter_map(|i| ray(first + step * i as f32))
                 .collect::<Vec<_>>()
         };
         match self.kind {
@@ -125,6 +138,24 @@ impl Symmetry {
             SymmetryKind::Around => rays(-FRAC_PI_2, self.step(), self.count),
         }
     }
+}
+
+/// The part of a line that is inside of a box from zero to `size`.
+fn clipped(from: Vec2, to: Vec2, size: Vec2) -> Option<[Vec2; 2]> {
+    let way = to - from;
+    let (mut start, mut end) = (0.0f32, 1.0f32);
+    for (from, way, size) in [(from.x, way.x, size.x), (from.y, way.y, size.y)] {
+        if way.abs() < 1e-4 {
+            if !(0.0..=size).contains(&from) {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = (-from / way, (size - from) / way);
+        start = start.max(a.min(b));
+        end = end.min(a.max(b));
+    }
+    (start < end).then(|| [from + way * start, from + way * end])
 }
 
 pub(crate) fn middle(canvas: CanvasSize) -> Vec2 {
@@ -204,5 +235,19 @@ mod tests {
         ]) {
             assert!(end.distance(expected) < 0.1, "{end}");
         }
+    }
+
+    #[test]
+    fn guides_stay_inside_if_the_middle_is_outside() {
+        let mut symmetry = Symmetry::new(CANVAS);
+        symmetry.kind = SymmetryKind::Four;
+        symmetry.center = vec2(-50.0, 150.0);
+        let guides = symmetry.guides(CANVAS);
+        assert_eq!(guides.len(), 1);
+        let [from, to] = guides[0];
+        assert!(from.distance(vec2(0.0, 150.0)) < 0.1, "{from}");
+        assert!(to.distance(vec2(400.0, 150.0)) < 0.1, "{to}");
+        symmetry.center = vec2(-50.0, -1.0);
+        assert!(symmetry.guides(CANVAS).is_empty());
     }
 }

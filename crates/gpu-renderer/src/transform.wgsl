@@ -12,6 +12,8 @@ struct Job {
     vertical: u32,
     // When mirroring: which column or row of tiles `first` is from.
     index: u32,
+    // Which of the smaller versions of the lifted picture to use.
+    lod: f32,
 }
 
 @group(0) @binding(0) var<uniform> job: Job;
@@ -42,7 +44,7 @@ fn picture(canvas: vec2f) -> vec4f {
     let p = vec2f(dot(job.row_x.xyz, v), dot(job.row_y.xyz, v));
     let edge = clamp(min(p, job.size - p) + 0.5, vec2f(0.0), vec2f(1.0));
     let uv = p / vec2f(textureDimensions(lifted));
-    return textureSampleLevel(lifted, samp, uv, 0.0) * edge.x * edge.y;
+    return textureSampleLevel(lifted, samp, uv, job.lod) * edge.x * edge.y;
 }
 
 @fragment

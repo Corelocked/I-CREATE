@@ -4,8 +4,10 @@ use crate::film_view::FilmView;
 use crate::gallery::PictureKey;
 use crate::gallery_view::{DIM, GalleryInfo, GalleryView};
 use crate::icons::{self, Icon};
+use crate::layer_pictures::LayerPictures;
 use crate::maker::Maker;
 use crate::new_canvas::CanvasForm;
+use crate::resize_view::ResizeForm;
 use crate::tablet::{End, Hand, LONG_PRESS, Scrub, Tablet, is_palm, paint_labelled_icon};
 use crate::tool_view::{has_tool_bar, tool_bar, tools, tools_face};
 use crate::{
@@ -121,11 +123,15 @@ const PANEL_WIDTH: f32 = 272.0;
 /// Leaves room for a scroll bar.
 const LIST_WIDTH: f32 = PANEL_WIDTH - 14.0;
 const MARGIN: f32 = 12.0;
+/// What the tray needs with everything in it, and what a slider takes of that.
+const WHOLE_TRAY: f32 = 940.0;
+const TRAY_SLIDER: f32 = 138.0;
 pub(crate) const ACCENT: Color32 = Color32::from_rgb(240, 150, 95);
 pub(crate) const SURFACE: Color32 = Color32::from_rgb(38, 38, 44);
 pub(crate) const RAISED: Color32 = Color32::from_rgb(56, 56, 64);
 pub(crate) const TEXT: Color32 = Color32::from_rgb(226, 224, 220);
 const NOTICE_TIME: Duration = Duration::from_secs(3);
+const LONG_NOTICE_TIME: Duration = Duration::from_secs(600);
 
 /// What the interface shows besides the state of the app.
 pub struct UiInfo<'a> {
@@ -172,7 +178,9 @@ struct Held {
 pub struct AppUi {
     pub gallery: GalleryView,
     pub new_canvas: CanvasForm,
+    resize: ResizeForm,
     pub(crate) maker: Maker,
+    pub(crate) layer_pictures: LayerPictures,
     pub film: FilmView,
     interface: Interface,
     ctx: egui::Context,
@@ -223,7 +231,9 @@ impl AppUi {
         Self {
             gallery: GalleryView::default(),
             new_canvas: CanvasForm::default(),
+            resize: ResizeForm::default(),
             maker: Maker::default(),
+            layer_pictures: LayerPictures::default(),
             film: FilmView::default(),
             interface,
             ctx,
@@ -423,7 +433,7 @@ impl AppUi {
     /// Offer a key press. Returns false if nothing is being edited that could use it.
     pub fn key(&mut self, press: &KeyPress) -> bool {
         // Shortcuts would change the artwork behind the window.
-        let in_window = self.new_canvas.is_open();
+        let in_window = self.new_canvas.is_open() || self.resize.is_open() || self.film.is_open();
         if press.text.is_none() && press.key.is_none() {
             return in_window;
         }
@@ -459,6 +469,14 @@ impl AppUi {
         }
         self.dirty = true;
         true
+    }
+
+    /// Whether something is in front of the canvas that has to be answered or closed first.
+    pub(crate) fn has_window(&self) -> bool {
+        self.leaving.is_some()
+            || self.new_canvas.is_open()
+            || self.resize.is_open()
+            || self.film.is_open()
     }
 
     /// Whether a pointer went down on the interface and is not up yet.
@@ -543,10 +561,21 @@ impl AppUi {
         self.dirty = true;
     }
 
+    /// Until it is cleared, or something else is said.
+    pub(crate) fn notify_long(&mut self, text: &str) {
+        self.notice = Some((text.into(), Instant::now() + LONG_NOTICE_TIME));
+        self.dirty = true;
+    }
+
     pub fn clear_notice(&mut self) {
         if self.notice.take().is_some() {
             self.dirty = true;
         }
+    }
+
+    #[cfg(test)]
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().map(|(text, _)| text.as_str())
     }
 
     #[cfg(test)]
@@ -583,7 +612,11 @@ impl AppUi {
             self.tablet.set_hand(Hand::Right);
             return true;
         }
-        if self.leaving.take().is_some() || self.new_canvas.close() || self.film.close() {
+        if self.leaving.take().is_some()
+            || self.new_canvas.close()
+            || self.resize.close()
+            || self.film.close()
+        {
             return true;
         }
         if self.open.take().is_some() {
@@ -717,6 +750,7 @@ impl AppUi {
         self.rects.clear();
         self.question(ctx, app, info);
         self.gallery.brushes.strokes.start_run();
+        self.layer_pictures.start_run();
         if app.in_maker {
             self.open = None;
             self.tablet.leave_canvas();
@@ -754,6 +788,15 @@ impl AppUi {
         if let Some(new) = self.new_canvas.show(ctx) {
             app.file(FileRequest::Leave(Leave::New(new)));
         }
+        if std::mem::take(&mut app.asks_for_size) {
+            self.resize.open(app.canvas);
+        }
+        if app.in_gallery {
+            self.resize.close();
+        }
+        if let Some(size) = self.resize.show(ctx, app.canvas, &mut self.rects) {
+            app.resize(size);
+        }
         if self.interface == Interface::Desktop {
             match self.open {
                 Some(Panel::File) => {
@@ -775,9 +818,13 @@ impl AppUi {
                     self.gallery.brushes.strokes = strokes;
                 }
                 Some(Panel::Color) => self.panel(ctx, Align2::RIGHT_TOP, |ui, _| colors(ui, app)),
-                Some(Panel::Layers) => self.panel(ctx, Align2::RIGHT_TOP, |ui, rects| {
-                    layers(ui, app, info.layers, rects);
-                }),
+                Some(Panel::Layers) => {
+                    let mut pictures = std::mem::take(&mut self.layer_pictures);
+                    self.panel(ctx, Align2::RIGHT_TOP, |ui, rects| {
+                        layers(ui, app, info.layers, &mut pictures, rects);
+                    });
+                    self.layer_pictures = pictures;
+                }
                 Some(Panel::Tools) => {
                     let mut chosen = false;
                     self.panel(ctx, Align2::LEFT_TOP, |ui, rects| {
@@ -808,7 +855,12 @@ impl AppUi {
             }
         }
         if self.interface == Interface::Desktop || gallery.is_some() {
-            let above = if has_tool_bar(app) { 150.0 } else { 40.0 };
+            let above = match app.mode() {
+                ToolMode::Adjust => 225.0,
+                ToolMode::Crop => 190.0,
+                _ if has_tool_bar(app) => 150.0,
+                _ => 40.0,
+            };
             self.show_notice(ctx, Align2::CENTER_BOTTOM, -above);
         }
     }
@@ -882,7 +934,14 @@ impl AppUi {
                         toggled = Some(Panel::File);
                     }
                     ui.separator();
-                    if button(ui, "undo", Icon::Undo, false, info.undo_steps > 0, "Undo") {
+                    if button(
+                        ui,
+                        "undo",
+                        Icon::Undo,
+                        false,
+                        info.undo_steps > 0 || app.can_abandon(),
+                        "Undo",
+                    ) {
                         app.act(Action::Undo);
                     }
                     if button(ui, "redo", Icon::Redo, false, info.redo_steps > 0, "Redo") {
@@ -934,10 +993,17 @@ impl AppUi {
                     tray_slider(ui, "Size", &mut brush.size, sizes, true, |v| {
                         format!("{v:.0} px")
                     });
-                    tray_slider(ui, opacity, &mut brush.opacity, 0.01..=1.0, false, percent);
+                    // In small windows, the buttons matter more.
+                    let width = ui.ctx().content_rect().width();
+                    if width >= WHOLE_TRAY - TRAY_SLIDER {
+                        let value = &mut brush.opacity;
+                        tray_slider(ui, opacity, value, 0.01..=1.0, false, percent);
+                    }
                     let format = |v: f32| if v < 0.005 { "Off".into() } else { percent(v) };
                     let stabilizer = &mut app.stabilizer;
-                    tray_slider(ui, "Stabilizer", stabilizer, 0.0..=1.0, false, format);
+                    if width >= WHOLE_TRAY {
+                        tray_slider(ui, "Stabilizer", stabilizer, 0.0..=1.0, false, format);
+                    }
                     ui.separator();
                     let swatch = swatch(ui, app.color(), vec2(BUTTON, BUTTON), false)
                         .on_hover_text("Colour");
@@ -1027,6 +1093,7 @@ pub(crate) fn files(
         ("save", "Save", FileRequest::Save),
         ("save as", save_as, FileRequest::SaveAs),
         ("export", "Export as PNG...", FileRequest::Export),
+        ("add picture", "Add a picture...", FileRequest::AddPicture),
         ("timelapse", "Timelapse...", FileRequest::ShowTimelapse),
     ];
     if info.gallery.is_some() && !kept {
@@ -1396,13 +1463,19 @@ fn palettes(ui: &mut Ui, app: &mut App) {
     }
 }
 
-fn layers(ui: &mut Ui, app: &mut App, stack: &LayerStack, rects: &mut HashMap<&'static str, Rect>) {
+fn layers(
+    ui: &mut Ui,
+    app: &mut App,
+    stack: &LayerStack,
+    pictures: &mut LayerPictures,
+    rects: &mut HashMap<&'static str, Rect>,
+) {
     layer_actions(ui, app, stack, rects);
     ui.separator();
     let mut finished = layer_settings(ui, app, stack, rects);
     ui.separator();
     let height = ui.ctx().content_rect().height() * 0.45;
-    finished |= layer_list(ui, app, stack, height, rects);
+    finished |= layer_list(ui, app, stack, height, pictures, rects);
     if finished {
         app.layer(LayerOp::Commit);
     }
@@ -1539,22 +1612,36 @@ pub(crate) fn layer_list(
     app: &mut App,
     stack: &LayerStack,
     height: f32,
+    pictures: &mut LayerPictures,
     rects: &mut HashMap<&'static str, Rect>,
 ) -> bool {
     let look = look(ui);
     let active = stack.active();
+    let canvas = app.canvas_size();
     let mut finished = false;
     // By default only once a touch has been seen, which would be too late for the first swipe.
     let mut scroll = egui::ScrollArea::vertical()
         .scroll_source(egui::scroll_area::ScrollSource::ALL)
-        .max_height(height);
+        .max_height(height)
+        // Otherwise the panel stays as low as it was with fewer layers.
+        .min_scrolled_height(height);
     if look.tablet {
-        scroll = scroll.min_scrolled_height(height).auto_shrink(false);
+        scroll = scroll.auto_shrink(false);
     }
     scroll.show(ui, |ui| {
+        // On low screens there is hardly room for one layer, which matters more.
+        let first = height >= 3.0 * look.row;
+        if first {
+            picture_button(ui, app, rects);
+        }
         for layer in stack.layers().iter().rev() {
             let selected = layer.id == active.id;
-            let (eye, row) = layer_row(ui, layer, selected);
+            let (eye, row) = layer_row(ui, layer, selected, canvas, pictures);
+            if selected {
+                rects.insert("layer eye", eye.rect);
+                rects.insert("layer row", row.rect);
+            }
+            let (eye, row) = (eye.clicked(), row.clicked());
             if eye {
                 let visible = !layer.visible;
                 app.layer(LayerOp::Update(Layer {
@@ -1567,12 +1654,31 @@ pub(crate) fn layer_list(
             }
         }
         finished |= background(ui, app, stack.background, rects);
+        if !first {
+            picture_button(ui, app, rects);
+        }
     });
     finished
 }
 
-/// Returns whether the eye and whether the rest was clicked.
-fn layer_row(ui: &mut Ui, layer: &Layer, selected: bool) -> (bool, bool) {
+fn picture_button(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) {
+    let size = vec2(ui.available_width(), look(ui).touch);
+    let button = egui::Button::new("Add a picture...").min_size(size);
+    let response = ui.add(button).on_hover_text("On a layer of its own");
+    rects.insert("picture layer", response.rect);
+    if response.clicked() {
+        app.file(FileRequest::AddPicture);
+    }
+}
+
+/// Returns the eye and the whole row, both of which can be clicked.
+fn layer_row(
+    ui: &mut Ui,
+    layer: &Layer,
+    selected: bool,
+    canvas: CanvasSize,
+    pictures: &mut LayerPictures,
+) -> (Response, Response) {
     let look = look(ui);
     let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), look.row), Sense::click());
     let eye_rect = Rect::from_min_size(rect.min, vec2(look.row, look.row));
@@ -1593,7 +1699,6 @@ fn layer_row(ui: &mut Ui, layer: &Layer, selected: bool) -> (bool, bool) {
     };
     let eye_margin = if look.tablet { 17.0 } else { 11.0 };
     icons::paint(painter, eye_rect.shrink(eye_margin), icon, color);
-    let font = egui::FontId::proportional(if look.tablet { 15.0 } else { 14.0 });
     let mut x = eye_rect.right() + 4.0;
     if layer.clip {
         // A hook towards the layer it is clipped to.
@@ -1603,8 +1708,14 @@ fn layer_row(ui: &mut Ui, layer: &Layer, selected: bool) -> (bool, bool) {
         painter.add(egui::Shape::line(hook, Stroke::new(1.5, ACCENT)));
         x += 14.0;
     }
-    let left = egui::pos2(x, rect.center().y);
-    painter.text(left, Align2::LEFT_CENTER, &layer.name, font.clone(), color);
+    let side = if look.tablet { 48.0 } else { 36.0 };
+    let picture = egui::pos2(x + side * 0.5, rect.center().y);
+    let picture = Rect::from_center_size(picture, vec2(side, side));
+    pictures.show(ui, rect, picture, layer.id, canvas);
+    x = picture.right() + 8.0;
+    let room = rect.right() - 8.0 - x;
+    let name = shortened(&layer.name, if look.tablet { 15.0 } else { 14.0 }, room);
+    let name = painter.layout_job(name);
     let mut details = Vec::new();
     if layer.lock_alpha {
         details.push("locked".to_string());
@@ -1615,14 +1726,15 @@ fn layer_row(ui: &mut Ui, layer: &Layer, selected: bool) -> (bool, bool) {
     if layer.opacity < 1.0 {
         details.push(percent(layer.opacity));
     }
-    painter.text(
-        egui::pos2(rect.right() - 8.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        details.join(", "),
-        egui::FontId::proportional(12.0),
-        color.gamma_multiply(0.7),
-    );
-    (eye.clicked(), row.clicked())
+    // Below the name, so that both have room next to the picture.
+    let two_lines = !details.is_empty();
+    let details = painter.layout_job(shortened(&details.join(", "), 12.0, room));
+    let below = if two_lines { details.size().y } else { 0.0 };
+    let top = rect.center().y - (name.size().y + below) * 0.5;
+    let at = egui::pos2(x, top + name.size().y);
+    painter.galley_with_override_text_color(egui::pos2(x, top), name, color);
+    painter.galley_with_override_text_color(at, details, color.gamma_multiply(0.7));
+    (eye, row)
 }
 
 /// Returns whether anything changed.
@@ -2036,10 +2148,10 @@ fn blend_name(mode: BlendMode) -> &'static str {
         BlendMode::Normal => "Normal",
         BlendMode::Darken => "Darken",
         BlendMode::Multiply => "Multiply",
-        BlendMode::ColorBurn => "Color burn",
+        BlendMode::ColorBurn => "Colour burn",
         BlendMode::Lighten => "Lighten",
         BlendMode::Screen => "Screen",
-        BlendMode::ColorDodge => "Color dodge",
+        BlendMode::ColorDodge => "Colour dodge",
         BlendMode::Add => "Add",
         BlendMode::Overlay => "Overlay",
         BlendMode::SoftLight => "Soft light",
@@ -2048,11 +2160,11 @@ fn blend_name(mode: BlendMode) -> &'static str {
         BlendMode::Exclusion => "Exclusion",
         BlendMode::Hue => "Hue",
         BlendMode::Saturation => "Saturation",
-        BlendMode::Color => "Color",
+        BlendMode::Color => "Colour",
         BlendMode::Luminosity => "Luminosity",
         BlendMode::LinearBurn => "Linear burn",
-        BlendMode::DarkerColor => "Darker color",
-        BlendMode::LighterColor => "Lighter color",
+        BlendMode::DarkerColor => "Darker colour",
+        BlendMode::LighterColor => "Lighter colour",
         BlendMode::VividLight => "Vivid light",
         BlendMode::LinearLight => "Linear light",
         BlendMode::PinLight => "Pin light",

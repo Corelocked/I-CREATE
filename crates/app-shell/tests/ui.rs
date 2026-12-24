@@ -2,12 +2,12 @@
 //! Saves images for a human to look at.
 
 use app_shell::{
-    Action, App, AppUi, CanvasOp, EditKey, FileRequest, KeyPress, LayerOp, Leave, SelectionOp,
-    StatsInfo, Summary, ToolMode, UiInfo,
+    Action, App, AppUi, CanvasOp, EditKey, FileRequest, KeyPress, LayerOp, Leave, Placement,
+    SelectionOp, StatsInfo, Summary, ToolMode, UiInfo,
 };
 use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Tool};
 use glam::Vec2;
-use gpu_renderer::{GpuContext, Renderer, TileBudget, wgpu};
+use gpu_renderer::{GpuContext, LoadedPicture, Renderer, TileBudget, wgpu};
 use std::time::Duration;
 
 const SIZE: (u32, u32) = (1280, 800);
@@ -209,6 +209,44 @@ fn the_layer_panel_asks_for_changes() {
     s.pointer(Phase::Up, slider);
     let ops = s.app.take_ops();
     assert_eq!(ops.last(), Some(&CanvasOp::Layer(LayerOp::Commit)));
+}
+
+#[test]
+fn a_picture_can_be_added_and_placed() {
+    let mut s = Screen::new();
+    s.click("menu");
+    s.click("add picture");
+    assert_eq!(s.app.take_file_requests(), [FileRequest::AddPicture]);
+    assert!(
+        s.ui.find("add picture").is_none(),
+        "the panel is still open"
+    );
+    s.click("layers");
+    s.click("picture layer");
+    assert_eq!(s.app.take_file_requests(), [FileRequest::AddPicture]);
+
+    let (width, height) = (1600u32, 1200u32);
+    let pixels: Vec<u8> = (0..width * height)
+        .flat_map(|i| {
+            let (x, y) = (i % width, i / width);
+            [(x / 8) as u8, (y / 6) as u8, 160, 255]
+        })
+        .collect();
+    let picture = LoadedPicture::new(&s.renderer.gpu, width, height, &pixels).unwrap();
+    let start = Placement::fitted(Vec2::new(1600.0, 1200.0), 1.0, CanvasSize::new(1024, 1024));
+    let canvas = &mut s.renderer.canvas;
+    canvas
+        .begin_picture(&s.renderer.gpu, &picture, "Holiday", start.change())
+        .unwrap();
+    s.app.place_picture(start);
+    s.layers = canvas.layers().clone();
+    canvas.flush_move(&s.renderer.gpu);
+    let marks = s.app.marks();
+    canvas.set_marks(&s.renderer.gpu, &marks, 1.5);
+    s.ui.invalidate();
+    s.run();
+    s.shot("picture-placing");
+    assert_eq!(s.click("confirm"), [CanvasOp::Place]);
 }
 
 #[test]
@@ -531,6 +569,67 @@ fn smearing_and_symmetry_have_settings() {
 }
 
 #[test]
+fn colours_have_sliders() {
+    let mut s = Screen::new();
+    // Something colourful to look at.
+    let layer = s.renderer.canvas.layers().active().id;
+    for coord in CanvasSize::new(1024, 1024).tiles() {
+        let [left, top] = coord.origin();
+        let pixels: Vec<u8> = (0..256 * 256u32)
+            .flat_map(|i| {
+                let (x, y) = (left + i % 256, top + i / 256);
+                let color = core_engine::Hsv {
+                    h: x as f32 / 1024.0,
+                    s: 1.0 - (y as f32 / 512.0 - 1.0).max(0.0),
+                    v: (y as f32 / 512.0).min(1.0),
+                };
+                let [r, g, b] = color.to_rgb().map(|v| (v * 255.0) as u8);
+                [r, g, b, 255]
+            })
+            .collect();
+        let id = core_engine::TileId { layer, coord };
+        let Renderer { gpu, canvas, .. } = &mut s.renderer;
+        canvas.write_tile(gpu, id, &pixels).unwrap();
+    }
+    s.click("tools");
+    s.shot("tools-panel-adjust");
+    assert_eq!(s.click("tool adjust"), [CanvasOp::Adjust]);
+    let Renderer { gpu, canvas, .. } = &mut s.renderer;
+    canvas.begin_adjust(gpu).unwrap();
+    s.app.adjust_ready(Ok(()));
+    s.run();
+    s.run();
+    let before = s.shot("adjust-before");
+    let mut last = before;
+    for (slider, x) in [("hue", 60.0), ("brightness", 50.0), ("warmth", 90.0)] {
+        let pos = s.ui.find(&format!("{slider} slider")).unwrap();
+        assert!(s.pointer(Phase::Down, pos));
+        assert!(s.pointer(Phase::Move, pos + Vec2::new(x, 0.0)));
+        assert!(s.pointer(Phase::Up, pos + Vec2::new(x, 0.0)));
+        let adjusting = s.app.adjusting().unwrap();
+        s.renderer.canvas.set_adjust(adjusting.adjustment, false);
+        let now = s.shot(&format!("adjust-{slider}"));
+        let pairs = last.chunks(4).zip(now.chunks(4));
+        assert!(pairs.filter(|(a, b)| a != b).count() > 50_000);
+        last = now;
+    }
+    // Near enough to the middle.
+    let pos = s.ui.find("hue slider").unwrap();
+    s.pointer(Phase::Down, pos + Vec2::new(2.0, 0.0));
+    s.pointer(Phase::Up, pos + Vec2::new(2.0, 0.0));
+    assert_eq!(s.app.adjusting().unwrap().adjustment.hue, 0.0);
+    // To the very end, and not beyond.
+    let pos = s.ui.find("contrast slider").unwrap();
+    s.pointer(Phase::Down, pos);
+    s.pointer(Phase::Move, pos - Vec2::new(900.0, 0.0));
+    s.pointer(Phase::Up, pos - Vec2::new(900.0, 0.0));
+    assert_eq!(s.app.adjusting().unwrap().adjustment.contrast, -100.0);
+    s.click("reset colours");
+    assert_eq!(s.click("abandon"), [CanvasOp::EndAdjust(None)]);
+    assert_eq!(s.app.mode(), ToolMode::Paint);
+}
+
+#[test]
 fn liquify_and_lasso_fill_have_settings() {
     let mut s = Screen::new();
     s.click("tools");
@@ -551,4 +650,110 @@ fn liquify_and_lasso_fill_have_settings() {
     s.click("lasso erases");
     assert!(s.app.lasso_erases);
     s.shot("lasso-fill");
+}
+
+#[test]
+fn the_canvas_can_be_cropped_and_resized() {
+    let mut s = Screen::new();
+    s.click("tools");
+    s.shot("tools-canvas");
+    s.click("crop canvas");
+    assert_eq!(s.app.mode(), ToolMode::Crop);
+    let frame = [glam::IVec2::new(200, -100), glam::IVec2::new(900, 700)];
+    s.app.crop_mut().unwrap().set_frame(frame);
+    s.run();
+    let marks = s.app.marks();
+    s.renderer.canvas.set_marks(&s.renderer.gpu, &marks, 2.0);
+    let shot = s.shot("crop");
+    let light = |x: f32, y: f32| {
+        let at = s.app.view.to_screen(Vec2::new(x, y)).as_uvec2();
+        shot[((at.y * SIZE.0 + at.x) * 4) as usize]
+    };
+    // The picture is white, and dark where it will be gone. All parts are as dark.
+    assert_eq!(light(500.0, 300.0), 255);
+    let dark = light(100.0, 300.0);
+    assert!(dark < 120, "{dark}");
+    for (x, y) in [
+        (950.0, 300.0),
+        (500.0, 800.0),
+        (100.0, 900.0),
+        (960.0, 100.0),
+    ] {
+        assert_eq!(light(x, y), dark, "{x} {y}");
+    }
+    assert!(light(500.0, -20.0) > light(100.0, -20.0), "the new room");
+    s.click("crop 4:3");
+    let CanvasSize { width, height } = s.app.crop().unwrap().size();
+    assert_eq!((width, height), (1024, 768));
+    let done = s.click("confirm");
+    assert!(matches!(done[..], [CanvasOp::Crop { .. }]), "{done:?}");
+
+    s.click("tools");
+    s.click("resize canvas");
+    s.shot("resize");
+    let undo = KeyPress {
+        action: Some(Action::Undo),
+        ..Default::default()
+    };
+    assert!(s.ui.key(&undo), "nothing reaches the artwork behind it");
+    let key = |key| KeyPress {
+        key: Some(key),
+        ..Default::default()
+    };
+    s.click("new width");
+    for c in "9000".chars() {
+        assert!(s.ui.key(&KeyPress {
+            text: Some(c),
+            ..Default::default()
+        }));
+        s.run();
+    }
+    s.ui.key(&key(EditKey::Enter));
+    s.run();
+    s.run();
+    // Typing has ended, but no more than that.
+    assert!(s.ui.find("resize").is_some() && s.app.take_ops().is_empty());
+    s.shot("resize-large");
+    s.click("keep proportions");
+    s.click("size 50");
+    s.ui.key(&key(EditKey::Enter));
+    s.run();
+    assert_eq!(
+        s.app.take_ops(),
+        [CanvasOp::Resize(CanvasSize::new(512, 512))]
+    );
+    s.click("tools");
+    s.click("resize canvas");
+    s.ui.key(&key(EditKey::Escape));
+    s.run();
+    s.run();
+    assert_eq!(s.ui.find("resize"), None);
+}
+
+#[test]
+fn a_typed_size_counts_without_enter() {
+    for tool in [Tool::Mouse, Tool::Pen] {
+        let mut s = Screen::new();
+        s.click("tools");
+        s.click("resize canvas");
+        let tap = |s: &mut Screen, name: &str| {
+            let pos = s.ui.find(name).unwrap();
+            s.with_tool(tool, Phase::Down, pos);
+            s.with_tool(tool, Phase::Up, pos);
+        };
+        tap(&mut s, "new width");
+        for c in "500".chars() {
+            s.ui.key(&KeyPress {
+                text: Some(c),
+                ..Default::default()
+            });
+            s.run();
+        }
+        tap(&mut s, "resize");
+        assert_eq!(
+            s.app.take_ops(),
+            [CanvasOp::Resize(CanvasSize::new(500, 500))],
+            "{tool:?}"
+        );
+    }
 }

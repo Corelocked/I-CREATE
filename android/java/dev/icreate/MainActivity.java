@@ -163,6 +163,9 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
             case NativeEngine.CHOOSE_TIP:
                 choose(kind, "image/png", false);
                 break;
+            case NativeEngine.ADD_PICTURE:
+                choose(kind, "image/*", false);
+                break;
             case NativeEngine.HAND_OVER:
             case NativeEngine.SHOW_FILE:
                 handOver(new File(text));
@@ -297,7 +300,10 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
             String problem = null;
             for (Uri uri : from) {
                 try {
-                    String path = Files.fetch(getApplicationContext(), uri).getPath();
+                    File file = command == NativeEngine.ADD_PICTURE
+                            ? Files.fetchPicture(getApplicationContext(), uri)
+                            : Files.fetch(getApplicationContext(), uri);
+                    String path = file.getPath();
                     if (path.endsWith(Files.ARTWORK)) {
                         artwork = path;
                     } else {

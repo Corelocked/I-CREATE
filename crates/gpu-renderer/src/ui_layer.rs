@@ -13,7 +13,7 @@ pub struct UiFrame {
 
 /// Caches the UI in a texture, so frames where only the canvas moves never touch egui.
 pub struct UiLayer {
-    egui: egui_wgpu::Renderer,
+    pub egui: egui_wgpu::Renderer,
     shader: ShaderModule,
     pipeline: Option<(TextureFormat, RenderPipeline)>,
     layout: BindGroupLayout,

@@ -31,6 +31,12 @@ const PANEL_OUTER: f32 = 368.0;
 const PANEL_TOP: f32 = 100.0;
 const PANEL_MAX_HEIGHT: f32 = 720.0;
 const NARROW_WIDTH: f32 = 488.0;
+/// Room for any tool bar, with some air.
+const HIGHEST_BAR: f32 = 300.0;
+/// Seven cells side by side, large enough for fingers.
+const LEAST_BAR: f32 = 404.0;
+/// The one for colours can be folded.
+const LEAST_ADJUST_BAR: f32 = 168.0;
 /// Below these there is no room for the whole strip under the tag.
 const COMPACT_HEIGHT: f32 = PANEL_TOP + STRIP_HEIGHT + EDGE;
 const TINY_HEIGHT: f32 = PANEL_TOP + COMPACT_STRIP_HEIGHT + EDGE;
@@ -376,9 +382,23 @@ impl AppUi {
             self.tablet_bubble(ctx, app, strip_rect, screen, hand);
         }
         self.tablet_panel(ctx, app, info, places.panel);
-        // Beside an open panel, not under it.
-        let center = places.free_x.center() - screen.center().x;
-        if tool_bar(ctx, app, center, places.free_x.span(), &mut self.rects) {
+        // Beside an open panel, or below it. If there is no room, it waits for the panel to close.
+        let below = screen.bottom() - places.panel.bottom() >= HIGHEST_BAR;
+        let bar_x = if below {
+            screen.x_range()
+        } else {
+            places.free_x
+        };
+        let least = if app.mode() == ToolMode::Adjust {
+            LEAST_ADJUST_BAR
+        } else {
+            LEAST_BAR
+        };
+        let beside = screen.width() >= NARROW_WIDTH && bar_x.span() >= least;
+        let center = bar_x.center() - screen.center().x;
+        if (self.open.is_none() || below || beside)
+            && tool_bar(ctx, app, center, bar_x.span(), &mut self.rects)
+        {
             self.open = Some(Panel::Brushes);
             self.tablet.adjust = false;
         }
@@ -681,7 +701,7 @@ impl AppUi {
                             word,
                             vec2(cell_w, btn_h),
                             false,
-                            info.undo_steps > 0,
+                            info.undo_steps > 0 || app.can_abandon(),
                         );
                         self.rects.insert("undo", r.rect);
                         if r.clicked() {
@@ -1122,11 +1142,30 @@ impl AppUi {
     }
 
     fn tablet_layers(&mut self, ui: &mut Ui, app: &mut App, info: &UiInfo<'_>, room: f32) {
+        // Reserve 190 for the settings block below, plus the separator and action bar height.
+        let list_h = room - 56.0 - 16.0 - 190.0 - 16.0;
+        if list_h >= 120.0 {
+            self.layers_and_settings(ui, app, info, list_h);
+        } else {
+            // On low screens the settings start at the bottom, and the rest can be scrolled to.
+            let list_h = (room - 56.0 - 16.0 - 64.0).max(64.0);
+            list(ui, "tablet layers body", room, |ui| {
+                self.layers_and_settings(ui, app, info, list_h);
+            });
+        }
+    }
+
+    fn layers_and_settings(&mut self, ui: &mut Ui, app: &mut App, info: &UiInfo<'_>, list_h: f32) {
         layer_actions(ui, app, info.layers, &mut self.rects);
         ui.separator();
-        // Reserve 190 for the settings block below, plus the separator and action bar height.
-        let list_h = (room - 56.0 - 16.0 - 190.0 - 16.0).max(64.0);
-        let mut finished = layer_list(ui, app, info.layers, list_h, &mut self.rects);
+        let mut finished = layer_list(
+            ui,
+            app,
+            info.layers,
+            list_h,
+            &mut self.layer_pictures,
+            &mut self.rects,
+        );
         ui.separator();
         finished |= layer_settings(ui, app, info.layers, &mut self.rects);
         if finished {

@@ -113,6 +113,10 @@ impl FilmView {
         self.player = film.map(|film| Player::new(film.clone(), self.length.pictures(film.len())));
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        self.film.is_some()
+    }
+
     /// Returns whether it was open.
     pub fn close(&mut self) -> bool {
         self.player = None;
@@ -405,6 +409,23 @@ mod tests {
             // Asks first.
             assert_eq!(s.tap("forget timelapse"), []);
             assert_eq!(s.tap("forget timelapse"), [FileRequest::ForgetTimelapse]);
+            // Shortcuts would change the artwork behind it.
+            let adjust = crate::KeyPress {
+                action: Some(crate::Action::UseTool(crate::ToolMode::Adjust)),
+                ..Default::default()
+            };
+            assert!(s.ui.key(&adjust), "{name}: a shortcut went to the canvas");
+            let escape = crate::KeyPress {
+                key: Some(crate::EditKey::Escape),
+                action: Some(crate::Action::Abandon),
+                ..Default::default()
+            };
+            assert!(s.ui.key(&escape));
+            s.run();
+            assert!(s.ui.film.film.is_none(), "{name}: escape closes it");
+            s.ui.film.open(film(12));
+            s.run();
+            s.run();
             s.tap("close timelapse");
             assert!(!s.ui.film.close());
         }

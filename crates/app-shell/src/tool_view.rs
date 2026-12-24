@@ -1,9 +1,10 @@
 //! Choosing tools, and what can be done with them. The same on desktop and tablet, apart from
 //! the size.
 
+use crate::adjust_view::adjust_bar;
 use crate::icons::Icon;
 use crate::ui::{labelled_icon, look, percent, setting, surface, toggle_button, tray_slider};
-use crate::{Action, App, LayerOp, SelectionOp, Symmetry, SymmetryKind, ToolMode};
+use crate::{Action, App, CropShape, LayerOp, SelectionOp, Symmetry, SymmetryKind, ToolMode};
 use brush_engine::WarpKind;
 use core_engine::Combine;
 use egui::{Align2, Rect, RichText, Ui, vec2};
@@ -17,17 +18,18 @@ const SELECT: [ToolMode; 4] = [
     ToolMode::Wand,
     ToolMode::Move,
 ];
-const PAINT: [ToolMode; 8] = [
+const PAINT: [ToolMode; 9] = [
     ToolMode::Smudge,
     ToolMode::Blur,
     ToolMode::Liquify,
+    ToolMode::Adjust,
     ToolMode::Fill,
     ToolMode::LassoFill,
     ToolMode::Line,
     ToolMode::Rectangle,
     ToolMode::Ellipse,
 ];
-const COLUMNS: usize = 4;
+const COLUMNS: usize = 5;
 const GAP: f32 = 8.0;
 
 /// Picture, name, and what it is called in tests.
@@ -38,6 +40,7 @@ fn face(tool: ToolMode) -> (Icon, &'static str, &'static str) {
         ToolMode::Smudge => (Icon::Smudge, "Smudge", "tool smudge"),
         ToolMode::Blur => (Icon::Blur, "Blur", "tool blur"),
         ToolMode::Liquify => (Icon::Liquify, "Liquify", "tool liquify"),
+        ToolMode::Adjust => (Icon::Adjust, "Adjust", "tool adjust"),
         ToolMode::LassoFill => (Icon::LassoFill, "Lasso fill", "tool lasso fill"),
         ToolMode::Pick => (Icon::Picker, "Pick", "tool pick"),
         ToolMode::Lasso => (Icon::Lasso, "Lasso", "tool lasso"),
@@ -48,13 +51,14 @@ fn face(tool: ToolMode) -> (Icon, &'static str, &'static str) {
         ToolMode::Line => (Icon::Line, "Line", "tool line"),
         ToolMode::Rectangle => (Icon::Rectangle, "Rectangle", "tool rectangle"),
         ToolMode::Ellipse => (Icon::Ellipse, "Ellipse", "tool ellipse"),
+        ToolMode::Crop => (Icon::Crop, "Crop", "tool crop"),
     }
 }
 
 /// For the button that opens the panel: the tool in use, if it is from there.
 pub(crate) fn tools_face(app: &App) -> (Icon, &'static str, bool) {
     let mode = app.mode();
-    if SELECT.contains(&mode) || PAINT.contains(&mode) {
+    if SELECT.contains(&mode) || PAINT.contains(&mode) || mode == ToolMode::Crop {
         let (icon, name, _) = face(mode);
         (icon, name, true)
     } else {
@@ -100,6 +104,33 @@ pub(crate) fn tools(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) -
             rects.insert(name, response.rect);
             if response.clicked() {
                 app.layer(LayerOp::Flip { vertical });
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        for (name, text, hint) in [
+            (
+                "crop canvas",
+                "Crop...",
+                "Cut something off, or add room around the picture",
+            ),
+            (
+                "resize canvas",
+                "Resize...",
+                "Make the whole picture larger or smaller",
+            ),
+        ] {
+            let button = egui::Button::new(text).min_size(half);
+            let response = ui.add(button).on_hover_text(hint);
+            rects.insert(name, response.rect);
+            if response.clicked() {
+                if name == "crop canvas" {
+                    app.set_mode(ToolMode::Crop);
+                } else {
+                    app.set_mode(ToolMode::Paint);
+                    app.asks_for_size = true;
+                }
+                chosen = true;
             }
         }
     });
@@ -180,11 +211,16 @@ fn symmetry(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) {
 pub(crate) fn has_tool_bar(app: &App) -> bool {
     let mode = app.mode();
     app.has_selection
+        || app.crop().is_some()
         || mode.selects()
         || mode.smears().is_some()
         || matches!(
             mode,
-            ToolMode::Move | ToolMode::Fill | ToolMode::LassoFill | ToolMode::Liquify
+            ToolMode::Move
+                | ToolMode::Adjust
+                | ToolMode::Fill
+                | ToolMode::LassoFill
+                | ToolMode::Liquify
         )
 }
 
@@ -204,7 +240,13 @@ pub(crate) fn tool_bar(
     let mut choose = false;
     let mode = app.mode();
     // Different contents have different sizes, which egui remembers by id.
-    let kind = (mode, app.has_selection);
+    // It would also stay as wide as it was before a panel took some of the room.
+    let kind = (
+        mode,
+        app.has_selection,
+        app.crop().is_some(),
+        width.to_bits(),
+    );
     egui::Area::new(egui::Id::unique(("tool bar", kind)))
         .anchor(Align2::CENTER_BOTTOM, vec2(center, -12.0))
         .order(egui::Order::Middle)
@@ -213,8 +255,16 @@ pub(crate) fn tool_bar(
             surface(ui).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
                 let room = width - 40.0;
+                if app.crop().is_some() {
+                    cropping(ui, app, room, rects);
+                    return;
+                }
                 if mode == ToolMode::Move {
                     ui.horizontal(|ui| moving(ui, app, room, rects));
+                    return;
+                }
+                if mode == ToolMode::Adjust {
+                    adjust_bar(ui, app, width, rects);
                     return;
                 }
                 ui.vertical_centered(|ui| {
@@ -316,6 +366,92 @@ fn moving(ui: &mut Ui, app: &mut App, room: f32, rects: &mut Rects) {
     if button(ui, "confirm", Icon::Done, "Done", true) {
         app.act(Action::Confirm);
     }
+}
+
+fn cropping(ui: &mut Ui, app: &mut App, room: f32, rects: &mut Rects) {
+    const SHAPES: [(CropShape, &str, &str); 7] = [
+        (CropShape::Free, "crop free", "Free"),
+        (CropShape::Original, "crop original", "Original"),
+        (CropShape::Sides(1, 1), "crop square", "Square"),
+        (CropShape::Sides(4, 3), "crop 4:3", "4:3"),
+        (CropShape::Sides(3, 4), "crop 3:4", "3:4"),
+        (CropShape::Sides(16, 9), "crop 16:9", "16:9"),
+        (CropShape::Sides(9, 16), "crop 9:16", "9:16"),
+    ];
+    let has_selection = app.has_selection;
+    let (canvas, Some(crop)) = (app.canvas, app.crop_mut()) else {
+        return;
+    };
+    let count = SHAPES.len() as f32;
+    let width = ((room - 4.0 * (count - 1.0)) / count).clamp(48.0, 72.0);
+    let height = look(ui).touch.max(32.0);
+    let row = width * count + 4.0 * (count - 1.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().button_padding.x = 2.0;
+        for (shape, name, text) in SHAPES {
+            let on = crop.shape() == shape;
+            let response = toggle_button(ui, on, text, vec2(width, height));
+            rects.insert(name, response.rect);
+            if response.clicked() {
+                crop.set_shape(shape);
+            }
+        }
+    });
+    let size = crop.size();
+    let hint = if crop.adds_room() {
+        "With empty room around the picture"
+    } else {
+        "Drag beyond the picture to add room"
+    };
+    let text = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let size = format!("{} x {} pixels", size.width, size.height);
+        ui.label(RichText::new(size).strong());
+        ui.label(RichText::new(hint).size(12.5));
+    };
+    let buttons = if has_selection { 4.0 } else { 3.0 };
+    // Beside the buttons if there is room for it.
+    let beside = row - buttons * 66.0;
+    if beside < 230.0 {
+        ui.vertical_centered(text);
+    }
+    let (mut frame, mut answer) = (false, None);
+    ui.horizontal(|ui| {
+        let mut across = row / buttons - 4.0;
+        if beside >= 230.0 {
+            ui.allocate_ui(vec2(beside, 56.0), |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(beside - 4.0);
+                    ui.add_space(8.0);
+                    text(ui);
+                });
+            });
+            across = 62.0;
+        }
+        let cell = vec2(across.min(90.0), 56.0);
+        let mut button = |ui: &mut Ui, name, icon, word, on, enabled| {
+            let response = labelled_icon(ui, icon, word, cell, on, enabled);
+            rects.insert(name, response.rect);
+            response.clicked() && enabled
+        };
+        if has_selection {
+            frame = button(ui, "crop selection", Icon::Box, "Selected", false, true);
+        }
+        let changed = crop.is_changed();
+        if button(ui, "crop reset", Icon::PutBack, "Reset", false, changed) {
+            *crop = crate::Crop::new(canvas);
+        }
+        if button(ui, "abandon", Icon::Close, "Cancel", false, true) {
+            answer = Some(Action::Abandon);
+        }
+        if button(ui, "confirm", Icon::Done, "Done", true, true) {
+            answer = Some(Action::Confirm);
+        }
+    });
+    if frame {
+        app.frame_selection();
+    }
+    answer.into_iter().for_each(|action| app.act(action));
 }
 
 fn combining(ui: &mut Ui, app: &mut App, mode: ToolMode, rects: &mut Rects) {

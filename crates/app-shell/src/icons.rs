@@ -47,6 +47,9 @@ pub enum Icon {
     PutBack,
     Play,
     Blur,
+    /// Sliders.
+    Adjust,
+    BlackWhite,
     /// Left to right.
     Flip,
     UpsideDown,
@@ -55,6 +58,7 @@ pub enum Icon {
     Invert,
     Cut,
     Deselect,
+    Crop,
 }
 
 /// Draw an icon into the middle of `rect`. The shapes are laid out on a 20 by 20 grid.
@@ -350,6 +354,20 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             arc(10.0, 12.3, 5.3, 5.3, -PI * 0.2, PI * 1.2);
             arc(10.0, 12.3, 2.4, 2.4, PI * 0.05, PI * 0.55);
         }
+        Icon::Adjust => {
+            for (y, knob) in [(4.5, 13.0), (10.0, 6.0), (15.5, 11.0)] {
+                line(&[(2.5, y), (17.5, y)]);
+                painter.circle_filled(at(knob, y), 2.5 * scale, color);
+            }
+        }
+        Icon::BlackWhite => {
+            arc(10.0, 10.0, 7.0, 7.0, 0.0, PI * 2.0);
+            let half = (0..=16).map(|i| {
+                let angle = PI * (0.5 + i as f32 / 16.0);
+                (10.0 + 7.0 * angle.cos(), 10.0 + 7.0 * angle.sin())
+            });
+            solid(&half.collect::<Vec<_>>());
+        }
         Icon::Flip => {
             line(&[(10.0, 2.5), (10.0, 17.5)]);
             closed(&[(7.5, 5.0), (7.5, 15.0), (2.0, 15.0)]);
@@ -374,6 +392,10 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(15.0, 3.0), (7.0, 13.0)]);
             arc(5.5, 14.8, 2.2, 2.2, 0.0, PI * 2.0);
             arc(14.5, 14.8, 2.2, 2.2, 0.0, PI * 2.0);
+        }
+        Icon::Crop => {
+            line(&[(5.5, 2.0), (5.5, 14.5), (18.0, 14.5)]);
+            line(&[(2.0, 5.5), (14.5, 5.5), (14.5, 18.0)]);
         }
     }
 }

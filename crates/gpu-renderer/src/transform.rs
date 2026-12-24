@@ -2,10 +2,11 @@ use crate::GpuContext;
 use crate::history::{BATCH, History, mapped_tiles, read_out};
 use crate::layer_tiles::LayerTiles;
 use crate::masks::Masks;
+use crate::picture::LoadedPicture;
 use crate::tile_pool::{TILE_FORMAT, TilePool, TileSlot};
 use bytemuck::{Pod, Zeroable};
 use core_engine::{CanvasSize, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
-use glam::{Affine2, Vec2};
+use glam::{Affine2, Mat2, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wgpu::*;
@@ -24,7 +25,7 @@ struct Job {
     samples: u32,
     vertical: u32,
     index: u32,
-    _pad: u32,
+    lod: f32,
 }
 
 /// Why nothing can be moved.
@@ -53,6 +54,12 @@ struct Moving {
     layer: LayerId,
     region: Option<Arc<Selection>>,
     lifted: TextureView,
+    /// How many versions of `lifted` there are, each half as large as the one before.
+    levels: u32,
+    /// This is a picture from outside, which is new to the canvas wherever it is.
+    is_new: bool,
+    /// There was no memory for some of it.
+    incomplete: bool,
     /// Of `lifted` on the canvas.
     origin: Vec2,
     size: Vec2,
@@ -279,6 +286,9 @@ impl TransformPass {
             layer,
             region,
             lifted,
+            levels: 1,
+            is_new: false,
+            incomplete: false,
             origin,
             size: end.min(canvas) - origin,
             bounds,
@@ -289,6 +299,46 @@ impl TransformPass {
             shown: None,
         });
         Ok(bounds)
+    }
+
+    /// Hold a picture from outside over an empty layer, as if it was lifted off it. Its place is
+    /// counted from the corner of the canvas.
+    pub fn hold(&mut self, layer: LayerId, picture: &LoadedPicture, change: Affine2) {
+        debug_assert!(self.moving.is_none());
+        let (width, height) = picture.size();
+        let size = Vec2::new(width as f32, height as f32);
+        self.moving = Some(Moving {
+            layer,
+            region: None,
+            lifted: picture.view.clone(),
+            levels: picture.levels,
+            is_new: true,
+            incomplete: false,
+            origin: Vec2::ZERO,
+            size,
+            bounds: [Vec2::ZERO, size],
+            holes: Vec::new(),
+            tiles: HashMap::new(),
+            covered: HashSet::new(),
+            change,
+            shown: None,
+        });
+    }
+
+    /// How many more tiles the next [`show`](Self::show) takes.
+    pub fn new_tiles_needed(&self, size: CanvasSize) -> usize {
+        let Some(moving) = self.moving.as_ref().filter(|m| m.has_changed()) else {
+            return 0;
+        };
+        let covered = moving.covers(size);
+        let mut wanted: HashSet<_> = covered.iter().chain(&moving.holes).collect();
+        wanted.retain(|coord| !moving.tiles.contains_key(coord));
+        wanted.len()
+    }
+
+    /// Whether some of what is moved is not shown, for lack of memory.
+    pub fn is_incomplete(&self) -> bool {
+        self.moving.as_ref().is_some_and(|m| m.incomplete)
     }
 
     /// Put the lifted paint somewhere else, counted from where it was at first.
@@ -314,13 +364,12 @@ impl TransformPass {
         let Some(mut moving) = self.moving.take() else {
             return;
         };
-        if moving.shown == Some(moving.change)
-            || (moving.shown.is_none() && moving.change == Affine2::IDENTITY)
-        {
+        if !moving.has_changed() {
             self.moving = Some(moving);
             return;
         }
         moving.shown = Some(moving.change);
+        moving.incomplete = false;
         let covered = moving.covers(size);
         let mut wanted: Vec<_> = covered.iter().chain(&moving.holes).copied().collect();
         wanted.sort_unstable();
@@ -337,12 +386,7 @@ impl TransformPass {
         });
 
         let back = moving.change.inverse();
-        let shrunk = back
-            .matrix2
-            .x_axis
-            .length()
-            .max(back.matrix2.y_axis.length());
-        let samples = (shrunk - 0.01).ceil().clamp(1.0, MAX_SAMPLES) as u32;
+        let (samples, lod) = sampling(back.matrix2, moving.levels);
         let back = Affine2::from_translation(-moving.origin) * back;
         let (mut jobs, mut dirty) = (Vec::new(), Vec::new());
         for coord in wanted {
@@ -351,6 +395,7 @@ impl TransformPass {
             if !known {
                 let Ok(live) = history.alloc(gpu, pool) else {
                     log::error!("out of tile memory, part of what is moved is missing");
+                    moving.incomplete = true;
                     continue;
                 };
                 let base = tiles.set(id, Some(live));
@@ -384,6 +429,7 @@ impl TransformPass {
                 origin: [x, y],
                 size: moving.size.to_array(),
                 samples,
+                lod,
                 ..Default::default()
             });
             dirty.push(coord);
@@ -416,7 +462,7 @@ impl TransformPass {
         let Some(moving) = self.moving.take() else {
             return Vec::new();
         };
-        let keep = keep && moving.change != Affine2::IDENTITY;
+        let keep = keep && (moving.is_new || moving.change != Affine2::IDENTITY);
         let layer = moving.layer;
         let mut replaced = Vec::new();
         for (coord, tile) in moving.tiles {
@@ -474,9 +520,36 @@ impl TransformPass {
 }
 
 impl Moving {
+    /// Since it was shown.
+    fn has_changed(&self) -> bool {
+        match self.shown {
+            Some(shown) => shown != self.change,
+            None => self.is_new || self.change != Affine2::IDENTITY,
+        }
+    }
+
+    /// Whether a tile gets some of the picture. The box around a turned one is much larger.
+    fn reaches(&self, coord: TileCoord) -> bool {
+        let [x, y] = coord.origin().map(|v| v as f32);
+        let (lo, hi) = (
+            Vec2::new(x, y) - 1.0,
+            Vec2::new(x, y) + TILE_SIZE as f32 + 1.0,
+        );
+        let back = self.change.inverse();
+        let corners = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]
+            .map(|p| back.transform_point2(p));
+        let lo = corners.into_iter().reduce(Vec2::min).unwrap();
+        let hi = corners.into_iter().reduce(Vec2::max).unwrap();
+        // The soft edge is half a pixel of the picture wide.
+        hi.cmpgt(self.bounds[0] - 0.5).all() && lo.cmplt(self.bounds[1] + 0.5).all()
+    }
+
     /// The tiles that the paint may reach where it is now.
     fn covers(&self, size: CanvasSize) -> HashSet<TileCoord> {
-        let [lo, hi] = self.bounds;
+        let [mut lo, mut hi] = self.bounds;
+        if self.is_new {
+            (lo, hi) = (lo - 0.5, hi + 0.5);
+        }
         let corners = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]
             .map(|p| self.change.transform_point2(p));
         // Soft edges reach half a pixel further.
@@ -491,8 +564,25 @@ impl Moving {
         let xs = range(lo.x, hi.x, cols);
         range(lo.y, hi.y, rows)
             .flat_map(|y| xs.clone().map(move |x| TileCoord { x, y }))
+            .filter(|coord| !self.is_new || self.reaches(*coord))
             .collect()
     }
+}
+
+/// How often to look at the picture for each pixel, and at which of its smaller versions, given
+/// the way from the canvas to the picture.
+fn sampling(back: Mat2, levels: u32) -> (u32, f32) {
+    let shrunk = back.x_axis.length().max(back.y_axis.length());
+    // If only one side is shrunk, the other one should stay sharp.
+    let least = back.row(0).length().min(back.row(1).length());
+    let level = least
+        .log2()
+        .floor()
+        .max((shrunk / MAX_SAMPLES).log2().ceil())
+        .clamp(0.0, (levels - 1) as f32);
+    let left = shrunk / level.exp2();
+    let samples = (left - 0.01).ceil().clamp(1.0, MAX_SAMPLES);
+    (samples as u32, level)
 }
 
 /// For each tile that has something on it once the canvas is mirrored, where that comes from.
@@ -520,7 +610,7 @@ pub fn flip_sources(
 }
 
 /// The smallest box around all paint that is selected, reading it back from the GPU.
-fn painted_bounds(
+pub fn painted_bounds(
     gpu: &GpuContext,
     size: CanvasSize,
     pool: &TilePool,

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
 
 /// Pixels each way.
-const SIDES: RangeInclusive<u32> = 16..=8192;
+pub(crate) const SIDES: RangeInclusive<u32> = 16..=8192;
 const DPI: RangeInclusive<u32> = 36..=1200;
 const COLUMN: f32 = 300.0;
 const ROW: f32 = 40.0;

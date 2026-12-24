@@ -75,6 +75,7 @@ impl Java {
             ShellRequest::HandOver(file) => ask(4, &path(&file)),
             ShellRequest::ShowFile(file) => ask(5, &path(&file)),
             ShellRequest::Quit => ask(6, ""),
+            ShellRequest::ChoosePicture => ask(7, ""),
             ShellRequest::Keyboard(field) => {
                 let [left, top, right, bottom] = field.unwrap_or_default();
                 let mut values = vec![JValue::Bool(field.is_some() as jboolean)];
@@ -171,10 +172,12 @@ pub extern "system" fn Java_dev_icreate_NativeEngine_nativeCreate<'a>(
 fn report_panics(java: Arc<Java>) {
     std::panic::set_hook(Box::new(move |info| {
         log::error!("{info}");
-        // The search for QR codes gives up like this on odd pictures, which is taken care of.
+        // The search for QR codes gives up like this on odd pictures, and so may the thread that
+        // reads those for layers, which is taken care of.
         let expected = info
             .location()
-            .is_some_and(|place| place.file().contains("rqrr"));
+            .is_some_and(|place| place.file().contains("rqrr"))
+            || std::thread::current().name() == Some("picture");
         if !expected {
             java.failed(&info.to_string());
         }
@@ -464,6 +467,7 @@ pub unsafe extern "system" fn Java_dev_icreate_NativeEngine_nativeFile<'a>(
         (2, Some(_)) => FileCommand::ImportCodes(files),
         (3, Some(path)) => FileCommand::SetTip(path),
         (4, _) => FileCommand::Back,
+        (7, Some(path)) => FileCommand::AddPicture(path),
         _ => FileCommand::Cancelled,
     };
     // SAFETY: guaranteed by the caller.

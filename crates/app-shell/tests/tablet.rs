@@ -2,15 +2,15 @@
 
 use app_shell::{
     App, AppUi, BrushPreviews, CanvasOp, FileRequest, Gallery, GalleryInfo, Hand, InputEvent,
-    Interface, LayerOp, OwnBrush, PictureKey, SelectionOp, StatsInfo, Summary, TabletSettings,
-    ToolMode, UiInfo,
+    Interface, LayerOp, OwnBrush, PictureKey, Placement, SelectionOp, StatsInfo, Summary,
+    TabletSettings, ToolMode, UiInfo,
 };
 use core_engine::{
     CanvasSize, Combine, InputSample, LayerStack, Phase, PointerButton, Selection, Tool,
 };
 use document_io::{DocumentWriter, Meta, Picture};
 use glam::Vec2;
-use gpu_renderer::{GpuContext, Renderer, TileBudget, wgpu};
+use gpu_renderer::{GpuContext, LoadedPicture, Renderer, TileBudget, wgpu};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -40,6 +40,7 @@ struct Screen {
     previews: BrushPreviews,
     open_doc: Option<PathBuf>,
     now_ms: u64,
+    undo_steps: usize,
 }
 
 impl Screen {
@@ -74,6 +75,7 @@ impl Screen {
             previews,
             open_doc: None,
             now_ms: 1000,
+            undo_steps: 3,
         };
         screen.run();
         screen
@@ -100,7 +102,7 @@ impl Screen {
         let gpu = self.renderer.gpu.describe();
         let info = UiInfo {
             layers: &self.layers,
-            undo_steps: 3,
+            undo_steps: self.undo_steps,
             redo_steps: 2,
             document: "Untitled",
             unsaved: true,
@@ -408,6 +410,63 @@ fn everything_is_large_enough_for_a_finger() {
     assert!(s.ui.find("bring brushes").is_some());
     s.tap_gallery("bring brushes");
     assert!(s.ui.find("brush name").is_some());
+}
+
+#[test]
+fn a_picture_can_be_added_and_placed() {
+    let sizes = [
+        ((1280, 800), ""),
+        ((800, 1280), "-upright"),
+        ((1024, 520), "-low"),
+        ((420, 900), "-narrow"),
+    ];
+    for (size, suffix) in sizes {
+        let mut s = Screen::new(size, Some(Hand::Right));
+        s.tap("menu");
+        s.check_targets_min_48("menu with pictures");
+        s.shot(&format!("tablet-picture-menu{suffix}"));
+        // On low screens the list has to be moved first.
+        let entry = s.ui.find("add picture").unwrap();
+        if entry.y < size.1 as f32 - 30.0 {
+            s.tap("add picture");
+            assert_eq!(s.app.take_file_requests(), [FileRequest::AddPicture]);
+            assert!(s.ui.find("close panel").is_none(), "the menu is still open");
+        } else {
+            s.tap("close panel");
+        }
+
+        s.layers.add();
+        s.layers.add();
+        s.tap("layers");
+        s.check_targets_min_48("layers with pictures");
+        s.shot(&format!("tablet-picture-layers{suffix}"));
+        // The active layer comes first where only one fits.
+        if size.1 > 600 {
+            s.tap("picture layer");
+            assert_eq!(s.app.take_file_requests(), [FileRequest::AddPicture]);
+        }
+
+        let (width, height) = (1200, 1600);
+        let picture = landscape(width, height, 1.0);
+        let gpu = &s.renderer.gpu;
+        let picture = LoadedPicture::new(gpu, width, height, &picture.rgba).unwrap();
+        let start = Placement::fitted(Vec2::new(1200.0, 1600.0), 1.0, CanvasSize::new(1024, 1024));
+        let canvas = &mut s.renderer.canvas;
+        canvas
+            .begin_picture(gpu, &picture, "Holiday", start.change())
+            .unwrap();
+        s.app.place_picture(start);
+        s.layers = canvas.layers().clone();
+        canvas.flush_move(gpu);
+        canvas.set_marks(gpu, &s.app.marks(), 1.5);
+        s.ui.invalidate();
+        s.settle();
+        assert!(s.ui.find("close panel").is_none(), "in the way");
+        s.check_targets_min_48("placing a picture");
+        s.shot(&format!("tablet-picture-placing{suffix}"));
+        assert_eq!(s.tap("abandon"), [CanvasOp::PutBack]);
+        assert_eq!(s.app.mode(), ToolMode::Paint);
+    }
 }
 
 #[test]
@@ -886,9 +945,23 @@ impl Screen {
                 }
                 CanvasOp::Place => canvas.end_move(gpu, true),
                 CanvasOp::PutBack => canvas.end_move(gpu, false),
+                CanvasOp::FrameSelection => {
+                    self.app.frame(canvas.selection().map(|s| s.bounds()));
+                }
+                CanvasOp::Adjust => {
+                    let ready = canvas.begin_adjust(gpu).map_err(|_| "nothing");
+                    self.app.adjust_ready(ready);
+                }
+                CanvasOp::EndAdjust(adjustment) => {
+                    canvas.set_adjust(adjustment.unwrap_or_default(), false);
+                    canvas.end_adjust(gpu, adjustment.is_some());
+                }
                 _ => {}
             }
             canvas.flush_stroke(gpu);
+        }
+        if let Some(adjusting) = self.app.adjusting() {
+            canvas.set_adjust(adjusting.adjustment, adjusting.original);
         }
         self.app.has_selection = canvas.selection().is_some();
         canvas.set_marks(gpu, &self.app.marks(), 2.0);
@@ -1002,6 +1075,124 @@ fn tools_can_be_reached_and_used() {
 }
 
 #[test]
+fn colours_can_be_adjusted_on_every_screen() {
+    for (size, name) in [
+        ((1280, 800), "wide"),
+        ((800, 1280), "upright"),
+        ((1280, 560), "low"),
+        ((640, 360), "tiny"),
+        ((480, 900), "narrow"),
+    ] {
+        for hand in [Hand::Right, Hand::Left] {
+            let mut s = Screen::new(size, Some(hand));
+            let middle = Vec2::new(size.0 as f32, size.1 as f32) * 0.5;
+            s.app.active_brush_mut().size = 60.0;
+            s.app.set_rgb([0.8, 0.3, 0.2]);
+            let far = Vec2::new(60.0, 30.0);
+            s.drag(&[middle - far, middle, middle + far]);
+            s.work();
+            s.app.act(app_shell::Action::UseTool(ToolMode::Adjust));
+            assert_eq!(s.work(), [CanvasOp::Adjust]);
+            let fits = |s: &Screen, what: &str| {
+                let context = format!("adjust {what} {name} {hand:?}");
+                s.check_targets_min_48(&context);
+                let targets = s.ui.targets();
+                let ours = |name: &str| {
+                    let others = ["compare", "abandon", "confirm", "black and white"];
+                    let ends = [" slider", " tab", " colours"];
+                    others.contains(&name) || ends.iter().any(|end| name.ends_with(end))
+                };
+                for (i, (a, a_min, a_max)) in targets.iter().enumerate() {
+                    let fits = a_min.cmpge(Vec2::ZERO).all()
+                        && a_max.x <= size.0 as f32
+                        && a_max.y <= size.1 as f32;
+                    // On low screens, the settings of layers are scrolled to.
+                    let scrolled = size.1 < 600 && !ours(a);
+                    assert!(fits || scrolled, "{context}: {a} is off the screen");
+                    for (b, b_min, b_max) in &targets[..i] {
+                        let apart = a_max.cmple(b_min + 0.5) | b_max.cmple(a_min + 0.5);
+                        let fine = apart.any() || !(ours(a) || ours(b));
+                        assert!(fine, "{context}: {a} is under {b}");
+                    }
+                }
+            };
+            fits(&s, "alone");
+
+            // One after the other, with a finger. The canvas stays where it is.
+            let view = s.app.view;
+            for (i, dial) in ["hue", "saturation", "brightness", "contrast", "warmth"]
+                .into_iter()
+                .enumerate()
+            {
+                if s.ui.find(&format!("{dial} tab")).is_some() {
+                    s.tap(&format!("{dial} tab"));
+                }
+                let slider = s.ui.find(&format!("{dial} slider")).unwrap();
+                s.now_ms += 500;
+                let to = slider + Vec2::new(12.0 * (i + 1) as f32, 40.0);
+                for (phase, pos) in [(Phase::Down, slider), (Phase::Move, to), (Phase::Up, to)] {
+                    s.now_ms += 16;
+                    assert!(s.touch(Tool::Finger, 1, phase, pos, s.now_ms));
+                }
+            }
+            let a = s.app.adjusting().unwrap().adjustment;
+            let values = [a.hue, a.saturation, a.brightness, a.contrast, a.warmth];
+            assert!(values[1..].is_sorted_by(|a, b| a < b), "{values:?}");
+            assert!(values.iter().all(|v| *v > 0.0 && v.fract() == 0.0));
+            assert_eq!(s.app.view, view);
+            s.work();
+            if hand == Hand::Right {
+                s.shot(&format!("tablet-adjust-{name}"));
+            }
+
+            // As it was, for as long as it is held.
+            let compare = s.ui.find("compare").unwrap();
+            s.now_ms += 500;
+            s.touch(Tool::Finger, 1, Phase::Down, compare, s.now_ms);
+            assert!(s.app.adjusting().unwrap().original);
+            s.touch(Tool::Finger, 1, Phase::Up, compare, s.now_ms + 1500);
+            s.now_ms += 1500;
+            assert!(!s.app.adjusting().unwrap().original);
+
+            s.tap("black and white");
+            assert_eq!(s.app.adjusting().unwrap().adjustment.saturation, -100.0);
+            s.tap("black and white");
+            assert_eq!(s.app.adjusting().unwrap().adjustment.saturation, 0.0);
+            s.tap("reset colours");
+            assert!(s.app.adjusting().unwrap().adjustment.is_neutral());
+            s.tap("invert colours");
+            let negative = s.app.adjusting().unwrap().adjustment;
+            assert!(negative.invert);
+
+            // Beside an open panel.
+            if size.0 > 600 {
+                s.tap("layers");
+                s.run();
+                s.run();
+                fits(&s, "beside layers");
+                if hand == Hand::Right {
+                    s.shot(&format!("tablet-adjust-{name}-layers"));
+                }
+                s.tap("close panel");
+                s.run();
+            }
+            assert_eq!(s.tap("confirm"), [CanvasOp::EndAdjust(Some(negative))]);
+            assert_eq!(s.app.mode(), ToolMode::Paint);
+            // Undo does the same as Cancel, even in an artwork that was just opened.
+            s.undo_steps = 0;
+            for button in ["abandon", "undo"] {
+                s.app.act(app_shell::Action::UseTool(ToolMode::Adjust));
+                s.app.take_ops();
+                s.app.adjust_ready(Ok(()));
+                s.run();
+                s.run();
+                assert_eq!(s.tap(button), [CanvasOp::EndAdjust(None)]);
+            }
+        }
+    }
+}
+
+#[test]
 fn any_brush_can_erase() {
     let mut s = Screen::new((1280, 800), Some(Hand::Right));
     let painting = s.app.shelf.brush().clone();
@@ -1028,4 +1219,234 @@ fn any_brush_can_erase() {
     s.shot("tablet-eraser-stroke");
     s.tap("eraser brush");
     assert!(s.ui.find("erase tab").is_some());
+}
+
+#[test]
+fn the_canvas_can_be_cropped_and_resized() {
+    let sizes = [
+        ((1280, 800), ""),
+        ((800, 1280), "-upright"),
+        ((900, 480), "-low"),
+    ];
+    for (size, suffix) in sizes {
+        for hand in [Hand::Right, Hand::Left] {
+            let show = |s: &mut Screen, what: &str| {
+                let what = format!("{what} {size:?} {hand:?}");
+                s.check_targets_min_48(&what);
+                for (name, min, max) in s.ui.targets() {
+                    let fits = min.min_element() >= 0.0
+                        && max.x <= size.0 as f32
+                        && max.y <= size.1 as f32;
+                    assert!(fits, "{what}: {name} is off the screen");
+                }
+            };
+            let shot = |s: &mut Screen, what: &str| {
+                if hand == Hand::Right {
+                    s.shot(&format!("tablet-{what}{suffix}"));
+                }
+            };
+            let mut s = Screen::new(size, Some(hand));
+            s.app.active_brush_mut().size = 90.0;
+            let middle = Vec2::new(size.0 as f32, size.1 as f32) * 0.5;
+            s.drag(&[
+                middle + Vec2::new(-120.0, -100.0),
+                middle + Vec2::new(0.0, 60.0),
+                middle + Vec2::new(120.0, -100.0),
+            ]);
+            s.work();
+            s.ui.clear_notice();
+            s.tap("tools");
+            // It can be further down than there is room for.
+            for _ in 0..10 {
+                let at = s.ui.find("crop canvas").unwrap();
+                if at.y < size.1 as f32 - 60.0 {
+                    break;
+                }
+                let x = at.x;
+                let (top, low) = (size.1 as f32 * 0.35, size.1 as f32 * 0.75);
+                s.now_ms += 500;
+                for (i, y) in [low, low - 30.0, top].into_iter().enumerate() {
+                    let phase = if i == 0 { Phase::Down } else { Phase::Move };
+                    s.now_ms += 16;
+                    s.touch(Tool::Finger, 1, phase, Vec2::new(x, y), s.now_ms);
+                }
+                s.now_ms += 200;
+                s.touch(Tool::Finger, 1, Phase::Up, Vec2::new(x, top), s.now_ms);
+                s.settle();
+            }
+            shot(&mut s, "tools-canvas");
+            s.tap("crop canvas");
+            assert_eq!(s.app.mode(), ToolMode::Crop);
+            assert_eq!(s.ui.find("crop canvas"), None, "the panel closes");
+            s.work();
+            show(&mut s, "crop");
+            // All handles can be reached beside the buttons.
+            let handles = [0.0, 512.0, 1024.0].map(|y| [0.0, 512.0, 1024.0].map(|x| (x, y)));
+            for (x, y) in handles.into_iter().flatten() {
+                let pos = s.app.view.to_screen(Vec2::new(x, y));
+                s.now_ms += 500;
+                let taken = s.touch(Tool::Finger, 1, Phase::Down, pos, s.now_ms);
+                assert!(!taken && s.app.is_drawing(), "{size:?}: {x} {y}");
+                s.touch(Tool::Finger, 1, Phase::Up, pos, s.now_ms + 20);
+            }
+
+            // Smaller on one side, and larger on another.
+            let to_screen = |s: &Screen, x, y| s.app.view.to_screen(Vec2::new(x, y));
+            let (from, to) = (to_screen(&s, 0.0, 500.0), to_screen(&s, 300.0, 500.0));
+            s.drag(&[from, to]);
+            let (from, to) = (to_screen(&s, 1024.0, 512.0), to_screen(&s, 1150.0, 512.0));
+            s.drag(&[from, to]);
+            assert!(s.app.crop().unwrap().adds_room());
+            s.work();
+            show(&mut s, "crop");
+            shot(&mut s, "crop");
+            s.tap("crop 16:9");
+            let CanvasSize { width, height } = s.app.crop().unwrap().size();
+            assert_eq!((width, height), (1024, 576));
+            s.tap("crop square");
+            s.tap("crop reset");
+            assert!(!s.app.crop().unwrap().is_changed());
+            assert!(s.tap("abandon").is_empty() && s.app.crop().is_none());
+
+            // With something selected.
+            let around = [(200.0, 300.0), (700.0, 300.0), (500.0, 640.0)];
+            let around = around.map(|(x, y)| to_screen(&s, x, y));
+            s.app.set_mode(ToolMode::Lasso);
+            s.drag(&around);
+            s.work();
+            s.app.set_mode(ToolMode::Crop);
+            s.work();
+            let chosen = s.app.crop().unwrap().size();
+            assert!(chosen.width.abs_diff(500) < 5 && chosen.height.abs_diff(340) < 5);
+            show(&mut s, "crop-selected");
+            shot(&mut s, "crop-selected");
+            s.tap("crop reset");
+            assert_eq!(s.tap("crop selection"), [CanvasOp::FrameSelection]);
+            s.app.set_mode(ToolMode::Crop);
+            s.app
+                .crop_mut()
+                .unwrap()
+                .set_shape(app_shell::CropShape::Sides(1, 1));
+            s.app
+                .crop_mut()
+                .unwrap()
+                .set_frame([glam::IVec2::new(-20, 0), glam::IVec2::new(80, 50)]);
+            assert_eq!(
+                s.tap("confirm"),
+                [CanvasOp::Crop {
+                    origin: glam::IVec2::new(-20, 0),
+                    size: CanvasSize::new(100, 50),
+                }]
+            );
+
+            s.work();
+            s.app.asks_for_size = true;
+            s.run();
+            show(&mut s, "resize");
+            s.tap("size 200");
+            show(&mut s, "resize");
+            shot(&mut s, "resize");
+            assert_eq!(
+                s.tap("resize"),
+                [CanvasOp::Resize(CanvasSize::new(2048, 2048))]
+            );
+            assert_eq!(s.ui.find("resize"), None);
+            // Back closes it.
+            s.app.asks_for_size = true;
+            s.run();
+            assert!(s.ui.go_back());
+            s.run();
+            assert_eq!(s.ui.find("resize"), None);
+        }
+    }
+}
+
+#[test]
+fn the_tool_bar_and_panels_leave_each_other_room() {
+    let sizes = [(1280, 800), (800, 1280), (900, 480), (600, 960), (420, 900)];
+    for size in sizes {
+        for hand in [Hand::Right, Hand::Left] {
+            for tool in [ToolMode::Lasso, ToolMode::Liquify, ToolMode::Crop] {
+                let mut s = Screen::new(size, Some(hand));
+                let all = Selection::all(CanvasSize::new(1024, 1024));
+                s.renderer.canvas.select(&s.renderer.gpu, Some(all));
+                s.app.set_mode(tool);
+                s.work();
+                s.work();
+                let ours = |name: &str| {
+                    let ends = [" selected", " selection", "invert", "abandon", "confirm"];
+                    let starts = ["crop ", "liquify ", "select ", "deselect"];
+                    ends.iter().any(|end| name.ends_with(end))
+                        || starts.iter().any(|start| name.starts_with(start))
+                };
+                let bar = |s: &Screen| {
+                    let targets = s.ui.targets().into_iter();
+                    let targets = targets.filter(|(name, ..)| ours(name));
+                    targets
+                        .map(|(_, min, max)| (min, max))
+                        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                };
+                let alone = bar(&s);
+                assert!(alone.is_some());
+                s.tap("layers");
+                let context = format!("{tool:?} {size:?} {hand:?}");
+                s.check_targets_min_48(&context);
+                let panel = s.ui.find("layer row").unwrap();
+                if let Some((min, max)) = bar(&s) {
+                    // All of it, not only its buttons.
+                    let (left, right) = (panel.x - 186.0, panel.x + 186.0);
+                    let clear = min.x - 9.0 >= right || max.x + 9.0 <= left || min.y > 820.0;
+                    assert!(clear, "{context}: {min} {max}");
+                    let middle = Vec2::new((min.x + max.x) * 0.5, min.y - 5.0);
+                    for x in [min.x - 20.0, max.x + 20.0] {
+                        let beside = Vec2::new(x, middle.y + 20.0);
+                        let now = s.now_ms + 500;
+                        s.now_ms = now;
+                        let on_screen = x > 0.0 && x < size.0 as f32;
+                        let taken = on_screen && s.touch(Tool::Finger, 1, Phase::Down, beside, now);
+                        s.touch(Tool::Finger, 1, Phase::Cancel, beside, now + 10);
+                        let in_panel = min.y <= 820.0 && (left..=right).contains(&x);
+                        assert!(!taken || in_panel, "{context}: empty room at {beside}");
+                    }
+                } else {
+                    assert!(size.0 < 800, "{context}: no bar");
+                }
+                s.tap("close panel");
+                assert_eq!(bar(&s), alone, "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_gives_up_a_crop_of_a_new_canvas() {
+    let mut s = Screen::new((1280, 800), Some(Hand::Right));
+    s.undo_steps = 0;
+    s.app.set_mode(ToolMode::Crop);
+    s.run();
+    assert!(s.tap("undo").is_empty());
+    assert!(s.app.crop().is_none());
+}
+
+#[test]
+fn the_buttons_of_the_tray_fit_small_windows() {
+    for width in [1280, 940, 930, 810, 700] {
+        let mut s = Screen::new((width, 600), None);
+        s.ui = AppUi::new(Interface::Desktop);
+        let folder = sample_gallery("tray");
+        let gallery = Gallery::open(&folder.0, |_, _| {}).unwrap();
+        s.gallery = Some(GalleryState {
+            gallery,
+            pictures: channel().1,
+            outstanding: 0,
+        });
+        s.run();
+        for name in ["gallery", "menu", "undo", "tools", "color", "layers"] {
+            let (_, min, max) = (s.ui.targets().into_iter())
+                .find(|(n, ..)| n == name)
+                .unwrap();
+            let fits = min.x >= 0.0 && max.x <= width as f32;
+            assert!(fits, "{width}: {name} from {} to {}", min.x, max.x);
+        }
+    }
 }

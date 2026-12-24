@@ -1,6 +1,7 @@
 use wgpu::*;
 
-/// Everything that survives the window surface being destroyed.
+/// Everything that survives the window surface being destroyed. Clones share it.
+#[derive(Clone)]
 pub struct GpuContext {
     pub instance: Instance,
     pub adapter: Adapter,

@@ -1,14 +1,17 @@
 use crate::layer_tiles::LayerTiles;
 use crate::tile_pool::{PoolFull, TILE_BYTES, TilePool, TileSlot};
 use crate::{GpuContext, MemoryUse};
-use core_engine::{LayerStack, Selection, TileId};
-use std::collections::{HashSet, VecDeque};
+use core_engine::{CanvasSize, LayerStack, Selection, TileId};
+use glam::Affine2;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use wgpu::*;
 
 /// Tiles moved to RAM per batch, which bounds the readback buffer to 4 MB.
 pub const BATCH: usize = 16;
+/// Tiles on their way back to the GPU at once. They pile up in memory until they are submitted.
+const UPLOADS: usize = 64;
 /// Steps that only change layer settings take next to no memory, so they need a limit too.
 const MAX_STEPS: usize = 1000;
 
@@ -19,6 +22,9 @@ const MAX_STEPS: usize = 1000;
 pub struct History {
     undo: VecDeque<Step>,
     redo: Vec<Step>,
+    /// The step that is being made, undone or done again right now. Such steps can be larger
+    /// than what fits on the GPU, so their tiles may be moved to RAM like all others.
+    open: Option<Step>,
     next_id: u64,
     max_gpu_tiles: usize,
     max_ram_bytes: usize,
@@ -27,7 +33,16 @@ pub struct History {
     batches: Vec<Batch>,
     mapped: (Sender<u64>, Receiver<u64>),
     compressor: Sender<(TileKey, Vec<u8>)>,
-    compressed: Receiver<(TileKey, Box<[u8]>)>,
+    compressed: Receiver<(TileKey, Arc<[u8]>)>,
+}
+
+/// The whole canvas got another size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reshaped {
+    pub before: CanvasSize,
+    pub after: CanvasSize,
+    /// From where something was before to where it is after.
+    pub change: Affine2,
 }
 
 /// What a step changes besides tiles, as it was before.
@@ -38,6 +53,8 @@ pub struct Before {
     /// The whole canvas was mirrored, upside down if true. Takes no tiles, as doing it again is
     /// the way back. Whoever undoes the step has to do that.
     pub flip: Option<bool>,
+    /// Whoever undoes the step has to change the size.
+    pub reshaped: Option<Reshaped>,
 }
 
 struct Step {
@@ -51,8 +68,13 @@ struct Step {
 enum Saved {
     Empty,
     Gpu(TileSlot),
-    Ram(Box<[u8]>),
+    /// Compressed. Tiles that shared a slot share this as well.
+    Ram(Arc<[u8]>),
 }
+
+/// Tiles that were brought back from RAM, by where their data was. Keeping that is what makes
+/// sure that nothing else gets there in the meantime.
+type Restored = HashMap<*const u8, (Arc<[u8]>, TileSlot)>;
 
 #[derive(Clone, Copy)]
 struct TileKey {
@@ -85,6 +107,7 @@ impl History {
         Self {
             undo: VecDeque::new(),
             redo: Vec::new(),
+            open: None,
             next_id: 0,
             max_gpu_tiles,
             max_ram_bytes,
@@ -103,21 +126,64 @@ impl History {
         before: Before,
         pool: &mut TilePool,
     ) {
+        self.open(before);
+        for (tile, slot) in tiles {
+            self.add(tile, slot);
+        }
+        self.close(pool);
+    }
+
+    /// Start recording a step bit by bit. What it replaces can be moved to RAM at once.
+    pub fn open(&mut self, before: Before) {
+        debug_assert!(self.open.is_none());
+        let id = self.new_id();
+        self.open = Some(Step {
+            id,
+            tiles: Vec::new(),
+            before,
+        });
+    }
+
+    /// What a tile held before the open step changed it.
+    pub fn add(&mut self, tile: TileId, old: Option<TileSlot>) {
+        let step = self.open.as_mut().expect("open() comes first");
+        let saved = old.map_or(Saved::Empty, Saved::Gpu);
+        step.tiles.push((tile, saved));
+    }
+
+    /// The open step is complete.
+    pub fn close(&mut self, pool: &mut TilePool) {
+        let step = self.open.take().expect("open() comes first");
         for step in self.redo.drain(..) {
             forget(step, pool);
         }
-        let id = self.new_id();
-        self.undo.push_back(Step {
-            id,
-            tiles: tiles
-                .into_iter()
-                .map(|(tile, slot)| (tile, slot.map_or(Saved::Empty, Saved::Gpu)))
-                .collect(),
-            before,
-        });
+        self.undo.push_back(step);
         if self.undo.len() > MAX_STEPS {
             forget(self.undo.pop_front().unwrap(), pool);
         }
+    }
+
+    /// Give the open step up, and put everything back that it replaced. This cannot run out of
+    /// memory, as it takes no more than there was before.
+    pub fn take_back(&mut self, gpu: &GpuContext, pool: &mut TilePool, tiles: &mut LayerTiles) {
+        let step = self.open.as_ref().expect("open() comes first");
+        let ids: Vec<_> = step.tiles.iter().map(|(tile, _)| *tile).collect();
+        for id in &ids {
+            if let Some(new) = tiles.set(*id, None) {
+                pool.release(new);
+            }
+        }
+        let mut restored = Restored::new();
+        for (index, id) in ids.iter().enumerate() {
+            if self
+                .exchange(index, gpu, pool, tiles, &mut restored)
+                .is_err()
+            {
+                log::error!("{id:?} could not be restored");
+            }
+        }
+        // Holds nothing any more.
+        self.open = None;
     }
 
     /// Take a tile from the pool, moving undo steps to RAM if it is full.
@@ -139,6 +205,16 @@ impl History {
             self.undo.back()
         };
         step?.before.flip
+    }
+
+    /// How the size of the canvas changes with the step that the next undo, or redo, is about.
+    pub fn next_reshaped(&self, redo: bool) -> Option<Reshaped> {
+        let step = if redo {
+            self.redo.last()
+        } else {
+            self.undo.back()
+        };
+        step?.before.reshaped
     }
 
     /// How many tiles the next undo, or redo, has to bring back to the GPU.
@@ -166,14 +242,13 @@ impl History {
         let Some(step) = self.undo.pop_back() else {
             return false;
         };
-        match self.swap(step, gpu, pool, tiles, stack, selection) {
-            Ok(step) => self.redo.push(step),
-            Err(step) => {
-                self.undo.push_back(step);
-                return false;
-            }
+        let (step, done) = self.swap(step, gpu, pool, tiles, stack, selection);
+        if done {
+            self.redo.push(step);
+        } else {
+            self.undo.push_back(step);
         }
-        true
+        done
     }
 
     /// Like [`undo`](Self::undo).
@@ -188,50 +263,52 @@ impl History {
         let Some(step) = self.redo.pop() else {
             return false;
         };
-        match self.swap(step, gpu, pool, tiles, stack, selection) {
-            Ok(step) => self.undo.push_back(step),
-            Err(step) => {
-                self.redo.push(step);
-                return false;
-            }
+        let (step, done) = self.swap(step, gpu, pool, tiles, stack, selection);
+        if done {
+            self.undo.push_back(step);
+        } else {
+            self.redo.push(step);
         }
-        true
+        done
     }
 
-    /// Exchange what the step holds with what the canvas shows, or return it as it was.
+    /// Exchange what the step holds with what the canvas shows. Returns it as it was, and false,
+    /// if there is no memory for that.
     fn swap(
         &mut self,
-        mut step: Step,
+        step: Step,
         gpu: &GpuContext,
         pool: &mut TilePool,
         tiles: &mut LayerTiles,
         stack: &mut LayerStack,
         selection: &mut Option<Arc<Selection>>,
-    ) -> Result<Step, Step> {
-        let in_ram = |(_, saved): &&(TileId, Saved)| matches!(saved, Saved::Ram(_));
-        let needed = step.tiles.iter().filter(in_ram).count();
-        let mut slots = Vec::with_capacity(needed);
-        while slots.len() < needed {
-            let Ok(slot) = self.alloc(gpu, pool) else {
-                log::error!("out of tile memory, {needed} tiles cannot be restored");
-                slots.into_iter().for_each(|slot| pool.release(slot));
-                return Err(step);
-            };
-            slots.push(slot);
-        }
-        for (tile, saved) in &mut step.tiles {
-            let incoming = match saved {
-                Saved::Empty => None,
-                Saved::Gpu(slot) => Some(*slot),
-                Saved::Ram(data) => {
-                    let slot = slots.pop().expect("counted above");
-                    pool.write(&gpu.queue, slot, &decompress(data));
-                    tiles.stale_mips.insert(slot);
-                    Some(slot)
+    ) -> (Step, bool) {
+        let count = step.tiles.len();
+        self.open = Some(step);
+        // One after the other, as there may not be room for both versions of the whole canvas.
+        let mut restored = Restored::new();
+        let failed = (0..count).find(|&index| {
+            let done = self.exchange(index, gpu, pool, tiles, &mut restored);
+            done.is_err()
+        });
+        if let Some(failed) = failed {
+            log::error!("out of tile memory, {count} tiles cannot be exchanged");
+            let mut restored = Restored::new();
+            // Each of these has room, because it had on the way here.
+            for index in (0..failed).rev() {
+                if self
+                    .exchange(index, gpu, pool, tiles, &mut restored)
+                    .is_err()
+                {
+                    log::error!("a tile could not be put back");
                 }
-            };
-            let outgoing = tiles.set(*tile, incoming);
-            *saved = outgoing.map_or(Saved::Empty, Saved::Gpu);
+            }
+        }
+        let mut step = self.open.take().expect("it was put there above");
+        // The saved tiles are different ones now, so results still on their way are stale.
+        step.id = self.new_id();
+        if failed.is_some() {
+            return (step, false);
         }
         if let Some(other) = &mut step.before.stack {
             std::mem::swap(other, stack);
@@ -239,14 +316,57 @@ impl History {
         if let Some(other) = &mut step.before.selection {
             std::mem::swap(other, selection);
         }
-        // The saved tiles are different ones now, so results still on their way are stale.
-        step.id = self.new_id();
-        Ok(step)
+        (step, true)
+    }
+
+    /// Exchange a single tile of the open step.
+    fn exchange(
+        &mut self,
+        index: usize,
+        gpu: &GpuContext,
+        pool: &mut TilePool,
+        tiles: &mut LayerTiles,
+        restored: &mut Restored,
+    ) -> Result<(), PoolFull> {
+        let (tile, saved) = &self.open.as_ref().expect("a step is open").tiles[index];
+        let tile = *tile;
+        let incoming = match saved {
+            Saved::Empty => None,
+            Saved::Gpu(slot) => Some(*slot),
+            Saved::Ram(data) => {
+                let data = data.clone();
+                let slot = match restored.get(&data.as_ptr()) {
+                    Some((_, slot)) => pool.share(*slot),
+                    None => {
+                        let slot = self.alloc(gpu, pool)?;
+                        pool.write(&gpu.queue, slot, &decompress(&data));
+                        tiles.stale_mips.insert(slot);
+                        restored.insert(data.as_ptr(), (data, slot));
+                        if restored.len().is_multiple_of(UPLOADS) {
+                            gpu.queue.submit([]);
+                            gpu.wait_idle();
+                        }
+                        slot
+                    }
+                };
+                Some(slot)
+            }
+        };
+        let outgoing = tiles.set(tile, incoming);
+        let step = self.open.as_mut().expect("a step is open");
+        step.tiles[index].1 = outgoing.map_or(Saved::Empty, Saved::Gpu);
+        Ok(())
     }
 
     /// Steps in the order they should be moved out: furthest from the present first.
     fn oldest_first(&self) -> impl Iterator<Item = &Step> {
-        self.undo.iter().chain(&self.redo)
+        self.undo.iter().chain(&self.redo).chain(&self.open)
+    }
+
+    fn all_tiles_mut(&mut self) -> impl Iterator<Item = &mut Saved> {
+        let steps = self.undo.iter_mut().chain(&mut self.redo);
+        let steps = steps.chain(&mut self.open);
+        steps.flat_map(|step| step.tiles.iter_mut().map(|(_, saved)| saved))
     }
 
     fn gpu_tiles(&self) -> impl Iterator<Item = TileKey> + '_ {
@@ -268,12 +388,16 @@ impl History {
         let staying = on_gpu.saturating_sub(self.moving.len());
         let excess = staying.saturating_sub(self.max_gpu_tiles);
         if excess > 0 && self.batches.len() < 2 {
+            let mut seen = HashSet::new();
             let batch: Vec<_> = self
                 .gpu_tiles()
-                .filter(|key| !self.moving.contains(&key.slot))
+                .filter(|key| !self.moving.contains(&key.slot) && seen.insert(key.slot))
                 .take(excess.min(BATCH))
                 .collect();
-            self.start_batch(batch, gpu, pool);
+            // All that is left may share its slots with what is on its way already.
+            if !batch.is_empty() {
+                self.start_batch(batch, gpu, pool);
+            }
         }
         if !self.batches.is_empty()
             && let Err(e) = gpu.device.poll(PollType::Poll)
@@ -319,35 +443,53 @@ impl History {
     }
 
     /// Replace a saved GPU tile by its compressed copy, unless it was used in the meantime.
-    fn store(&mut self, key: TileKey, data: Box<[u8]>, pool: &mut TilePool) {
-        let saved = self
-            .undo
-            .iter_mut()
-            .chain(&mut self.redo)
-            .filter(|step| step.id == key.step)
-            .flat_map(|step| &mut step.tiles)
-            .find(|(tile, _)| *tile == key.tile)
-            .map(|(_, saved)| saved);
-        if let Some(saved @ Saved::Gpu(_)) = saved {
-            *saved = Saved::Ram(data);
-            pool.release(key.slot);
+    fn store(&mut self, key: TileKey, data: Arc<[u8]>, pool: &mut TilePool) {
+        let same = |other: TileKey| {
+            other.step == key.step && other.tile == key.tile && other.slot == key.slot
+        };
+        if self.gpu_tiles().any(same) {
+            self.replace(key.slot, &data, pool);
         }
     }
 
-    /// Move some GPU tiles to RAM right now, waiting for the GPU. Returns false if undo holds
-    /// none. May free nothing, if the tiles are shared.
+    /// Use the compressed copy of a slot wherever undo has it. Doing that for all at once is
+    /// what frees the slot, and what remembers that they are the same.
+    fn replace(&mut self, slot: TileSlot, data: &Arc<[u8]>, pool: &mut TilePool) {
+        for saved in self.all_tiles_mut() {
+            if matches!(saved, Saved::Gpu(own) if *own == slot) {
+                *saved = Saved::Ram(data.clone());
+                pool.release(slot);
+            }
+        }
+    }
+
+    /// Move some GPU tiles to RAM right now, waiting for the GPU. Returns false if that would
+    /// free nothing, because undo holds none, or only such that are in use elsewhere.
     pub fn evict(&mut self, gpu: &GpuContext, pool: &mut TilePool) -> bool {
-        let batch: Vec<_> = self.gpu_tiles().take(BATCH).collect();
+        let mut uses: HashMap<TileSlot, u32> = HashMap::new();
+        for key in self.gpu_tiles() {
+            *uses.entry(key.slot).or_default() += 1;
+        }
+        let mut batch: Vec<TileSlot> = Vec::new();
+        for TileKey { slot, .. } in self.gpu_tiles() {
+            if batch.len() == BATCH {
+                break;
+            }
+            // Only once, however often it is used.
+            if uses.remove(&slot) == Some(pool.owners(slot)) {
+                batch.push(slot);
+            }
+        }
         if batch.is_empty() {
             return false;
         }
-        let buffer = read_out(batch.iter().map(|key| key.slot), gpu, pool);
+        let buffer = read_out(batch.iter().copied(), gpu, pool);
         buffer
             .slice(..)
             .map_async(MapMode::Read, |r| r.expect("undo readback failed"));
         gpu.wait_idle();
-        for (key, pixels) in batch.into_iter().zip(mapped_tiles(&buffer)) {
-            self.store(key, compress(&pixels), pool);
+        for (slot, pixels) in batch.into_iter().zip(mapped_tiles(&buffer)) {
+            self.replace(slot, &compress(&pixels), pool);
         }
         true
     }
@@ -366,7 +508,8 @@ impl History {
         self.oldest_first()
             .flat_map(|step| &step.tiles)
             .map(|(_, saved)| match saved {
-                Saved::Ram(data) => data.len(),
+                // Together, those that share it come to its size.
+                Saved::Ram(data) => data.len() / Arc::strong_count(data),
                 _ => 0,
             })
             .sum()
@@ -418,7 +561,7 @@ pub fn mapped_tiles(buffer: &Buffer) -> Vec<Vec<u8>> {
     mapped.chunks(TILE_BYTES).map(<[u8]>::to_vec).collect()
 }
 
-fn compress(pixels: &[u8]) -> Box<[u8]> {
+fn compress(pixels: &[u8]) -> Arc<[u8]> {
     lz4_flex::compress(pixels).into()
 }
 

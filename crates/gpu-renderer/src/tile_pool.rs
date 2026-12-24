@@ -163,6 +163,10 @@ impl TilePool {
         slot
     }
 
+    pub fn owners(&self, slot: TileSlot) -> u32 {
+        self.owners[slot.0 as usize]
+    }
+
     pub fn is_shared(&self, slot: TileSlot) -> bool {
         self.owners[slot.0 as usize] > 1
     }

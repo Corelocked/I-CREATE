@@ -21,6 +21,8 @@ const PART: usize = 64;
 /// Parts next to each other in the JPEG files.
 const COLUMNS: usize = 16;
 const QUALITY: u8 = 86;
+/// Beside pictures that have another shape than the film.
+const AROUND: [u8; 3] = [46, 46, 50];
 /// Beyond either of these, every other step is left out.
 const MAX_STEPS: usize = 2400;
 const MAX_BYTES: usize = 24 << 20;
@@ -67,6 +69,19 @@ impl Film {
         self.steps.is_empty()
     }
 
+    /// How large a picture of the canvas is in it. If the canvas was cropped since the film
+    /// began, there can be room left on two sides.
+    pub fn fit(frame: (u32, u32), canvas: CanvasSize) -> (u32, u32) {
+        let (width, height) = (frame.0 as f64, frame.1 as f64);
+        let zoom = (width / canvas.width as f64).min(height / canvas.height as f64);
+        let side = |v: u32, room: u32| {
+            let side = (v as f64 * zoom).round().max(1.0) as u32;
+            // That much is only rounding.
+            if side + 1 >= room { room } else { side }
+        };
+        (side(canvas.width, frame.0), side(canvas.height, frame.1))
+    }
+
     fn columns(&self) -> usize {
         self.width.div_ceil(PART)
     }
@@ -90,9 +105,9 @@ impl Film {
         out
     }
 
-    /// `None` if it is not from here, or not of this canvas. Damaged pictures only show up
-    /// when playing it.
-    pub fn read(bytes: &[u8], canvas: CanvasSize) -> Option<Self> {
+    /// `None` if it is not from here. The canvas may have had another size when it began.
+    /// Damaged pictures only show up when playing it.
+    pub fn read(bytes: &[u8]) -> Option<Self> {
         fn number(rest: &mut &[u8]) -> Option<usize> {
             let (value, after) = rest.split_first_chunk::<4>()?;
             *rest = after;
@@ -101,13 +116,16 @@ impl Film {
         let mut rest = bytes.strip_prefix(MAGIC)?;
         let (width, height) = (number(&mut rest)?, number(&mut rest)?);
         let stride = number(&mut rest)?;
-        let mut film = Self {
-            stride: u32::try_from(stride).ok()?.clamp(1, 1 << 16),
-            ..Self::new(canvas)
-        };
-        if (width, height) != (film.width, film.height) {
+        let sides = 1..=MAX_SIDE as usize;
+        if !(sides.contains(&width) && sides.contains(&height)) {
             return None;
         }
+        let mut film = Self {
+            width,
+            height,
+            steps: Vec::new(),
+            stride: u32::try_from(stride).ok()?.clamp(1, 1 << 16),
+        };
         let count = film.columns() * height.div_ceil(PART);
         while !rest.is_empty() {
             let (parts, length) = (number(&mut rest)?, number(&mut rest)?);
@@ -137,6 +155,24 @@ impl Film {
         );
         let (w, h) = (PART.min(self.width - x), PART.min(self.height - y));
         (y * self.width + x, w, h)
+    }
+
+    /// As RGB, in the middle of the frame.
+    fn framed(&self, rgba: &[u8], (width, height): (u32, u32)) -> Option<Vec<u8>> {
+        let (width, height) = (width as usize, height as usize);
+        let fits = width <= self.width && height <= self.height;
+        if !fits || width == 0 || rgba.len() != width * height * 4 {
+            return None;
+        }
+        let mut rgb = AROUND.repeat(self.width * self.height);
+        let first = (self.height - height) / 2 * self.width + (self.width - width) / 2;
+        for (y, line) in rgba.chunks(width * 4).enumerate() {
+            let target = &mut rgb[(first + y * self.width) * 3..][..width * 3];
+            for (to, from) in target.chunks_mut(3).zip(line.chunks(4)) {
+                to.copy_from_slice(&from[..3]);
+            }
+        }
+        Some(rgb)
     }
 
     /// Add what is different between two pictures, both RGB. Without the first one all of it is.
@@ -267,8 +303,8 @@ fn sheet(parts: usize) -> (usize, usize) {
 }
 
 enum Job {
-    /// RGBA8 without transparency.
-    Picture(Vec<u8>),
+    /// RGBA8 without transparency, and its size.
+    Picture(Vec<u8>, (u32, u32)),
     Copy(Sender<Film>),
 }
 
@@ -303,9 +339,10 @@ impl Recorder {
         }
     }
 
-    pub fn picture(&self, rgba: Vec<u8>) {
+    /// It must not be larger than the film.
+    pub fn picture(&self, rgba: Vec<u8>, size: (u32, u32)) {
         self.waiting.fetch_add(1, Ordering::AcqRel);
-        self.send(Job::Picture(rgba));
+        self.send(Job::Picture(rgba, size));
     }
 
     /// Whether it is still working on earlier pictures.
@@ -330,10 +367,8 @@ fn record(mut film: Film, jobs: &Receiver<Job>, waiting: &AtomicUsize, stride: &
     let mut last: Option<Vec<u8>> = None;
     for job in jobs {
         match job {
-            Job::Picture(rgba) => {
-                let pixels = rgba.as_chunks::<4>().0.iter();
-                let rgb: Vec<u8> = pixels.flat_map(|p| [p[0], p[1], p[2]]).collect();
-                if rgb.len() == film.width * film.height * 3 {
+            Job::Picture(rgba, size) => {
+                if let Some(rgb) = film.framed(&rgba, size) {
                     film.push(last.as_deref(), &rgb);
                     last = Some(rgb);
                     stride.store(film.stride as usize, Ordering::Release);
@@ -372,9 +407,9 @@ pub(crate) mod tests {
     pub(crate) fn film(steps: usize) -> Film {
         let recorder = Recorder::new(Film::new(CANVAS));
         for step in 0..steps {
-            recorder.picture(picture(step));
+            recorder.picture(picture(step), (300, 170));
             // Nothing new.
-            recorder.picture(picture(step));
+            recorder.picture(picture(step), (300, 170));
         }
         let film = recorder.copy().recv().unwrap();
         assert!(!recorder.is_busy());
@@ -394,7 +429,7 @@ pub(crate) mod tests {
     fn plays_what_was_recorded() {
         let film = film(12);
         assert_eq!(film.len(), 12);
-        let film = Film::read(&film.write(), CANVAS).unwrap();
+        let film = Film::read(&film.write()).unwrap();
         let mut shown = 0;
         film.play(12, |i, rgb| {
             looks_like(rgb, &picture(i));
@@ -438,17 +473,21 @@ pub(crate) mod tests {
     #[test]
     fn damaged_recordings_are_no_problem() {
         let bytes = film(5).write();
-        assert!(Film::read(&bytes, CanvasSize::new(400, 300)).is_none());
+        for (at, side) in [(5, 0), (9, 1281), (9, u32::MAX)] {
+            let mut bytes = bytes.clone();
+            bytes[at..at + 4].copy_from_slice(&u32::to_le_bytes(side));
+            assert!(Film::read(&bytes).is_none(), "{side}");
+        }
         for end in 0..bytes.len() {
             // Only whole steps count.
-            if let Some(film) = Film::read(&bytes[..end], CANVAS) {
+            if let Some(film) = Film::read(&bytes[..end]) {
                 film.play(3, |_, _| true);
             }
         }
         for i in (0..bytes.len()).step_by(3) {
             let mut bytes = bytes.clone();
             bytes[i] ^= 0x5a;
-            if let Some(film) = Film::read(&bytes, CANVAS) {
+            if let Some(film) = Film::read(&bytes) {
                 film.play(5, |_, _| true);
             }
         }
@@ -459,5 +498,41 @@ pub(crate) mod tests {
         let film = Film::new(CanvasSize::new(4096, 2000));
         assert_eq!(film.size(), (1280, 625));
         assert_eq!(Film::new(CanvasSize::new(1, 32768)).size(), (1, 1280));
+    }
+
+    #[test]
+    fn pictures_of_another_shape_are_framed() {
+        let frame = Film::new(CANVAS).size();
+        // The same shape, and one that is off by the last bit.
+        for (width, height) in [(300, 170), (3000, 1700), (151, 85)] {
+            let size = Film::fit(frame, CanvasSize::new(width, height));
+            assert_eq!(size, (300, 170));
+        }
+        assert_eq!(Film::fit(frame, CanvasSize::new(50, 100)), (85, 170));
+        assert_eq!(Film::fit(frame, CanvasSize::new(8192, 16)), (300, 1));
+
+        // It goes on with what was saved.
+        let film = Film::read(&film(3).write()).unwrap();
+        let recorder = Recorder::new(film);
+        recorder.picture([200, 10, 10, 255].repeat(85 * 170), (85, 170));
+        // Not what was agreed.
+        recorder.picture(vec![0; 40], (85, 170));
+        recorder.picture(vec![0; 400 * 170 * 4], (400, 170));
+        recorder.picture(picture(8), (300, 170));
+        let film = recorder.copy().recv().unwrap();
+        assert_eq!((film.len(), film.size()), (5, (300, 170)));
+        film.play(5, |i, rgb| {
+            let near = |x: usize, y: usize, color: [u8; 3]| {
+                let at = &rgb[(y * 300 + x) * 3..][..3];
+                at.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 12)
+            };
+            if i == 3 {
+                assert!(near(150, 5, [200, 10, 10]) && near(150, 165, [200, 10, 10]));
+                assert!(near(20, 80, AROUND) && near(280, 80, AROUND));
+            } else if i == 4 {
+                looks_like(rgb, &picture(8));
+            }
+            true
+        });
     }
 }

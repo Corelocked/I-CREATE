@@ -2,7 +2,7 @@
 
 use crate::OwnBrush;
 use brush_engine::{Brush, Dab, SmearKind, Stroke, StrokePoint};
-use core_engine::ViewTransform;
+use core_engine::{CanvasSize, ViewTransform};
 use glam::{Affine2, Vec2, vec2};
 use gpu_renderer::Mark;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
@@ -27,6 +27,8 @@ pub enum ToolMode {
     Blur,
     /// Move paint as if it were liquid.
     Liquify,
+    /// Change the colours of a layer, or of what is selected of it.
+    Adjust,
     Pick,
     /// Draw around something to select it.
     Lasso,
@@ -43,6 +45,8 @@ pub enum ToolMode {
     Line,
     Rectangle,
     Ellipse,
+    /// Choose which part of the plane the canvas is.
+    Crop,
 }
 
 impl ToolMode {
@@ -140,6 +144,23 @@ impl Placement {
             offset: Vec2::ZERO,
             angle: 0.0,
             scale: Vec2::ONE,
+        }
+    }
+
+    /// A picture of this size in the middle of the canvas, made smaller if it does not fit.
+    /// `reduced` is how many times larger it was, which it can be again if there is room.
+    pub fn fitted(size: Vec2, reduced: f32, canvas: CanvasSize) -> Self {
+        let room = vec2(canvas.width as f32, canvas.height as f32);
+        let scale = (room / size).min_element().min(reduced);
+        let mut offset = (room - size) * 0.5;
+        if scale == 1.0 {
+            // Exactly on the pixels of the canvas.
+            offset = offset.round();
+        }
+        Self {
+            offset,
+            scale: Vec2::splat(scale),
+            ..Self::new([Vec2::ZERO, size])
         }
     }
 
@@ -419,6 +440,23 @@ mod tests {
         p.flip(false);
         close(p.point(-Vec2::ONE), corner);
         assert_eq!(start.change(), Affine2::IDENTITY);
+    }
+
+    #[test]
+    fn pictures_start_in_the_middle_and_only_get_smaller() {
+        let canvas = CanvasSize::new(1000, 500);
+        for (size, reduced, scale, corner) in [
+            (vec2(301.0, 100.0), 1.0, 1.0, vec2(350.0, 200.0)),
+            (vec2(4000.0, 1000.0), 1.0, 0.25, vec2(0.0, 125.0)),
+            (vec2(1000.0, 5000.0), 3.0, 0.1, vec2(450.0, 0.0)),
+            // Larger than the canvas in its file, but not in memory.
+            (vec2(500.0, 125.0), 4.0, 2.0, vec2(0.0, 125.0)),
+        ] {
+            let p = Placement::fitted(size, reduced, canvas);
+            assert_eq!(p.scale, Vec2::splat(scale));
+            close(p.change().transform_point2(Vec2::ZERO), corner);
+            close(p.change().transform_point2(size), corner + size * scale);
+        }
     }
 
     #[test]

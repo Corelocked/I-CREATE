@@ -4,7 +4,7 @@ use crate::layer_tiles::LayerTiles;
 use crate::tile_pool::{PoolFull, TILE_FORMAT, TilePool, TileSlot};
 use bytemuck::{Pod, Zeroable};
 use core_engine::{
-    Background, BlendMode, ClipGroup, Layer, LayerStack, TILE_SIZE, TileCoord, TileId,
+    Background, BlendMode, CanvasSize, ClipGroup, Layer, LayerStack, TILE_SIZE, TileCoord, TileId,
 };
 use std::collections::{HashMap, HashSet};
 use wgpu::*;
@@ -12,7 +12,7 @@ use wgpu::*;
 /// Many layers on top of each other would add up the rounding errors of 8 bits.
 const WORK_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// Tiles that keep their flattened surroundings while being drawn on, 1 MB each at most.
-const MAX_CACHED: usize = 64;
+pub const MAX_CACHED: usize = 64;
 
 const SETTINGS_STRIDE: u64 = 256;
 /// Entries after those of the layers: copy unchanged, and the two sides of a merge.
@@ -302,6 +302,25 @@ impl Compositor {
             };
             self.shown.insert(coord, Shown { tile, fresh: true });
         }
+    }
+
+    /// How many more tiles it takes to show all of the canvas.
+    pub fn tiles_missing(
+        &mut self,
+        gpu: &GpuContext,
+        stack: &LayerStack,
+        tiles: &LayerTiles,
+        size: CanvasSize,
+    ) -> usize {
+        self.follow_stack(gpu, stack);
+        let flattened = |coord: &TileCoord| {
+            let shown = self.shown.get(coord).map(|shown| shown.tile);
+            matches!(shown, Some(ShownTile::Flattened(_)))
+        };
+        size.tiles()
+            .filter(|coord| !flattened(coord))
+            .filter(|&coord| plan(&self.groups_at(coord, stack, tiles), stack).is_none())
+            .count()
     }
 
     /// Give back flattened tiles that are not in view.

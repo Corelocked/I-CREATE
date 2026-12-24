@@ -490,6 +490,7 @@ fn shortcut(code: KeyCode, modifiers: ModifiersState, repeat: bool) -> Option<Ac
         KeyCode::KeyE if ctrl => Action::Export,
         KeyCode::KeyA if ctrl => Action::Selection(SelectionOp::All),
         KeyCode::KeyD if ctrl => Action::Selection(SelectionOp::Nothing),
+        KeyCode::KeyU if ctrl => Action::UseTool(ToolMode::Adjust),
         KeyCode::KeyI if ctrl && shift => Action::Selection(SelectionOp::Invert),
         _ if ctrl => return None,
         KeyCode::Delete => Action::Selection(SelectionOp::Erase),

@@ -10,8 +10,8 @@ import android.view.Surface;
 final class NativeEngine {
     // What the engine asks for.
     static final int OPEN = 0, IMPORT = 1, IMPORT_CODES = 2, CHOOSE_TIP = 3;
-    static final int HAND_OVER = 4, SHOW_FILE = 5, QUIT = 6;
-    // What it is told. Those above up to CHOOSE_TIP as well.
+    static final int HAND_OVER = 4, SHOW_FILE = 5, QUIT = 6, ADD_PICTURE = 7;
+    // What it is told. Those above up to CHOOSE_TIP, and ADD_PICTURE, as well.
     static final int BACK = 4, CANCELLED = 5;
 
     static final int PEN = 0, ERASER = 1, MOUSE = 2, FINGER = 3;

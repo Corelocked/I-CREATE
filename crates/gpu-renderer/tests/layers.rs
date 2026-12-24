@@ -501,11 +501,14 @@ fn undo_without_memory_changes_nothing() {
     for x in 0..2 {
         fill(&mut r, top, x, random.tile(), &mut pixels);
     }
+    // While saving, what is undone cannot make room for what comes back.
+    let snapshot = r.canvas.snapshot(&r.gpu);
     let revision = r.canvas.revision();
     assert!(!r.canvas.undo(&r.gpu));
     assert!(r.canvas.take_ran_out(), "the user has to hear about it");
     assert_eq!(r.canvas.revision(), revision);
     assert_eq!(r.canvas.memory_use().undo_steps, steps);
+    r.canvas.drop_snapshot(snapshot);
     assert_flat(&mut r, &pixels);
     // Once there is room, the step is still there.
     r.canvas.remove_layer(&r.gpu, top);
