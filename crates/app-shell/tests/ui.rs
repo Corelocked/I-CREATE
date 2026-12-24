@@ -351,3 +351,117 @@ fn a_finger_scrolls_the_layer_list() {
     assert!(changed.count() > 2_000, "nothing moved");
     assert_eq!(s.app.take_ops(), [], "a swipe is not a click");
 }
+
+#[test]
+fn a_finger_scrolls_the_brush_settings_without_changing_them() {
+    let mut s = Screen::new();
+    s.click("brush");
+    s.run();
+    let before = s.app.active_brush_mut().clone();
+    let swipe = |s: &mut Screen, by: Vec2| {
+        let at = s.ui.find("Spacing").unwrap();
+        s.with_tool(Tool::Finger, Phase::Down, at);
+        for i in 1..=10 {
+            s.with_tool(Tool::Finger, Phase::Move, at + by * i as f32);
+        }
+        s.with_tool(Tool::Finger, Phase::Up, at + by * 10.0);
+        s.run();
+        s.ui.find("Spacing").unwrap() - at
+    };
+    let moved = swipe(&mut s, Vec2::new(1.0, -8.0));
+    assert!((-90.0..-70.0).contains(&moved.y), "{moved}");
+    assert_eq!(*s.app.active_brush_mut(), before);
+
+    let moved = swipe(&mut s, Vec2::new(4.0, 1.0));
+    assert_eq!(moved, Vec2::ZERO);
+    assert!(s.app.active_brush_mut().spacing > 1.2);
+
+    // A tap goes straight there.
+    s.click("Spacing");
+    assert!((s.app.active_brush_mut().spacing - 1.005).abs() < 0.02);
+    s.shot("brush-settings");
+}
+
+#[test]
+fn many_brushes_and_palettes_fit() {
+    let mut s = Screen::new();
+    let imported = (0..70).map(|i| brush_engine::Brush {
+        name: format!("Imported brush with quite a long name {i}"),
+        missing_tip: (i % 3 == 0).then(|| "elsewhere".into()),
+        ..Default::default()
+    });
+    assert_eq!(s.app.shelf.add(imported.collect()), 70);
+    s.app.shelf.palettes.push(brush_io::Palette {
+        name: "Imported palette".into(),
+        colors: (0..90).map(|i| [i * 2, 90, 255 - i * 2]).collect(),
+    });
+    s.click("brush");
+    for _ in 0..3 {
+        s.run();
+    }
+    s.shot("many-brushes");
+    s.click("choose tip");
+    s.click("import");
+    let asked = s.app.take_file_requests();
+    assert_eq!(asked, [FileRequest::ChooseTip, FileRequest::Import]);
+
+    s.click("remove brush");
+    assert_eq!(s.app.shelf.brushes().len(), 76);
+    s.click("remove brush");
+    assert_eq!(s.app.shelf.brushes().len(), 75);
+    s.click("remove brush");
+    s.click("copy brush");
+    s.click("remove brush");
+    assert_eq!(s.app.shelf.brushes().len(), 76, "not asked again");
+
+    s.click("color");
+    s.run();
+    s.shot("palettes");
+}
+
+/// Draws every preset with the mouse, mostly for a human to look at.
+#[test]
+fn every_preset_draws() {
+    let mut s = Screen::new();
+    let count = s.app.shelf.brushes().len();
+    let mut before = s.shot("presets");
+    for index in 0..count {
+        s.app.choose_brush(index);
+        for i in 0..=60u64 {
+            let t = i as f32 / 60.0;
+            let phase = match i {
+                0 => Phase::Down,
+                60 => Phase::Up,
+                _ => Phase::Move,
+            };
+            s.app.handle(app_shell::InputEvent::Pointer(InputSample {
+                pointer_id: 1,
+                tool: Tool::Mouse,
+                phase,
+                button: PointerButton::Primary,
+                pos: Vec2::new(
+                    330.0 + 620.0 * t,
+                    150.0 + 110.0 * index as f32 + 25.0 * (t * 9.0).sin(),
+                ),
+                pressure: 1.0,
+                tilt: 0.0,
+                azimuth: 0.0,
+                timestamp: Duration::from_millis(i * 8),
+            }));
+        }
+        let (gpu, canvas) = (&s.renderer.gpu, &mut s.renderer.canvas);
+        for op in s.app.take_ops() {
+            match op {
+                CanvasOp::Begin(paint) => canvas.begin_stroke(gpu, paint),
+                CanvasOp::Dabs(dabs) => canvas.add_dabs(&dabs),
+                CanvasOp::End => canvas.end_stroke(gpu),
+                other => panic!("{other:?}"),
+            }
+        }
+        let after = s.shot("presets");
+        let pairs = before.chunks(4).zip(after.chunks(4));
+        let changed = pairs.filter(|(a, b)| a != b).count();
+        assert!(changed > 1500, "brush {index} changed {changed} px");
+        before = after;
+    }
+}

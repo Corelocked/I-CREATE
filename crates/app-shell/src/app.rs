@@ -1,4 +1,4 @@
-use crate::FileRequest;
+use crate::{FileRequest, Shelf};
 use brush_engine::{Brush, Dab, Paint, Stroke, StrokePoint, predict};
 use core_engine::{
     Background, CanvasSize, Hsv, InputSample, Layer, LayerId, Phase, PointerButton, Tool,
@@ -164,8 +164,7 @@ pub struct App {
     /// Whether the active layer can be seen. Nobody means to draw on one that cannot.
     pub layer_visible: bool,
     pub pen: PenStatus,
-    brushes: Vec<Brush>,
-    brush: usize,
+    pub shelf: Shelf,
     eraser: Brush,
     erasing: bool,
     color: Hsv,
@@ -199,8 +198,7 @@ impl App {
             show_stats: false,
             layer_visible: true,
             pen: PenStatus::default(),
-            brushes: Brush::presets(),
-            brush: 0,
+            shelf: Shelf::default(),
             eraser: Brush::eraser(),
             erasing: false,
             color: Hsv {
@@ -243,7 +241,7 @@ impl App {
         if self.erasing {
             &self.eraser
         } else {
-            &self.brushes[self.brush]
+            self.shelf.brush()
         }
     }
 
@@ -251,20 +249,12 @@ impl App {
         if self.erasing {
             &mut self.eraser
         } else {
-            &mut self.brushes[self.brush]
+            self.shelf.brush_mut()
         }
     }
 
-    pub fn brushes(&self) -> &[Brush] {
-        &self.brushes
-    }
-
-    pub fn brush_index(&self) -> usize {
-        self.brush
-    }
-
     pub fn choose_brush(&mut self, index: usize) {
-        self.brush = index.min(self.brushes.len() - 1);
+        self.shelf.choose(index);
         self.set_mode(ToolMode::Paint);
     }
 
@@ -428,7 +418,7 @@ impl App {
                 if self.mode() != ToolMode::Paint {
                     self.set_mode(ToolMode::Paint);
                 } else {
-                    self.brush = (self.brush + 1) % self.brushes.len();
+                    self.shelf.choose_next();
                 }
             }
             Action::UseEraser => self.set_mode(ToolMode::Erase),
@@ -693,12 +683,14 @@ impl App {
                 color: self.color(),
                 opacity: brush.opacity,
                 erase,
+                tip: brush.tip.clone(),
             }));
             self.drawing = Some(Drawing {
                 pointer_id: s.pointer_id,
                 tool: s.tool,
                 started: s.timestamp,
-                stroke: Stroke::new(brush),
+                // Any number will do, as long as no two strokes scatter alike.
+                stroke: Stroke::new(brush, s.timestamp.as_nanos() as u64),
                 recent: Vec::new(),
             });
             self.extend_stroke(point);

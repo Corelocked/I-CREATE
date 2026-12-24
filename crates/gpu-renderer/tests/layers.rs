@@ -16,6 +16,7 @@ const INK: Paint = Paint {
     color: [0.2, 0.4, 0.8],
     opacity: 0.7,
     erase: false,
+    tip: None,
 };
 
 struct Random(u32);
@@ -178,7 +179,7 @@ fn line(from: Vec2, to: Vec2) -> Vec<Dab> {
     let mut brush = Brush::presets().remove(0);
     brush.size = 60.0;
     let mut dabs = Vec::new();
-    let mut stroke = Stroke::new(brush);
+    let mut stroke = Stroke::new(brush, 1);
     for i in 0..=8 {
         let point = StrokePoint {
             pos: from.lerp(to, i as f32 / 8.0),
@@ -381,7 +382,7 @@ fn locked_alpha_recolours_without_spilling() {
         opacity: 1.0,
         ..INK
     };
-    draw(&mut r, solid, &across());
+    draw(&mut r, solid.clone(), &across());
     r.canvas.edit_layers(&r.gpu, |s| {
         s.background.visible = false;
         s.get_mut(id).unwrap().lock_alpha = true;
@@ -392,7 +393,7 @@ fn locked_alpha_recolours_without_spilling() {
         ..solid
     };
     let down = line(Vec2::new(250.0, 0.0), Vec2::new(250.0, 255.0));
-    draw(&mut r, red, &down);
+    draw(&mut r, red.clone(), &down);
     let after = show(&mut r);
     let changed = |i: usize| before[i * 4..][..4] != after[i * 4..][..4];
     let was_paint = |i: usize| before[i * 4] < before[i * 4 + 2];

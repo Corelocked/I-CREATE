@@ -13,6 +13,8 @@ brush-engine = { path = "crates/brush-engine" }
 gpu-renderer = { path = "crates/gpu-renderer" }
 app-shell = { path = "crates/app-shell" }
 document-io = { path = "crates/document-io" }
+brush-io = { path = "crates/brush-io" }
+switch-io = { path = "crates/switch-io" }
 
 bytemuck = { version = "1.25", features = ["derive"] }
 glam = { version = "0.34", features = ["bytemuck"] }

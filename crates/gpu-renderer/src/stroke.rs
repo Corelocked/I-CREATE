@@ -1,15 +1,18 @@
 use crate::GpuContext;
 use crate::layer_tiles::LayerTiles;
 use crate::tile_pool::{TILE_FORMAT, TilePool, TileSlot};
-use brush_engine::{Dab, Paint};
+use brush_engine::{Dab, Paint, TipImage};
 use bytemuck::{Pod, Zeroable};
 use core_engine::{CanvasSize, Layer, LayerId, TILE_SIZE, TileCoord, TileId};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 use wgpu::*;
 
 /// Low-flow brushes build up in steps far finer than 8 bits can hold.
 const MASK_FORMAT: TextureFormat = TextureFormat::R16Float;
+/// Tip images kept on the GPU, at most 1.4 MB each.
+const MAX_TIPS: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -39,7 +42,12 @@ struct PaintUniform {
 /// committing is just keeping the live tiles, and the originals are the undo step.
 pub struct StrokePass {
     dab_pipeline: RenderPipeline,
-    grain: BindGroup,
+    grain: TextureView,
+    tip_sampler: Sampler,
+    /// For brushes without an image.
+    no_tip: BindGroup,
+    /// Most recently used last.
+    tips: Vec<(Arc<TipImage>, BindGroup)>,
     composite_pipeline: RenderPipeline,
     composite_layout: BindGroupLayout,
     paint_buffer: Buffer,
@@ -55,6 +63,8 @@ pub struct StrokePass {
 
 struct Active {
     layer: LayerId,
+    /// What the dabs are drawn with.
+    tip: BindGroup,
     /// Whether tiles without paint stay that way.
     existing_only: bool,
     tiles: HashMap<TileCoord, StrokeTile>,
@@ -116,17 +126,22 @@ impl StrokePass {
             PrimitiveTopology::TriangleList,
             TILE_FORMAT.into(),
         );
-        let grain = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("grain"),
-            layout: &dab_pipeline.get_bind_group_layout(0),
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(&grain_texture(gpu)),
-            }],
+        let grain = grain_texture(gpu);
+        let tip_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("brush tip"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: MipmapFilterMode::Linear,
+            ..Default::default()
         });
+        let blank_tip = blank(device, TextureFormat::R8Unorm);
+        let no_tip = tip_group(device, &dab_pipeline, &grain, &blank_tip, &tip_sampler);
         Self {
             dab_pipeline,
             grain,
+            tip_sampler,
+            no_tip,
+            tips: Vec::new(),
             composite_layout: composite_pipeline.get_bind_group_layout(0),
             composite_pipeline,
             paint_buffer: device.create_buffer(&BufferDescriptor {
@@ -156,8 +171,13 @@ impl StrokePass {
                 _pad: [0; 2],
             }),
         );
+        let tip = match &paint.tip {
+            Some(image) => self.tip(gpu, image),
+            None => self.no_tip.clone(),
+        };
         self.active = Some(Active {
             layer: layer.id,
+            tip,
             existing_only: paint.erase || layer.lock_alpha,
             tiles: HashMap::new(),
             queued: Vec::new(),
@@ -165,6 +185,29 @@ impl StrokePass {
             tail_shown: Vec::new(),
             tail_changed: false,
         });
+    }
+
+    fn tip(&mut self, gpu: &GpuContext, image: &Arc<TipImage>) -> BindGroup {
+        let known = self
+            .tips
+            .iter()
+            .position(|(tip, _)| Arc::ptr_eq(tip, image));
+        let entry = match known {
+            Some(index) => self.tips.remove(index),
+            None => {
+                let view = tip_texture(gpu, image);
+                let device = &gpu.device;
+                let sampler = &self.tip_sampler;
+                let group = tip_group(device, &self.dab_pipeline, &self.grain, &view, sampler);
+                (image.clone(), group)
+            }
+        };
+        if self.tips.len() == MAX_TIPS {
+            self.tips.remove(0);
+        }
+        let group = entry.1.clone();
+        self.tips.push(entry);
+        group
     }
 
     pub fn is_active(&self) -> bool {
@@ -271,7 +314,7 @@ impl StrokePass {
                 };
                 let mut pass = begin_pass(&mut encoder, "dabs", view, load);
                 pass.set_pipeline(&self.dab_pipeline);
-                pass.set_bind_group(0, &self.grain, &[]);
+                pass.set_bind_group(0, &active.tip, &[]);
                 pass.set_vertex_buffer(0, self.instances.slice(..));
                 pass.draw(0..4, range);
             };
@@ -383,7 +426,7 @@ fn bin(
                 center: [dab.pos.x - x as f32, dab.pos.y - y as f32],
                 radii: dab.radii.to_array(),
                 axis: [dab.angle.cos(), dab.angle.sin()],
-                hardness: dab.hardness,
+                hardness: if dab.image { -1.0 } else { dab.hardness },
                 flow: dab.flow,
                 grain: dab.grain,
             });
@@ -397,6 +440,62 @@ fn bin(
             (coord, start..out.len() as u32)
         })
         .collect()
+}
+
+fn tip_group(
+    device: &Device,
+    pipeline: &RenderPipeline,
+    grain: &TextureView,
+    tip: &TextureView,
+    sampler: &Sampler,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("brush tip"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            view_entry(0, grain),
+            view_entry(1, tip),
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn tip_texture(gpu: &GpuContext, image: &TipImage) -> TextureView {
+    let extent = |side| Extent3d {
+        width: side,
+        height: side,
+        depth_or_array_layers: 1,
+    };
+    let texture = gpu.device.create_texture(&TextureDescriptor {
+        label: Some("brush tip"),
+        size: extent(image.side()),
+        mip_level_count: image.levels().len() as u32,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::R8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, pixels) in image.levels().iter().enumerate() {
+        let side = image.side() >> level;
+        gpu.queue.write_texture(
+            TexelCopyTextureInfo {
+                mip_level: level as u32,
+                ..texture.as_image_copy()
+            },
+            pixels,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side),
+                rows_per_image: None,
+            },
+            extent(side),
+        );
+    }
+    texture.create_view(&Default::default())
 }
 
 fn view_entry(binding: u32, view: &TextureView) -> BindGroupEntry<'_> {

@@ -9,12 +9,14 @@ workspace = true
 
 [dependencies]
 brush-engine.workspace = true
+brush-io.workspace = true
 core-engine.workspace = true
 document-io.workspace = true
 egui.workspace = true
 glam.workspace = true
 gpu-renderer.workspace = true
 log.workspace = true
+switch-io.workspace = true
 
 [dev-dependencies]
 png.workspace = true

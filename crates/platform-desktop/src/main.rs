@@ -193,6 +193,7 @@ impl Shell {
                 present: self.options.present,
                 frame_latency: self.options.latency,
                 session: self.session.as_ref().map(|s| s.path.clone()),
+                brushes: files::brush_folder().filter(|_| self.options.bench.is_none()),
                 on_request: Box::new(move |request| {
                     let _ = requests.send_event(UserEvent::Request(request));
                 }),

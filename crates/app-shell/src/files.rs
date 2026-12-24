@@ -28,6 +28,11 @@ pub enum FileRequest {
     Save,
     SaveAs,
     Export,
+    /// Brushes and palettes from other places.
+    Import,
+    ExportBrush,
+    /// A picture as the tip of the chosen brush.
+    ChooseTip,
 }
 
 /// Ways to put the current document away.
@@ -46,6 +51,9 @@ pub enum ShellRequest {
     /// With a suggested name.
     ChooseFileToSave(String),
     ChooseFileToExport(String),
+    ChooseFilesToImport,
+    ChooseFileToExportBrush(String),
+    ChooseTip,
     /// The user does not mind losing anything, or there is nothing to lose.
     Quit,
 }
@@ -55,6 +63,9 @@ pub enum FileCommand {
     Open(PathBuf),
     SaveAs(PathBuf),
     Export(PathBuf),
+    Import(Vec<PathBuf>),
+    ExportBrush(PathBuf),
+    SetTip(PathBuf),
     /// The user wants to end the program. Only needed if it does not save automatically.
     Quit,
     /// The user closed the dialog without choosing.
@@ -445,7 +456,7 @@ mod tests {
     }
 
     fn scribble(r: &mut Renderer, seed: usize) {
-        let mut stroke = Stroke::new(Brush::presets().swap_remove(seed % 3));
+        let mut stroke = Stroke::new(Brush::presets().swap_remove(seed % 3), 1);
         let mut dabs = Vec::new();
         for i in 0..12 {
             let t = (seed * 7 + i) as f32;
@@ -463,6 +474,7 @@ mod tests {
             color: [seed as f32 / 20.0, 0.3, 1.0 - seed as f32 / 20.0],
             opacity: 0.9,
             erase: false,
+            tip: None,
         };
         r.canvas.begin_stroke(&r.gpu, paint);
         r.canvas.add_dabs(&dabs);

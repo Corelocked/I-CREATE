@@ -1,5 +1,14 @@
-use crate::Brush;
+use crate::random::{Channel, random};
+use crate::{Brush, Follow};
 use glam::Vec2;
+use std::collections::VecDeque;
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+/// How far a fully turned up stabilizer trails behind the pen, in seconds.
+const MAX_LAG: f32 = 0.25;
+/// Width at the very tip of a taper. Thinner, the dabs would come apart.
+const TAPER_TIP: f32 = 0.15;
 
 /// A pointer sample in canvas space.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,12 +34,20 @@ pub struct Dab {
     pub hardness: f32,
     pub flow: f32,
     pub grain: f32,
+    /// Shaped by the brush's image instead of being round.
+    pub image: bool,
 }
 
 impl Dab {
     /// Half size of the axis-aligned box that contains this dab, with room for its soft edge.
     pub fn reach(&self) -> f32 {
-        self.radii.max_element() * (1.0 + 0.5 / self.radii.min_element())
+        let radius = if self.image {
+            // Up to the corners.
+            self.radii.length()
+        } else {
+            self.radii.max_element()
+        };
+        radius * (1.0 + 0.5 / self.radii.min_element())
     }
 }
 
@@ -40,23 +57,51 @@ impl Dab {
 /// the stroke and [`finish`](Self::finish) the clone to draw it provisionally.
 #[derive(Clone, Debug)]
 pub struct Stroke {
-    brush: Brush,
+    brush: Arc<Brush>,
+    /// Decides everything random.
+    seed: u64,
+    /// The latest sample, and the position that trails behind it.
+    stabilized: Option<(StrokePoint, Vec2)>,
     /// The last three samples, oldest first.
     recent: Vec<StrokePoint>,
     /// Distance to travel before the next dab.
     until_next: f32,
+    travelled: f32,
+    /// How many times dabs were placed.
+    steps: u32,
+    /// Close enough to the end to become thinner if the stroke ends now, with the distance
+    /// travelled up to there and how wide they are already at the start of the stroke.
+    held: VecDeque<(f32, f32, Dab)>,
 }
 
 impl Stroke {
-    pub fn new(brush: Brush) -> Self {
+    pub fn new(brush: Brush, seed: u64) -> Self {
         Self {
-            brush,
+            brush: Arc::new(brush),
+            seed,
+            stabilized: None,
             recent: Vec::with_capacity(4),
             until_next: 0.0,
+            travelled: 0.0,
+            steps: 0,
+            held: VecDeque::new(),
         }
     }
 
     pub fn push(&mut self, point: StrokePoint, dabs: &mut Vec<Dab>) {
+        let lag = self.brush.stabilizer.clamp(0.0, 1.0) * MAX_LAG;
+        let mut pos = point.pos;
+        if lag > 0.0 {
+            if let Some((last, trailing)) = self.stabilized {
+                let passed = (point.time - last.time).max(0.0) as f32;
+                pos = point.pos.lerp(trailing, (-passed / lag).exp());
+            }
+            self.stabilized = Some((point, pos));
+        }
+        self.add(StrokePoint { pos, ..point }, dabs);
+    }
+
+    fn add(&mut self, point: StrokePoint, dabs: &mut Vec<Dab>) {
         if let Some(last) = self.recent.last()
             && last.pos.distance_squared(point.pos) < 1e-4
         {
@@ -68,10 +113,12 @@ impl Stroke {
         }
         self.recent.push(point);
         match *self.recent.as_slice() {
-            // Mark the spot right away, so a tap leaves a dot.
+            // Mark the spot right away, so a tap leaves a dot. If its looks depend on where the
+            // stroke goes, that has to wait.
             [p] => {
-                dabs.push(self.dab(&p));
-                self.until_next = self.spacing(&p);
+                if !self.first_dab_waits() {
+                    self.stamp(&p, 0.0, dabs);
+                }
             }
             [_, _] => {}
             [a, b, c] => self.segment(mirror(&b, &a), a, b, c, dabs),
@@ -83,12 +130,65 @@ impl Stroke {
         }
     }
 
-    /// Draw the pending segment.
+    fn first_dab_waits(&self) -> bool {
+        self.brush.follow == Follow::Stroke || self.brush.taper_start > 0.0
+    }
+
+    /// Catch up with the pen and draw what is pending.
     pub fn finish(mut self, dabs: &mut Vec<Dab>) {
+        if let Some((last, _)) = self.stabilized {
+            self.add(last, dabs);
+        }
         match *self.recent.as_slice() {
+            [p] if self.steps == 0 => {
+                // Only a tap, which has no beginning or end to thin out.
+                self.without_tapers().stamp(&p, 0.0, dabs);
+                return;
+            }
             [a, b] => self.segment(mirror(&b, &a), a, b, mirror(&a, &b), dabs),
             [a, b, c] => self.segment(a, b, c, mirror(&b, &c), dabs),
             _ => {}
+        }
+        let (total, taper) = (self.travelled, self.brush.taper_end_length());
+        dabs.extend(self.held.iter().map(|&(at, start, mut dab)| {
+            if total > 0.0 {
+                // Where the two ends of a short stroke meet, the thinner one counts.
+                let end = taper_width((total - at) / taper);
+                dab.radii = thick_enough(dab.radii * (end.min(start) / start));
+            }
+            dab
+        }));
+        // Hardly anyone taps without moving at all, so a very short stroke is still a dot. It
+        // shrinks as the stroke becomes longer.
+        let tapered = self.brush.taper_start > 0.0 || self.brush.taper_end > 0.0;
+        let dot = 1.0 - total / self.brush.size;
+        if tapered
+            && total > 0.0
+            && dot > TAPER_TIP
+            && let [.., from, to] = *self.recent.as_slice()
+        {
+            let first = dabs.len();
+            let direction = (to.pos - from.pos).to_angle();
+            self.without_tapers().stamp(&to, direction, dabs);
+            for dab in &mut dabs[first..] {
+                dab.radii = thick_enough(dab.radii * dot);
+            }
+        }
+    }
+
+    fn without_tapers(mut self) -> Self {
+        let brush = Arc::make_mut(&mut self.brush);
+        (brush.taper_start, brush.taper_end) = (0.0, 0.0);
+        self
+    }
+
+    /// How wide the start of the stroke leaves a dab placed now.
+    fn start_width(&self) -> f32 {
+        let length = self.brush.taper_start * self.brush.size;
+        if length > 0.0 {
+            taper_width(self.travelled / length)
+        } else {
+            1.0
         }
     }
 
@@ -119,14 +219,42 @@ impl Stroke {
     fn straight(&mut self, from: &StrokePoint, to: &StrokePoint, dabs: &mut Vec<Dab>) {
         let length = from.pos.distance(to.pos);
         let mut travelled = 0.0;
+        let direction = (to.pos - from.pos).to_angle();
+        let before = self.travelled;
+        if self.steps == 0 && length > 0.0 {
+            self.stamp(from, direction, dabs);
+        }
         while travelled + self.until_next <= length {
             travelled += self.until_next;
             let mut at = lerp(from, to, travelled / length);
             at.pos = from.pos.lerp(to.pos, travelled / length);
-            dabs.push(self.dab(&at));
-            self.until_next = self.spacing(&at);
+            self.travelled = before + travelled;
+            self.stamp(&at, direction, dabs);
         }
         self.until_next -= length - travelled;
+        self.travelled = before + length;
+        let taper = self.brush.taper_end_length();
+        while let Some((at, _, dab)) = self.held.front()
+            && self.travelled - at >= taper
+        {
+            dabs.push(*dab);
+            self.held.pop_front();
+        }
+    }
+
+    /// Place the dabs that belong to one position.
+    fn stamp(&mut self, p: &StrokePoint, direction: f32, dabs: &mut Vec<Dab>) {
+        for copy in 0..self.brush.count.clamp(1, Brush::MAX_COUNT) {
+            let dab = self.dab(p, direction, copy);
+            if self.brush.taper_end > 0.0 {
+                self.held
+                    .push_back((self.travelled, self.start_width(), dab));
+            } else {
+                dabs.push(dab);
+            }
+        }
+        self.steps += 1;
+        self.until_next = self.spacing(p);
     }
 
     fn diameter(&self, p: &StrokePoint) -> f32 {
@@ -136,26 +264,48 @@ impl Stroke {
 
     fn spacing(&self, p: &StrokePoint) -> f32 {
         // Below half a pixel more dabs only cost time.
-        (self.diameter(p) * self.brush.spacing).max(0.5)
+        (self.diameter(p) * self.brush.safe_spacing()).max(0.5)
     }
 
-    fn dab(&self, p: &StrokePoint) -> Dab {
+    fn dab(&self, p: &StrokePoint, direction: f32, copy: u32) -> Dab {
         let b = &self.brush;
-        // Thinner dabs would fall between pixels.
-        let radius = (self.diameter(p) * 0.5).max(0.25);
+        let random = |channel| random(self.seed, self.steps, copy, channel);
+        let either_way = |channel| random(channel) * 2.0 - 1.0;
+        let diameter = self.diameter(p);
+        let stray = Vec2::new(either_way(Channel::ScatterX), either_way(Channel::ScatterY));
+        let radius = diameter * 0.5 * (1.0 - b.size_jitter * random(Channel::Size));
         let pressure = p.pressure.clamp(0.0, 1.0).powf(b.pressure_gamma);
         // Pens are rarely held upright; widening only starts past a normal writing angle.
         let tilt = ((p.tilt.to_degrees() - 30.0) / 30.0).clamp(0.0, 1.0);
         let widen = 1.0 + b.tilt_widening * tilt;
+        let turned = match b.follow {
+            Follow::Nothing => 0.0,
+            Follow::Pen => p.azimuth,
+            Follow::Stroke => direction,
+        };
+        let radii = Vec2::new(radius * widen, radius * b.roundness);
         Dab {
-            pos: p.pos,
-            radii: Vec2::new(radius * widen, radius),
-            angle: p.azimuth,
+            pos: p.pos + stray * b.scatter * diameter,
+            radii: thick_enough(radii * self.start_width()),
+            angle: turned + b.angle + either_way(Channel::Angle) * b.angle_jitter * PI,
             hardness: b.hardness,
-            flow: b.flow * (b.min_flow + (1.0 - b.min_flow) * pressure),
+            flow: b.flow
+                * (b.min_flow + (1.0 - b.min_flow) * pressure)
+                * (1.0 - b.flow_jitter * random(Channel::Flow)),
             grain: b.grain,
+            image: b.tip.is_some(),
         }
     }
+}
+
+/// Thinner dabs would fall between pixels.
+fn thick_enough(radii: Vec2) -> Vec2 {
+    radii.max(Vec2::splat(0.25))
+}
+
+/// Share of the full width this far, 0..=1, from the tip of a taper to where it ends.
+fn taper_width(along: f32) -> f32 {
+    TAPER_TIP + (1.0 - TAPER_TIP) * along.clamp(0.0, 1.0)
 }
 
 /// `about`, continued past itself away from `p`.
@@ -223,7 +373,7 @@ mod tests {
 
     fn draw(brush: Brush, points: &[StrokePoint]) -> Vec<Dab> {
         let mut dabs = Vec::new();
-        let mut stroke = Stroke::new(brush);
+        let mut stroke = Stroke::new(brush, 1);
         for &p in points {
             stroke.push(p, &mut dabs);
         }
@@ -279,16 +429,170 @@ mod tests {
                 point(t * 9.0, (t * 0.4).sin() * 60.0, 0.3 + 0.017 * t)
             })
             .collect();
-        let whole = draw(brush("Pencil"), &points);
-        let mut parts = Vec::new();
-        let mut stroke = Stroke::new(brush("Pencil"));
-        for &p in &points {
-            stroke.push(p, &mut parts);
-            // Drawing the provisional tail must not disturb the real stroke.
-            stroke.clone().finish(&mut Vec::new());
+        for brush in Brush::presets() {
+            let whole = draw(brush.clone(), &points);
+            let mut parts = Vec::new();
+            let mut stroke = Stroke::new(brush, 1);
+            for &p in &points {
+                stroke.push(p, &mut parts);
+                // Drawing the provisional tail must not disturb the real stroke.
+                stroke.clone().finish(&mut Vec::new());
+            }
+            stroke.finish(&mut parts);
+            assert_eq!(whole, parts);
         }
-        stroke.finish(&mut parts);
-        assert_eq!(whole, parts);
+    }
+
+    #[test]
+    fn every_brush_leaves_something_on_a_tap() {
+        for brush in Brush::presets() {
+            let dabs = draw(brush.clone(), &[point(5.0, 5.0, 1.0)]);
+            assert_eq!(dabs.len(), brush.count as usize);
+            let least = brush.size * 0.5 * (1.0 - brush.size_jitter);
+            assert!(dabs.iter().all(|d| d.radii.x >= least), "{}", brush.name);
+        }
+    }
+
+    #[test]
+    fn tapers_thin_out_the_ends_only() {
+        let points = [0.0, 100.0, 200.0, 300.0, 400.0].map(|x| point(x, 0.0, 1.0));
+        let brush = Brush {
+            size: 20.0,
+            taper_start: 2.0,
+            taper_end: 4.0,
+            ..brush("Ink")
+        };
+        let dabs = draw(brush, &points);
+        assert!(dabs.is_sorted_by_key(|d| d.pos.x));
+        assert!(dabs[0].radii.x < 2.0 && dabs.last().unwrap().radii.x < 2.0);
+        for d in &dabs {
+            let inside = (d.pos.x - 40.0).min(320.0 - d.pos.x);
+            if inside.abs() > 1.0 {
+                assert_eq!(d.radii.x == 10.0, inside > 0.0, "at {}", d.pos.x);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tap_that_slips_is_still_a_dot() {
+        let width = |brush: &Brush, slip: f32| {
+            let points = [0.0, slip * 0.5, slip].map(|x| point(x, 0.0, 1.0));
+            let dabs = draw(brush.clone(), &points);
+            dabs.iter().map(|d| d.radii.y * 2.0).fold(0.0, f32::max)
+        };
+        let both = brush("Lettering");
+        let start = Brush {
+            taper_end: 0.0,
+            ..both.clone()
+        };
+        let end = Brush {
+            taper_start: 0.0,
+            ..both.clone()
+        };
+        for brush in [both, start, end] {
+            let mut before = width(&brush, 0.0);
+            assert_eq!(before, brush.size);
+            // No sudden changes either, which would flicker while drawing. Dabs come one at a
+            // time, so it cannot be perfectly smooth.
+            for tenths in 1..600 {
+                let now = width(&brush, tenths as f32 * 0.1);
+                assert!((now - before).abs() < 1.0, "{before} to {now}");
+                before = now;
+            }
+            assert!(width(&brush, 3.0) > brush.size * 0.9);
+        }
+    }
+
+    #[test]
+    fn flat_tips_leave_no_gaps() {
+        for follow in [Follow::Nothing, Follow::Stroke] {
+            for angle in [0.0, 1.0, PI / 2.0] {
+                let flat = Brush {
+                    size: 200.0,
+                    roundness: 0.05,
+                    follow,
+                    angle,
+                    ..brush("Ink")
+                };
+                let down = [0.0, 300.0].map(|y| point(0.0, y, 1.0));
+                for pair in draw(flat, &down).windows(2) {
+                    let (sin, cos) = pair[0].angle.sin_cos();
+                    let thickness = (pair[0].radii * Vec2::new(sin, cos)).length() * 2.0;
+                    let gap = pair[1].pos.y - pair[0].pos.y;
+                    assert!(gap < thickness * 0.5, "{gap} of {thickness}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_thin_ends_of_huge_brushes_stay_affordable() {
+        let huge = Brush {
+            size: 1000.0,
+            taper_end: 10.0,
+            count: 16,
+            spacing: 0.01,
+            ..brush("Ink")
+        };
+        let mut stroke = Stroke::new(huge, 1);
+        for i in 0..100 {
+            stroke.push(point(i as f32 * 300.0, 0.0, 1.0), &mut Vec::new());
+            assert!(stroke.held.len() <= 64, "{}", stroke.held.len());
+        }
+    }
+
+    #[test]
+    fn the_stabilizer_calms_a_shaky_hand_and_arrives_anyway() {
+        let shaky: Vec<_> = (0..=200)
+            .map(|i| {
+                let y = if i % 2 == 0 { 3.0 } else { -3.0 };
+                StrokePoint {
+                    time: i as f64 / 125.0,
+                    ..point(i as f32 * 4.0, y, 1.0)
+                }
+            })
+            .collect();
+        let sway = |stabilizer| {
+            let brush = Brush {
+                stabilizer,
+                ..brush("Ink")
+            };
+            let dabs = draw(brush, &shaky);
+            assert!(dabs.last().unwrap().pos.distance(shaky[200].pos) < 2.0);
+            // Without the start, and the last stretch that catches up.
+            let middle = dabs.iter().filter(|d| (200.0..500.0).contains(&d.pos.x));
+            middle.map(|d| d.pos.y.abs()).fold(0.0, f32::max)
+        };
+        assert!(sway(0.0) > 2.9);
+        assert!(sway(0.5) < 0.3);
+    }
+
+    #[test]
+    fn tips_turn_with_the_stroke_from_the_first_dab() {
+        let brush = Brush {
+            follow: Follow::Stroke,
+            ..brush("Ink")
+        };
+        let down = [0.0, 50.0, 100.0].map(|y| point(0.0, y, 1.0));
+        for d in draw(brush, &down) {
+            assert!((d.angle - PI / 2.0).abs() < 1e-3, "{}", d.angle);
+        }
+    }
+
+    #[test]
+    fn scattered_dabs_stray_as_far_as_they_are_told() {
+        let brush = Brush {
+            size: 10.0,
+            scatter: 2.0,
+            count: 3,
+            size_jitter: 0.5,
+            ..brush("Ink")
+        };
+        let line = [0.0, 500.0].map(|x| point(x, 0.0, 1.0));
+        let dabs = draw(brush, &line);
+        let farthest = dabs.iter().map(|d| d.pos.y.abs()).fold(0.0, f32::max);
+        assert!((18.0..=20.0).contains(&farthest), "{farthest}");
+        assert!(dabs.iter().all(|d| (2.5..=5.0).contains(&d.radii.x)));
     }
 
     #[test]

@@ -1,0 +1,20 @@
+//! Brushes outside of the app: brush files, the library on disk, and tips from pictures.
+//!
+//! A brush file is a zip archive with
+//! - `brushes.json`: the settings of one or more brushes,
+//! - `tips/N.png`: the tips they use, white where they paint.
+
+mod error;
+mod file;
+mod library;
+mod palette;
+mod picture;
+
+pub use error::Error;
+pub use file::{read_brushes, write_brushes};
+pub use library::{BrushId, Library, Opened};
+pub use palette::Palette;
+pub use picture::tip_from_png;
+
+/// Without the dot.
+pub const EXTENSION: &str = "icbrushes";

@@ -1,6 +1,6 @@
 use crate::icons::{self, Icon};
 use crate::{Action, App, EditKey, FileRequest, KeyPress, LayerOp, Leave, Summary, ToolMode};
-use brush_engine::Brush;
+use brush_engine::{Brush, Follow};
 use core_engine::{
     Background, BlendMode, CanvasSize, Hsv, InputSample, Layer, LayerStack, Phase, PointerButton,
     Tool,
@@ -17,6 +17,8 @@ const BUTTON: f32 = 40.0;
 /// Seven of them fit side by side in a panel.
 const ICON_BUTTON: f32 = 37.0;
 const PANEL_WIDTH: f32 = 272.0;
+/// Leaves room for a scroll bar.
+const LIST_WIDTH: f32 = PANEL_WIDTH - 14.0;
 const MARGIN: f32 = 12.0;
 const ACCENT: Color32 = Color32::from_rgb(240, 150, 95);
 const SURFACE: Color32 = Color32::from_rgb(38, 38, 44);
@@ -382,7 +384,9 @@ impl AppUi {
                     self.open = None;
                 }
             }
-            Some(Panel::Brushes) => self.panel(ctx, Align2::LEFT_TOP, |ui, _| brushes(ui, app)),
+            Some(Panel::Brushes) => self.panel(ctx, Align2::LEFT_TOP, |ui, rects| {
+                brushes(ui, app, rects);
+            }),
             Some(Panel::Color) => self.panel(ctx, Align2::RIGHT_TOP, |ui, _| colors(ui, app)),
             Some(Panel::Layers) => self.panel(ctx, Align2::RIGHT_TOP, |ui, rects| {
                 layers(ui, app, info.layers, rects);
@@ -620,21 +624,165 @@ fn files(
     finished
 }
 
-fn brushes(ui: &mut Ui, app: &mut App) {
-    ui.label(egui::RichText::new("Brushes").strong());
-    for index in 0..app.brushes().len() {
-        let selected = index == app.brush_index();
-        let name = app.brushes()[index].name;
-        let button = egui::Button::selectable(selected, name).min_size(vec2(PANEL_WIDTH, BUTTON));
-        if ui.add(button).clicked() {
-            app.choose_brush(index);
+fn brushes(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let mut button = |ui: &mut Ui, name, text, hint: &str| {
+            let response = ui.button(text).on_hover_text(hint);
+            rects.insert(name, response.rect);
+            response.clicked()
+        };
+        let hint = "Brush files, ibis Paint backups, or pictures to use as tips";
+        if button(ui, "import", "Import...", hint) {
+            app.file(FileRequest::Import);
+        }
+        if button(ui, "export brush", "Export...", "This brush, to share it") {
+            app.file(FileRequest::ExportBrush);
+        }
+        if button(ui, "copy brush", "Copy", "Make another one like this") {
+            app.shelf.duplicate();
+        }
+        let id = app.shelf.id();
+        let (response, confirmed) = remove_button(ui, ("brush", id.0));
+        rects.insert("remove brush", response.rect);
+        if confirmed {
+            app.shelf.remove();
+        }
+    });
+    let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0 - ui.cursor().top();
+    list(ui, "brush list", room * 0.45, |ui| choose_brush(ui, app));
+    ui.separator();
+    let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0 - ui.cursor().top();
+    list(ui, "brush settings", room, |ui| {
+        if app.mode() != ToolMode::Erase {
+            tip_settings(ui, app, rects);
+        }
+        brush_settings(ui, app.active_brush_mut(), rects);
+    });
+}
+
+/// Scrolls if it would get higher than `height`.
+fn list(ui: &mut Ui, name: &'static str, height: f32, content: impl FnOnce(&mut Ui)) {
+    let height = height.max(64.0);
+    egui::ScrollArea::vertical()
+        .id_salt(name)
+        .scroll_source(egui::scroll_area::ScrollSource::ALL)
+        // Without a minimum it stays as low as the panel was when it opened.
+        .min_scrolled_height(height)
+        .max_height(height)
+        .show(ui, content);
+}
+
+fn choose_brush(ui: &mut Ui, app: &mut App) {
+    // Scroll there if it was not chosen by hand.
+    let shown = egui::Id::unique("shown brush");
+    let chosen = app.shelf.id();
+    let is_new = ui.data(|d| d.get_temp(shown)) != Some(chosen);
+    let mut clicked = None;
+    for (index, (id, brush)) in app.shelf.brushes().iter().enumerate() {
+        let selected = *id == chosen;
+        let name = match brush.missing_tip {
+            Some(_) => format!("{} (no tip yet)", brush.name),
+            None => brush.name.clone(),
+        };
+        let button = egui::Button::selectable(selected, name)
+            .truncate()
+            .min_size(vec2(LIST_WIDTH, BUTTON));
+        let response = ui.add(button);
+        if response.clicked() {
+            clicked = Some(index);
+        } else if selected && is_new {
+            let at_once = egui::style::ScrollAnimation::none();
+            response.scroll_to_me_animation(Some(egui::Align::Center), at_once);
         }
     }
-    ui.separator();
-    let brush = app.active_brush_mut();
-    setting(ui, "Flow", &mut brush.flow, 0.01..=1.0, percent);
-    setting(ui, "Hardness", &mut brush.hardness, 0.0..=1.0, percent);
-    setting(ui, "Grain", &mut brush.grain, 0.0..=1.0, percent);
+    if !ui.is_sizing_pass() {
+        ui.data_mut(|d| d.insert_temp(shown, chosen));
+    }
+    if let Some(index) = clicked {
+        app.choose_brush(index);
+    }
+}
+
+/// Has to be pressed twice, as there is no way back. The second time it returns true.
+fn remove_button(ui: &mut Ui, what: impl egui::AsIdSalt) -> (Response, bool) {
+    let id = egui::Id::unique("remove").with(what);
+    let sure = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    let response = ui.button(if sure { "Sure?" } else { "Delete" });
+    let clicked = response.clicked();
+    let elsewhere = ui.input(|i| i.pointer.any_click()) && !clicked;
+    ui.data_mut(|d| d.insert_temp(id, sure != clicked && !elsewhere));
+    if clicked {
+        ui.ctx().request_repaint();
+    }
+    (response, sure && clicked)
+}
+
+fn tip_settings(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) {
+    let brush = app.shelf.brush();
+    let is_plain = brush.tip.is_none() && brush.missing_tip.is_none();
+    if brush.missing_tip.is_some() {
+        ui.label("The picture of its tip did not come along. Until you add one, it is round.");
+    }
+    ui.horizontal(|ui| {
+        if !is_plain && ui.button("Round tip").clicked() {
+            let brush = app.shelf.brush_mut();
+            (brush.tip, brush.missing_tip) = (None, None);
+        }
+        let response = ui
+            .button("Tip from picture...")
+            .on_hover_text("A PNG with one stamp of the brush");
+        rects.insert("choose tip", response.rect);
+        if response.clicked() {
+            app.file(FileRequest::ChooseTip);
+        }
+    });
+}
+
+fn brush_settings(ui: &mut Ui, brush: &mut Brush, rects: &mut HashMap<&'static str, Rect>) {
+    let times = |v: f32| format!("{v:.1} x");
+    let mut setting =
+        |ui: &mut Ui, label, value: &mut f32, range, format: &dyn Fn(f32) -> String| {
+            let response = swipeable_setting(ui, label, value, range, format);
+            rects.insert(label, response.rect);
+            response
+        };
+    let heading = |ui: &mut Ui, text| ui.label(egui::RichText::new(text).strong());
+    setting(ui, "Steady", &mut brush.stabilizer, 0.0..=1.0, &percent);
+    setting(ui, "Thin start", &mut brush.taper_start, 0.0..=10.0, &times);
+    setting(ui, "Thin end", &mut brush.taper_end, 0.0..=10.0, &times);
+    setting(ui, "Flow", &mut brush.flow, 0.01..=1.0, &percent);
+    setting(ui, "Spacing", &mut brush.spacing, 0.01..=2.0, &percent);
+    heading(ui, "Tip");
+    if brush.tip.is_none() {
+        setting(ui, "Hardness", &mut brush.hardness, 0.0..=1.0, &percent);
+    }
+    setting(ui, "Round", &mut brush.roundness, 0.05..=1.0, &percent);
+    let mut degrees = brush.angle.to_degrees();
+    let turned = |v: f32| format!("{v:.0}\u{b0}");
+    if setting(ui, "Angle", &mut degrees, -180.0..=180.0, &turned).changed() {
+        brush.angle = degrees.to_radians();
+    }
+    ui.horizontal(|ui| {
+        for (follow, name) in [
+            (Follow::Nothing, "Fixed"),
+            (Follow::Stroke, "Along stroke"),
+            (Follow::Pen, "With pen"),
+        ] {
+            ui.selectable_value(&mut brush.follow, follow, name);
+        }
+    });
+    setting(ui, "Grain", &mut brush.grain, 0.0..=1.0, &percent);
+    heading(ui, "Variation");
+    setting(ui, "Scatter", &mut brush.scatter, 0.0..=3.0, &percent);
+    let mut count = brush.count as f32;
+    let dabs = |v: f32| format!("{v:.0}");
+    if setting(ui, "Count", &mut count, 1.0..=16.0, &dabs).changed() {
+        brush.count = count.round() as u32;
+    }
+    setting(ui, "Size", &mut brush.size_jitter, 0.0..=1.0, &percent);
+    setting(ui, "Turning", &mut brush.angle_jitter, 0.0..=1.0, &percent);
+    setting(ui, "Strength", &mut brush.flow_jitter, 0.0..=1.0, &percent);
 }
 
 fn colors(ui: &mut Ui, app: &mut App) {
@@ -679,6 +827,38 @@ fn colors(ui: &mut Ui, app: &mut App) {
                 }
             }
         });
+    }
+    if !app.shelf.palettes.is_empty() {
+        ui.separator();
+        let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0 - ui.cursor().top();
+        list(ui, "palettes", room, |ui| palettes(ui, app));
+    }
+}
+
+fn palettes(ui: &mut Ui, app: &mut App) {
+    let (mut chosen, mut removed) = (None, None);
+    for (index, palette) in app.shelf.palettes.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(&palette.name);
+            if remove_button(ui, ("palette", index)).1 {
+                removed = Some(index);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.set_max_width(LIST_WIDTH);
+            for color in &palette.colors {
+                let color = color.map(|v| v as f32 / 255.0);
+                if swatch(ui, color, vec2(30.0, 30.0), false).clicked() {
+                    chosen = Some(color);
+                }
+            }
+        });
+    }
+    if let Some(color) = chosen {
+        app.set_rgb(color);
+    }
+    if let Some(index) = removed {
+        app.shelf.palettes.remove(index);
     }
 }
 
@@ -1016,7 +1196,7 @@ fn setting(
         let font = egui::TextStyle::Body.resolve(ui.style());
         ui.painter()
             .text(rect.left_center(), Align2::LEFT_CENTER, label, font, TEXT);
-        ui.spacing_mut().slider_width = 140.0;
+        ui.spacing_mut().slider_width = 130.0;
         let response = ui.add(
             egui::Slider::new(value, range)
                 .show_value(false)
@@ -1026,6 +1206,78 @@ fn setting(
         response
     })
     .inner
+}
+
+/// What a press on a slider in a list turned out to be.
+#[derive(Clone, Copy, PartialEq)]
+enum Swipe {
+    Undecided,
+    Scrolls,
+    Slides,
+}
+
+/// A [`setting`] inside a list that scrolls: swiping up or down over it with a finger or pen
+/// moves the list and leaves the value alone.
+fn swipeable_setting(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    format: impl Fn(f32) -> String,
+) -> Response {
+    let slider = setting(ui, label, value, range.clone(), format);
+    // In front of the slider, which would jump to the finger right away.
+    let id = slider.id.with("swipe");
+    let mut response = ui.interact(slider.rect, id, Sense::click_and_drag());
+    let held = response.is_pointer_button_down_on();
+    if !held && !response.clicked() {
+        ui.data_mut(|d| d.remove::<Swipe>(id));
+        return response;
+    }
+    let (touch, pos, origin, moved) = ui.input(|i| {
+        let p = &i.pointer;
+        (
+            i.any_touches(),
+            p.interact_pos(),
+            p.press_origin(),
+            p.delta(),
+        )
+    });
+    let mut swipe = if touch || !held {
+        ui.data(|d| d.get_temp(id)).unwrap_or(Swipe::Undecided)
+    } else {
+        Swipe::Slides
+    };
+    let mut scroll = moved.y;
+    if held
+        && swipe == Swipe::Undecided
+        && let (Some(pos), Some(origin)) = (pos, origin)
+        && (pos - origin).length() > 6.0
+    {
+        let way = pos - origin;
+        swipe = if way.y.abs() > way.x.abs() {
+            scroll = way.y;
+            Swipe::Scrolls
+        } else {
+            Swipe::Slides
+        };
+    }
+    ui.data_mut(|d| d.insert_temp(id, swipe));
+    if swipe == Swipe::Scrolls {
+        ui.scroll_with_delta_animation(vec2(0.0, scroll), egui::style::ScrollAnimation::none());
+    } else if (swipe == Swipe::Slides || response.clicked())
+        && let Some(pos) = pos
+    {
+        // The handle stops where its edge meets the end of the slider.
+        let ends = slider.rect.x_range().shrink(slider.rect.height() * 0.3);
+        let new = egui::remap_clamp(pos.x, ends, range);
+        if new != *value {
+            *value = new;
+            response.mark_changed();
+            ui.ctx().request_repaint();
+        }
+    }
+    response
 }
 
 /// Calls `moved` with the pointer's position inside, as a fraction, while it is held.

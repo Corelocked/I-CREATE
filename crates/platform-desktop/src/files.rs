@@ -1,4 +1,4 @@
-use app_shell::{DOCUMENT_EXTENSION, FileCommand, ShellRequest};
+use app_shell::{BRUSHES_EXTENSION, DOCUMENT_EXTENSION, FileCommand, ShellRequest};
 use rfd::FileDialog;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,10 @@ fn data_folder() -> Option<PathBuf> {
     Some(base.join("I-CREATE"))
 }
 
+pub fn brush_folder() -> Option<PathBuf> {
+    Some(data_folder()?.join("brushes"))
+}
+
 /// Show a file dialog without blocking the window. `answer` is called from another thread.
 pub fn ask(
     window: &Window,
@@ -70,6 +74,23 @@ pub fn ask(
                 .add_filter("PNG", &["png"])
                 .set_file_name(format!("{name}.png"));
             Box::new(|| choose_name(dialog, "png").map(FileCommand::Export))
+        }
+        ShellRequest::ChooseFilesToImport => {
+            let kinds = [BRUSHES_EXTENSION, "ipcfg", "png"];
+            let dialog = dialog
+                .add_filter("Brushes, ibis Paint backups, pictures", &kinds)
+                .add_filter("All files", &["*"]);
+            Box::new(|| dialog.pick_files().map(FileCommand::Import))
+        }
+        ShellRequest::ChooseFileToExportBrush(name) => {
+            let dialog = dialog
+                .add_filter("Brushes", &[BRUSHES_EXTENSION])
+                .set_file_name(format!("{name}.{BRUSHES_EXTENSION}"));
+            Box::new(|| choose_name(dialog, BRUSHES_EXTENSION).map(FileCommand::ExportBrush))
+        }
+        ShellRequest::ChooseTip => {
+            let dialog = dialog.add_filter("PNG", &["png"]);
+            Box::new(|| dialog.pick_file().map(FileCommand::SetTip))
         }
     };
     let shown = std::thread::Builder::new()

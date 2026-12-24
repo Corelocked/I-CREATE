@@ -56,6 +56,7 @@ pub extern "system" fn Java_dev_icreate_NativeEngine_nativeCreate(
             present: PresentPreference::Fifo,
             frame_latency: 1,
             session: None,
+            brushes: None,
             on_request: Box::new(|request| log::warn!("not supported yet: {request:?}")),
             bench: None,
             bench_layers: 0,

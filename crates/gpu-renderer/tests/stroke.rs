@@ -15,6 +15,7 @@ const INK: Paint = Paint {
     color: [0.2, 0.4, 0.8],
     opacity: 1.0,
     erase: false,
+    tip: None,
 };
 
 fn renderer(gpu_tiles: u32, undo_gpu_tiles: usize, undo_ram_bytes: usize) -> Renderer {
@@ -51,7 +52,7 @@ fn preset(name: &str) -> Brush {
 
 fn line(brush: Brush, from: Vec2, to: Vec2) -> Vec<Dab> {
     let mut dabs = Vec::new();
-    let mut stroke = Stroke::new(brush);
+    let mut stroke = Stroke::new(brush, 1);
     for i in 0..=8 {
         let point = StrokePoint {
             pos: from.lerp(to, i as f32 / 8.0),
@@ -101,6 +102,7 @@ fn opacity_caps_the_whole_stroke_not_each_dab() {
         color: [0.0; 3],
         opacity: 0.5,
         erase: false,
+        tip: None,
     };
     let there = line(
         preset("Ink"),
@@ -108,7 +110,7 @@ fn opacity_caps_the_whole_stroke_not_each_dab() {
         Vec2::new(500.0, 100.0),
     );
     // Over itself twice within one stroke, split over several frames.
-    r.canvas.begin_stroke(&r.gpu, half);
+    r.canvas.begin_stroke(&r.gpu, half.clone());
     for part in there.chunks(50).chain(there.chunks(70)) {
         r.canvas.add_dabs(part);
         r.canvas.flush_stroke(&r.gpu);
@@ -161,7 +163,7 @@ fn eraser_removes_paint_and_ignores_empty_tiles() {
     let blank = pixels(&mut r);
     let erase = Paint { erase: true, ..INK };
     let path = line(preset("Ink"), Vec2::new(50.0, 50.0), Vec2::new(200.0, 50.0));
-    draw(&mut r, erase, &path);
+    draw(&mut r, erase.clone(), &path);
     assert_eq!(
         r.canvas.memory_use().undo_steps,
         0,
@@ -226,6 +228,7 @@ fn two_hundred_undo_steps_within_budget() {
             ],
             opacity: 0.8,
             erase: i % 7 == 6,
+            tip: None,
         };
         draw(&mut r, paint, &line(brush, from, to));
         // The background path in most steps, the forced one whenever that falls behind.

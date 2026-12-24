@@ -1,14 +1,18 @@
 use crate::files::{self, Document, Done, Saver, Stamp, Target};
+use crate::import::{self, import};
+use crate::shelf::ShelfKeeper;
 use crate::{
     App, AppUi, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent, LayerOp, Leave,
-    ShellRequest, StatsInfo, Summary, UiInfo, fill_test_layers,
+    ShellRequest, StatsInfo, Summary, ToolMode, UiInfo, fill_test_layers,
 };
+use brush_io::BrushId;
 use core_engine::{CanvasSize, InputSample, Phase, PointerButton, Tool};
 use glam::Vec2;
 use gpu_renderer::{
     Acquired, GpuCanvas, GpuContext, PresentPreference, Renderer, TileBudget, WindowSurface, wgpu,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,6 +38,9 @@ pub struct EngineConfig {
     pub on_bench_done: Option<Box<dyn FnOnce(BenchReport) + Send>>,
     /// Where to keep the current state between runs.
     pub session: Option<PathBuf>,
+    /// A folder for brushes and palettes. They are only written there if there is a `session`,
+    /// so that several windows do not get in each other's way.
+    pub brushes: Option<PathBuf>,
     /// Called on the render thread. Has to return at once and answer through
     /// [`EngineHandle::file`].
     pub on_request: Box<dyn Fn(ShellRequest) + Send>,
@@ -201,6 +208,9 @@ struct Engine {
     bench: Option<Bench>,
     document: Document,
     saver: Saver,
+    shelf_keeper: Option<ShelfKeeper>,
+    /// Waiting for the user to choose a picture.
+    tip_for: Option<BrushId>,
     /// The canvas revision in the session file.
     session_revision: u64,
     last_autosave: Instant,
@@ -237,6 +247,8 @@ impl Engine {
             config,
             document: Document::default(),
             saver: Saver::default(),
+            shelf_keeper: None,
+            tip_for: None,
             session_revision: 0,
             last_autosave: Instant::now(),
             after_save: None,
@@ -248,6 +260,7 @@ impl Engine {
     }
 
     fn run(mut self) {
+        self.open_shelf();
         while self.running {
             let result = if self.active.is_some() && (self.dirty || self.bench.is_some()) {
                 self.frame()
@@ -302,6 +315,7 @@ impl Engine {
             self.pump_saver();
             return Ok(());
         }
+        self.keep_shelf();
         let ui_shown = self.active.is_some() && self.app.show_ui;
         let ui_due = self.ui.due().filter(|_| ui_shown);
         let autosave_due = self.autosave_due();
@@ -670,6 +684,15 @@ impl Engine {
             },
             FileRequest::SaveAs => (self.config.on_request)(ShellRequest::ChooseFileToSave(name)),
             FileRequest::Export => (self.config.on_request)(ShellRequest::ChooseFileToExport(name)),
+            FileRequest::Import => (self.config.on_request)(ShellRequest::ChooseFilesToImport),
+            FileRequest::ExportBrush => {
+                let name = file_name(&self.app.shelf.brush().name);
+                (self.config.on_request)(ShellRequest::ChooseFileToExportBrush(name));
+            }
+            FileRequest::ChooseTip => {
+                self.tip_for = Some(self.app.shelf.id());
+                (self.config.on_request)(ShellRequest::ChooseTip);
+            }
         }
         self.dirty = true;
     }
@@ -693,10 +716,104 @@ impl Engine {
                     self.warn("Not enough graphics memory to export. Merge or delete layers first");
                 }
             }
+            FileCommand::Import(paths) => self.import(&paths),
+            FileCommand::ExportBrush(path) => {
+                let saved = brush_io::write_brushes([self.app.shelf.brush()])
+                    .and_then(|bytes| Ok(std::fs::write(&path, bytes)?));
+                match saved {
+                    Ok(()) => self.ui.notify(format!("Exported {}", path.display())),
+                    Err(e) => self.warn(format!("Could not save {}: {e}", path.display())),
+                }
+            }
+            FileCommand::SetTip(path) => self.set_tip(&path),
             FileCommand::Quit => self.file_request(FileRequest::Leave(Leave::Quit)),
             FileCommand::Cancelled => self.after_save = None,
         }
         self.dirty = true;
+    }
+
+    fn open_shelf(&mut self) {
+        let Some(folder) = &self.config.brushes else {
+            return;
+        };
+        match ShelfKeeper::open(folder) {
+            Ok((keeper, shelf, problems)) => {
+                self.app.shelf = shelf;
+                self.shelf_keeper = self.config.session.is_some().then_some(keeper);
+                for problem in &problems {
+                    log::error!("a brush or palette could not be read: {problem}");
+                }
+                if !problems.is_empty() {
+                    let count = problems.len();
+                    self.ui
+                        .notify(format!("{count} brush files could not be read"));
+                }
+            }
+            Err(e) => {
+                log::error!("could not open {}: {e}", folder.display());
+                self.ui.notify(format!("Brushes will not be saved: {e}"));
+            }
+        }
+    }
+
+    fn keep_shelf(&mut self) {
+        let Some(keeper) = &mut self.shelf_keeper else {
+            return;
+        };
+        keeper.sync(&self.app.shelf);
+        if let Some(e) = keeper.failure() {
+            self.warn(format!("Could not save the brushes: {e}"));
+        }
+    }
+
+    fn import(&mut self, paths: &[PathBuf]) {
+        let (mut brushes, mut palettes, mut failed) = (Vec::new(), Vec::new(), None);
+        for path in paths {
+            match import(path) {
+                Ok(imported) => {
+                    brushes.extend(imported.brushes);
+                    palettes.extend(imported.palettes);
+                }
+                Err(e) => {
+                    log::error!("could not import {}: {e}", path.display());
+                    failed = Some(format!("Could not import {}: {e}", path.display()));
+                }
+            }
+        }
+        let missing = brushes.iter().filter(|b| b.missing_tip.is_some()).count();
+        let brushes = self.app.shelf.add(brushes);
+        let palettes = self.app.shelf.add_palettes(palettes);
+        if brushes > 0 {
+            self.app.set_mode(ToolMode::Paint);
+        }
+        self.warn(match failed {
+            Some(text) => text,
+            None if brushes + palettes == 0 => "There was nothing new in it".into(),
+            None => {
+                let mut text = format!("Imported {brushes} brushes and {palettes} palettes");
+                if missing > 0 {
+                    text += &format!(". {missing} still need a picture of their tip");
+                }
+                text
+            }
+        });
+    }
+
+    fn set_tip(&mut self, path: &Path) {
+        let Some(id) = self.tip_for.take() else {
+            return;
+        };
+        let tip = import::read(path)
+            .and_then(|bytes| brush_io::tip_from_png(&bytes).map_err(|e| e.to_string()));
+        match tip {
+            Ok(tip) => {
+                let count = self.app.shelf.set_tip(id, Arc::new(tip));
+                if count > 1 {
+                    self.ui.notify(format!("{count} brushes use this tip"));
+                }
+            }
+            Err(e) => self.warn(format!("Could not use {}: {e}", path.display())),
+        }
     }
 
     fn is_unsaved(&self) -> bool {
@@ -835,6 +952,9 @@ impl Engine {
 
     /// Before the program ends.
     fn finish_saving(&mut self) {
+        self.keep_shelf();
+        // Waits for it to finish.
+        self.shelf_keeper = None;
         self.finish_jobs();
         let revision = self.renderer.as_ref().map(|r| r.canvas.revision());
         if revision.is_some_and(|revision| revision != self.session_revision) {
@@ -1009,4 +1129,14 @@ fn change_layers(
         LayerOp::Commit => canvas.commit_edit(),
     }
     Ok(())
+}
+
+/// Something to suggest as the name of a file.
+fn file_name(name: &str) -> String {
+    let allowed = |c: char| !c.is_control() && !r#"\/:*?"<>|"#.contains(c);
+    let name: String = name.chars().filter(|&c| allowed(c)).collect();
+    match name.trim().trim_end_matches('.') {
+        "" => "Brush".into(),
+        name => name.into(),
+    }
 }

@@ -162,6 +162,7 @@ name = "app-shell"
 version = "0.1.0"
 dependencies = [
  "brush-engine",
+ "brush-io",
  "core-engine",
  "document-io",
  "egui",
@@ -169,6 +170,7 @@ dependencies = [
  "gpu-renderer",
  "log",
  "png",
+ "switch-io",
 ]
 
 [[package]]
@@ -260,6 +262,17 @@ name = "brush-engine"
 version = "0.1.0"
 dependencies = [
  "glam",
+]
+
+[[package]]
+name = "brush-io"
+version = "0.1.0"
+dependencies = [
+ "brush-engine",
+ "png",
+ "serde",
+ "serde_json",
+ "zip",
 ]
 
 [[package]]
@@ -2213,6 +2226,13 @@ name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
+
+[[package]]
+name = "switch-io"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+]
 
 [[package]]
 name = "syn"
