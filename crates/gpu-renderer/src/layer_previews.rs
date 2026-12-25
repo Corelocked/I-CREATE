@@ -51,7 +51,8 @@ struct Picture {
     id: egui::TextureId,
 }
 
-/// Small pictures of single layers, for the interface. They only read tiles, and take none.
+/// Small pictures of single layers and of their masks, for the interface. They only read tiles,
+/// and take none.
 #[derive(Default)]
 pub struct LayerPreviews {
     pipeline: Option<RenderPipeline>,
@@ -86,7 +87,7 @@ impl LayerPreviews {
         layers: &[LayerId],
     ) -> PreviewProgress {
         let mut progress = PreviewProgress::default();
-        let exists = |id| canvas.layers().get(id).is_some();
+        let exists = |id| canvas.layers().owns_tiles(id);
         for (_, gone) in self.previews.extract_if(|&id, _| !exists(id)) {
             free(gone.picture, egui);
             progress.changed = true;
@@ -100,7 +101,7 @@ impl LayerPreviews {
                 size,
             };
             let old = self.previews.get(&layer);
-            if canvas.layers().get(layer).is_none() || old.is_some_and(|p| p.origin == origin) {
+            if !canvas.layers().owns_tiles(layer) || old.is_some_and(|p| p.origin == origin) {
                 continue;
             }
             if drawn == PER_FRAME {

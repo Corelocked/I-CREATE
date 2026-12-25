@@ -8,7 +8,7 @@
 
 use crate::bplist::{Archive, Object};
 use crate::{Error, Found, MAX_BRUSHES};
-use brush_engine::{Brush, Follow, TipImage};
+use brush_engine::{Brush, DualMode, Follow, Second, TipImage};
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 use zip::ZipArchive;
@@ -145,8 +145,84 @@ impl Settings {
     }
 }
 
-/// Also returns whether it does things that this app cannot.
+/// The one in `folder`, with the brush inside of it. Also returns whether it does things that
+/// this app cannot.
 fn brush(zip: &mut Zip<'_>, folder: &str, file_name: &str) -> Result<(Brush, bool), Error> {
+    let (mut brush, mut simpler, s) = one_brush(zip, folder, file_name)?;
+    let inner = format!("{folder}Sub01/");
+    if zip.index_for_name(&format!("{inner}{SETTINGS}")).is_some() {
+        match one_brush(zip, &inner, "") {
+            Ok((second, more, _)) => {
+                let (mode, same) = dual_mode(&s);
+                // What only some brushes have is not there for the second one.
+                let plain = second.missing_tip.is_none()
+                    && second.grain == 0.0
+                    && (second.min_size, second.min_flow) == (1.0, 1.0)
+                    && (second.mixing, second.wet_edges) == (0.0, 0.0);
+                simpler |= more || !same || !plain;
+                brush.second = Some(as_second(second, mode, brush.size));
+            }
+            Err(Error::TooLarge) => return Err(Error::TooLarge),
+            Err(_) => simpler = true,
+        }
+    }
+    Ok((brush, simpler))
+}
+
+fn as_second(brush: Brush, mode: DualMode, size: f32) -> Second {
+    Second {
+        mode,
+        tip: brush.tip,
+        hardness: brush.hardness,
+        size: brush.size / size,
+        size_jitter: brush.size_jitter,
+        spacing: brush.spacing,
+        scatter: brush.scatter,
+        count: brush.count,
+        count_jitter: brush.count_jitter,
+        roundness: brush.roundness,
+        angle: brush.angle,
+        angle_jitter: brush.angle_jitter,
+        follow: brush.follow,
+        flip_x: brush.flip_x,
+        flip_y: brush.flip_y,
+    }
+}
+
+/// How the two brushes are combined, and whether that is just the same here. They have the same
+/// numbers as for layers.
+fn dual_mode(s: &Settings) -> (DualMode, bool) {
+    let number = s.number("dualBlendModeExtended");
+    let number = number.or_else(|| s.number("dualBlendMode"));
+    match number.map(|v| v as i32) {
+        Some(1) => (DualMode::Multiply, true),
+        Some(19) => (DualMode::Darken, true),
+        Some(7) => (DualMode::Subtract, true),
+        Some(11) => (DualMode::Overlay, true),
+        Some(8) => (DualMode::Burn, true),
+        Some(25) => (DualMode::Darken, false),
+        Some(10 | 20) => (DualMode::Burn, false),
+        Some(12 | 17) => (DualMode::Overlay, false),
+        _ => (DualMode::Multiply, false),
+    }
+}
+
+/// How much is picked up, how soon there is no more paint, and how dense the edges are.
+fn wetness(s: &Settings) -> [f32; 3] {
+    let share = |name: &str, usual: f32| s.number(name).unwrap_or(usual).clamp(0.0, 1.0);
+    // Even diluted paint hardly moves what is there unless it pulls.
+    let mixing = share("dynamicsMix", 0.0) * (0.5 + 0.5 * share("dynamicsSmudgeAccumulation", 0.5));
+    let drying = 0.5 * mixing * (1.0 - share("dynamicsLoad", 1.0));
+    // Burnt edges are darker instead of denser, which looks alike.
+    let burnt = 0.8 * share("burntEdgesAmount", 0.0);
+    [mixing, drying, share("wetEdgesAmount", 0.0).max(burnt)]
+}
+
+fn one_brush(
+    zip: &mut Zip<'_>,
+    folder: &str,
+    file_name: &str,
+) -> Result<(Brush, bool, Settings), Error> {
     let settings = entry(zip, &format!("{folder}{SETTINGS}"), MAX_SETTINGS_BYTES)?;
     let s = Settings(Archive::read(&settings)?);
     let share = |name: &str| s.amount(name).clamp(0.0, 1.0);
@@ -171,7 +247,11 @@ fn brush(zip: &mut Zip<'_>, folder: &str, file_name: &str) -> Result<(Brush, boo
         share(&format!("dynamicsJitterStroke{of}")).max(share(&format!("dynamicsJitter{of}")))
     };
     let smooth = share("plotSmoothing").max(share("plotMovingAverageStabilization"));
+    let [mixing, drying, wet_edges] = wetness(&s);
     let mut brush = Brush {
+        mixing,
+        drying,
+        wet_edges,
         name: s.text("name").unwrap_or(file_name).to_owned(),
         size: (largest * chosen * FULL_SIZE).max(3.0),
         spacing: (s.amount("plotSpacing") * wider).max(0.02),
@@ -265,10 +345,8 @@ fn brush(zip: &mut Zip<'_>, folder: &str, file_name: &str) -> Result<(Brush, boo
         }
         _ => {}
     }
-    let second = zip.index_for_name(&format!("{folder}Sub01/{SETTINGS}"));
-    let wet = ["dynamicsMix", "wetEdgesAmount", "burntEdgesAmount"];
-    let simpler = second.is_some() || wet.iter().any(|name| s.amount(name) > 0.0);
-    Ok((brush, simpler))
+    let simpler = s.amount("burntEdgesAmount") > 0.0 || s.amount("dynamicsWetnessJitter") > 0.0;
+    Ok((brush, simpler, s))
 }
 
 enum Picture {
@@ -495,6 +573,53 @@ mod tests {
             ink.missing_tip.as_deref(),
             Some("procreate Brush-Preset-Ink.jpg")
         );
+    }
+
+    #[test]
+    fn second_brushes_and_wet_paint_come_along() {
+        let outer = |mode| {
+            archived(&[
+                ("name", T("Both")),
+                ("paintSize", F(0.5)),
+                ("dualBlendMode", F(mode)),
+                ("dynamicsMix", F(0.8)),
+                ("dynamicsLoad", F(0.5)),
+                ("dynamicsSmudgeAccumulation", F(1.0)),
+                ("wetEdgesAmount", F(0.4)),
+                ("grainDepth", F(0.0)),
+            ])
+        };
+        let inner = archived(&[
+            ("paintSize", F(0.25)),
+            ("plotSpacing", F(0.3)),
+            ("plotJitter", F(1.0)),
+            ("shapeCount", F(0.25)),
+            ("grainDepth", F(0.0)),
+        ]);
+        let shape = png(32, |x, _| if x < 16 { 0 } else { 255 });
+        let file = archive(&[
+            ("A/Brush.archive", &outer(19.0)),
+            ("A/Sub01/Brush.archive", &inner),
+            ("A/Sub01/Shape.png", &shape),
+            ("B/Brush.archive", &outer(3.0)),
+            ("B/Sub01/Brush.archive", &inner),
+        ]);
+        let found = read_brushes(&file, "file").unwrap();
+        // One mode is not known.
+        assert_eq!((found.brushes.len(), found.simplified), (2, 1));
+        let [a, b] = &found.brushes[..] else {
+            panic!("{found:?}")
+        };
+        assert_eq!((a.mixing, a.wet_edges), (0.8, 0.4));
+        assert!((a.drying - 0.2).abs() < 1e-5);
+        let second = a.second.as_ref().unwrap();
+        assert_eq!((second.mode, second.size), (DualMode::Darken, 0.5));
+        assert_eq!(
+            (second.spacing, second.scatter, second.count),
+            (0.3, 0.5, 4)
+        );
+        assert!(second.tip.is_some());
+        assert_eq!(b.second.as_ref().unwrap().mode, DualMode::Multiply);
     }
 
     #[test]

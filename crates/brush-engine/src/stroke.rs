@@ -1,5 +1,5 @@
 use crate::random::{Channel, random};
-use crate::{Brush, Follow};
+use crate::{Brush, Follow, Track};
 use glam::{Affine2, Vec2};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
@@ -13,6 +13,10 @@ const TAPER_TIP: f32 = 0.15;
 const FAST: f32 = 2500.0;
 /// How quickly the speed that brushes follow changes, in seconds.
 const SPEED_LAG: f32 = 0.05;
+
+/// So many stations before the latest one can still matter: those that a colour was dragged
+/// from, before the ones that dabs in a thin end belong to.
+pub const STATIONS_KEPT: u32 = 128;
 
 /// A pointer sample in canvas space.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,6 +32,16 @@ pub struct StrokePoint {
     pub time: f64,
     /// 0..=1. Set by [`Stroke::push`].
     pub speed: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DabKind {
+    #[default]
+    Paint,
+    /// Of the brush inside of the brush.
+    Second,
+    /// Leaves nothing. It is a place where the brush picks up paint, a "station".
+    Pickup,
 }
 
 /// One stamp of the brush.
@@ -50,6 +64,18 @@ pub struct Dab {
     pub shift: Vec2,
     /// Shaped by the brush's image instead of being round.
     pub image: bool,
+    pub kind: DabKind,
+    /// Which of several copies with symmetry it belongs to.
+    pub copy: u32,
+    /// Counted from the start of the stroke: the last one before this dab, or this one itself.
+    pub station: u32,
+    /// How far it is from there to the next, 0..=1.
+    pub beyond: f32,
+    /// Along the stroke, with the length one. Not turned around with it when the pen goes back,
+    /// as each side keeps its colours. Only for brushes that pick up paint.
+    pub way: Vec2,
+    /// How much of the brush's own paint is used up, 0..=1, unless the flow has it already.
+    pub dry: f32,
 }
 
 impl Dab {
@@ -74,6 +100,7 @@ impl Dab {
             angle: axis.to_angle(),
             flip: [self.flip[0], self.flip[1] != mirrored],
             shift: by.transform_vector2(self.shift),
+            way: by.transform_vector2(self.way),
             // Paper that moves with the dabs begins where they are.
             grain_from: if self.grain_from == Vec2::ZERO {
                 Vec2::ZERO
@@ -112,10 +139,27 @@ pub struct Stroke {
     before: Option<(Vec2, f64, f32)>,
     /// Where dabs were placed last.
     last_stamp: Option<Vec2>,
+    /// What it is held to.
+    track: Option<Track>,
+    kind: DabKind,
+    /// Where paint was picked up so far.
+    stations: u32,
+    /// Which way the brush lies there, see [`Dab::way`].
+    way: Vec2,
+    /// Of the brush inside of the brush.
+    second: Option<Box<Stroke>>,
 }
 
 impl Stroke {
     pub fn new(brush: Brush, seed: u64) -> Self {
+        let second = brush.second.as_ref().map(|second| {
+            // Other numbers, or both would scatter alike.
+            let stroke = Self::new(second.brush(brush.size), seed ^ 0x005E_C04D);
+            Box::new(Self {
+                kind: DabKind::Second,
+                ..stroke
+            })
+        });
         Self {
             brush: Arc::new(brush),
             seed,
@@ -128,12 +172,26 @@ impl Stroke {
             scale: 1.0,
             before: None,
             last_stamp: None,
+            track: None,
+            kind: DabKind::Paint,
+            stations: 0,
+            way: Vec2::ZERO,
+            second,
         }
     }
 
     /// How large the canvas is shown, so that speed feels the same however near it is.
     pub fn at_scale(self, scale: f32) -> Self {
         Self { scale, ..self }
+    }
+
+    /// Go nowhere else, however the hand moves.
+    pub fn along(self, track: Track) -> Self {
+        Self {
+            track: Some(track),
+            second: self.second.map(|second| Box::new(second.along(track))),
+            ..self
+        }
     }
 
     fn speed(&mut self, point: &StrokePoint) -> f32 {
@@ -165,7 +223,14 @@ impl Stroke {
         self.add(StrokePoint { pos, ..point }, dabs);
     }
 
-    fn add(&mut self, point: StrokePoint, dabs: &mut Vec<Dab>) {
+    fn add(&mut self, mut point: StrokePoint, dabs: &mut Vec<Dab>) {
+        // Only now, as whatever trails behind the pen would leave a curve.
+        if let Some(track) = self.track {
+            point.pos = track.place(point.pos);
+        }
+        if let Some(second) = &mut self.second {
+            second.add(point, dabs);
+        }
         if let Some(last) = self.recent.last()
             && last.pos.distance_squared(point.pos) < 1e-4
         {
@@ -195,13 +260,18 @@ impl Stroke {
     }
 
     fn first_dab_waits(&self) -> bool {
-        self.brush.follow == Follow::Stroke || self.brush.taper_start > 0.0
+        self.brush.follow == Follow::Stroke
+            || self.brush.taper_start > 0.0
+            || self.brush.mixing > 0.0
     }
 
     /// Catch up with the pen and draw what is pending.
     pub fn finish(mut self, dabs: &mut Vec<Dab>) {
         if let Some((last, _)) = self.stabilized {
             self.add(last, dabs);
+        }
+        if let Some(second) = self.second.take() {
+            second.finish(dabs);
         }
         match *self.recent.as_slice() {
             [p] if self.steps == 0 => {
@@ -274,7 +344,10 @@ impl Stroke {
         for step in 1..=steps {
             let t = step as f32 / steps as f32;
             let mut to = lerp(&b, &c, t);
-            to.pos = spline.at(t);
+            to.pos = match self.track {
+                Some(track) => track.between(b.pos, c.pos, t),
+                None => spline.at(t),
+            };
             self.straight(&from, &to, dabs);
             from = to;
         }
@@ -287,6 +360,15 @@ impl Stroke {
         let before = self.travelled;
         if self.steps == 0 && length > 0.0 {
             self.stamp(from, direction, dabs);
+        }
+        if self.stations > 0 && length > 0.0 {
+            self.turn(direction);
+            let every = self.brush.station_spacing();
+            while self.stations as f32 * every <= before + length {
+                let at = self.stations as f32 * every;
+                let p = lerp(from, to, ((at - before) / length).clamp(0.0, 1.0));
+                self.pick_up(&p, at, dabs);
+            }
         }
         while travelled + self.until_next <= length {
             travelled += self.until_next;
@@ -306,10 +388,33 @@ impl Stroke {
         }
     }
 
+    fn turn(&mut self, direction: f32) {
+        let way = Vec2::from_angle(direction);
+        self.way = if way.dot(self.way) < 0.0 { -way } else { way };
+    }
+
+    /// Have the paint under the brush taken along from here on.
+    fn pick_up(&mut self, p: &StrokePoint, travelled: f32, dabs: &mut Vec<Dab>) {
+        dabs.push(Dab {
+            pos: p.pos,
+            radii: thick_enough(Vec2::splat(self.diameter(p) * 0.5)),
+            kind: DabKind::Pickup,
+            station: self.stations,
+            way: self.way,
+            dry: 1.0 - self.brush.paint_left(travelled),
+            ..Dab::default()
+        });
+        self.stations += 1;
+    }
+
     /// Place the dabs that belong to one position.
     fn stamp(&mut self, p: &StrokePoint, direction: f32, dabs: &mut Vec<Dab>) {
         let shift = self.last_stamp.map_or(Vec2::ZERO, |last| p.pos - last);
         self.last_stamp = Some(p.pos);
+        if self.stations == 0 && self.brush.mixing > 0.0 {
+            self.turn(direction);
+            self.pick_up(p, 0.0, dabs);
+        }
         for copy in 0..self.brush.count.clamp(1, Brush::MAX_COUNT) {
             let missing = random(self.seed, self.steps, copy, Channel::Count);
             if copy > 0 && missing < self.brush.count_jitter {
@@ -361,14 +466,26 @@ impl Stroke {
         };
         let radii = Vec2::new(radius * widen, radius * b.roundness);
         let pos = p.pos + stray * b.scatter * diameter;
+        let mut flow = b.flow
+            * (b.min_flow + (1.0 - b.min_flow) * pressure)
+            * (1.0 - b.flow_jitter * random(Channel::Flow));
+        let mut wet = Dab::default();
+        if self.stations > 0 {
+            let along = self.travelled / b.station_spacing();
+            wet.station = (along as u32).min(self.stations - 1);
+            wet.beyond = (along - wet.station as f32).clamp(0.0, 1.0);
+            wet.way = self.way;
+            wet.dry = 1.0 - b.paint_left(self.travelled);
+        } else if b.drying > 0.0 {
+            flow *= b.paint_left(self.travelled);
+        }
         Dab {
             pos,
             radii: thick_enough(radii * self.start_width()),
             angle: turned + b.angle + either_way(Channel::Angle) * b.angle_jitter * PI,
-            hardness: b.hardness,
-            flow: b.flow
-                * (b.min_flow + (1.0 - b.min_flow) * pressure)
-                * (1.0 - b.flow_jitter * random(Channel::Flow)),
+            // A sharp edge would leave no room for a rim.
+            hardness: b.hardness.min(1.0 - 0.9 * b.wet_edges),
+            flow,
             grain: b.grain,
             grain_scale: b.grain_scale,
             grain_from: if b.grain_moves { pos } else { Vec2::ZERO },
@@ -378,6 +495,8 @@ impl Stroke {
             ],
             shift,
             image: b.tip.is_some(),
+            kind: self.kind,
+            ..wet
         }
     }
 }
@@ -438,6 +557,7 @@ impl Spline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Second;
 
     fn point(x: f32, y: f32, pressure: f32) -> StrokePoint {
         StrokePoint {
@@ -465,6 +585,72 @@ mod tests {
         }
         stroke.finish(&mut dabs);
         dabs
+    }
+
+    fn painting(dabs: &[Dab]) -> Vec<Dab> {
+        let mut dabs = dabs.to_vec();
+        dabs.retain(|d| d.kind == DabKind::Paint);
+        dabs
+    }
+
+    #[test]
+    fn strokes_stay_on_their_track() {
+        let center = Vec2::new(300.0, 300.0);
+        let around = Track::ellipse(center, glam::Mat2::IDENTITY, center + Vec2::X * 200.0);
+        let straight = Track::line(Vec2::new(500.0, 300.0), Vec2::new(-3.0, 1.0));
+        for (track, stabilizer) in [
+            (around.unwrap(), 0.0),
+            (around.unwrap(), 0.8),
+            (straight.unwrap(), 0.8),
+        ] {
+            let mut stroke = Stroke::new(
+                Brush {
+                    stabilizer,
+                    scatter: 0.0,
+                    ..brush("Ink")
+                },
+                1,
+            )
+            .along(track);
+            let mut dabs = Vec::new();
+            for i in 0..30 {
+                // A shaky hand, and samples that are far apart.
+                let wobble = 200.0 + if i % 2 == 0 { 12.0 } else { -9.0 };
+                let pos = center + Vec2::from_angle(i as f32 * 0.15) * wobble;
+                let time = i as f64 * 0.01;
+                stroke.push(
+                    StrokePoint {
+                        time,
+                        ..point(pos.x, pos.y, 1.0)
+                    },
+                    &mut dabs,
+                );
+            }
+            stroke.finish(&mut dabs);
+            assert!(dabs.len() > 30);
+            for dab in dabs {
+                let away = track.place(dab.pos).distance(dab.pos);
+                assert!(away < 0.2, "{track:?}: {away}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_across_the_centre_stays_on_the_circle() {
+        let center = Vec2::new(300.0, 300.0);
+        let start = center + Vec2::new(210.0, 0.0);
+        let track = Track::ellipse(center, glam::Mat2::IDENTITY, start).unwrap();
+        let mut stroke = Stroke::new(brush("Ink"), 1).along(track);
+        let mut dabs = Vec::new();
+        for i in 0..=20 {
+            let x = start.x - 20.0 * i as f32;
+            stroke.push(point(x, start.y, 1.0), &mut dabs);
+        }
+        stroke.finish(&mut dabs);
+        for dab in dabs {
+            let radius = dab.pos.distance(center);
+            assert!((radius - 210.0).abs() < 1.0, "{}", dab.pos);
+        }
     }
 
     #[test]
@@ -532,7 +718,7 @@ mod tests {
     #[test]
     fn every_brush_leaves_something_on_a_tap() {
         for brush in Brush::presets() {
-            let dabs = draw(brush.clone(), &[point(5.0, 5.0, 1.0)]);
+            let dabs = painting(&draw(brush.clone(), &[point(5.0, 5.0, 1.0)]));
             assert_eq!(dabs.len(), brush.count as usize);
             let least = brush.size * 0.5 * (1.0 - brush.size_jitter);
             assert!(dabs.iter().all(|d| d.radii.x >= least), "{}", brush.name);
@@ -757,6 +943,167 @@ mod tests {
         assert!(at(&other, 4.0, 2.0).distance(expected) < 1e-4);
         assert_eq!(other.moved(&mirror).flip, dab.flip);
     }
+
+    #[test]
+    fn a_second_brush_leaves_the_first_one_alone() {
+        let points: Vec<_> = (0..20)
+            .map(|i| point(i as f32 * 11.0, (i as f32).sin() * 30.0, 0.8))
+            .collect();
+        let plain = Brush {
+            scatter: 0.4,
+            taper_end: 2.0,
+            ..brush("Ink")
+        };
+        let second = Second {
+            size: 0.25,
+            spacing: 1.0,
+            count: 1,
+            ..Second::default()
+        };
+        let dual = Brush {
+            second: Some(second),
+            ..plain.clone()
+        };
+        let all = draw(dual.clone(), &points);
+        assert_eq!(painting(&all), draw(plain, &points));
+        let others: Vec<_> = all.iter().filter(|d| d.kind == DabKind::Second).collect();
+        assert!(others.iter().all(|d| d.radii == Vec2::splat(3.0)));
+        // One for each of its own widths, from the start on.
+        assert!((20..160).contains(&others.len()), "{}", others.len());
+        let tap = draw(dual, &points[..1]);
+        assert!(tap.iter().any(|d| d.kind == DabKind::Second));
+    }
+
+    #[test]
+    fn paint_is_picked_up_before_it_is_needed() {
+        for taper_end in [0.0, 100.0] {
+            let brush = Brush {
+                size: 40.0,
+                mixing: 0.5,
+                taper_end,
+                ..brush("Ink")
+            };
+            let points: Vec<_> = (0..60).map(|i| point(i as f32 * 25.0, 0.0, 1.0)).collect();
+            let mut stations = 0;
+            for dab in draw(brush, &points) {
+                if dab.kind == DabKind::Pickup {
+                    assert_eq!(dab.station, stations);
+                    assert!((dab.pos.x - stations as f32 * 5.0).abs() < 0.1);
+                    assert_eq!(dab.way, Vec2::X);
+                    stations += 1;
+                } else {
+                    assert!(dab.station < stations && dab.station + 110 > stations);
+                    let along = (dab.station as f32 + dab.beyond) * 5.0;
+                    // The dot at the end is where the pen is.
+                    assert!((dab.pos.x - along).abs() < 0.2, "{} {along}", dab.pos.x);
+                }
+            }
+            assert!(stations > 290);
+        }
+    }
+
+    #[test]
+    fn brushes_run_dry_sooner_the_more_they_dry() {
+        let points: Vec<_> = (0..=200)
+            .map(|i| point(i as f32 * 10.0, 0.0, 1.0))
+            .collect();
+        let lasts = |drying: f32| {
+            let brush = Brush {
+                size: 20.0,
+                drying,
+                ..brush("Ink")
+            };
+            let dabs = draw(brush, &points);
+            assert_eq!(dabs[0].flow, 1.0);
+            assert!(dabs.windows(2).all(|w| w[1].flow <= w[0].flow));
+            dabs.iter().filter(|d| d.flow > 0.0).count()
+        };
+        let all = lasts(0.0);
+        assert!(lasts(0.5) < all && lasts(1.0) < lasts(0.5));
+        assert!(lasts(1.0) > 20);
+    }
+
+    /// What brushes without a second one or wet paint did before there was such a thing.
+    #[test]
+    fn older_brushes_place_the_same_dabs_as_ever() {
+        let points: Vec<_> = (0..40)
+            .map(|i| {
+                let t = i as f32;
+                StrokePoint {
+                    tilt: t * 0.02,
+                    azimuth: t * 0.05,
+                    time: t as f64 * 0.008,
+                    ..point(t * 9.0, (t * 0.4).sin() * 60.0, 0.3 + 0.017 * t)
+                }
+            })
+            .collect();
+        for (brush, expected) in Brush::presets().into_iter().zip(BEFORE) {
+            let name = brush.name.clone();
+            let dabs = draw(brush, &points);
+            let sum = |of: fn(&Dab) -> f32| dabs.iter().map(|d| of(d) as f64).sum::<f64>();
+            let now = [
+                dabs.len() as f64,
+                sum(|d| d.pos.x),
+                sum(|d| d.pos.y),
+                sum(|d| d.radii.x),
+                sum(|d| d.angle),
+                sum(|d| d.flow),
+            ];
+            let same = now.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.01);
+            assert!(same, "{name}: {now:?}, not {expected:?}");
+        }
+    }
+
+    const BEFORE: [[f64; 6]; Brush::FIRST_PRESETS] = [
+        [
+            873.0,
+            125019.09345708787,
+            6692.429763570428,
+            5918.025886058807,
+            694.5740653788671,
+            873.0,
+        ],
+        [
+            616.0,
+            100264.42797037959,
+            4149.694491773844,
+            4161.844828367233,
+            557.0315835919464,
+            216.44452880322933,
+        ],
+        [
+            46.0,
+            7606.839447975159,
+            300.013995051384,
+            4471.557891845703,
+            42.26006217300892,
+            3.3802106231451035,
+        ],
+        [
+            439.0,
+            61112.650274425745,
+            2035.3324644342065,
+            4861.470939815044,
+            539.9426285903901,
+            439.0,
+        ],
+        [
+            309.0,
+            50782.04409682751,
+            2051.2438266277313,
+            8910.080379486084,
+            4.938881758600473,
+            126.40680521726608,
+        ],
+        [
+            94.0,
+            14363.599202275276,
+            606.1365311145782,
+            1406.9402542114258,
+            31.18933191895485,
+            94.0,
+        ],
+    ];
 
     #[test]
     fn hostile_input_stays_finite() {

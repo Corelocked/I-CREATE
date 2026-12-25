@@ -1,7 +1,7 @@
 //! Small pictures of single layers.
 
-use brush_engine::{Dab, Paint, Warp, WarpKind};
-use core_engine::{BlendMode, CanvasSize, LayerId, LayerStack, Selection, TileId};
+use brush_engine::{Dab, Effects, Paint, Warp, WarpKind};
+use core_engine::{BlendMode, CanvasSize, LayerId, LayerStack, Selection, Spot, TileId};
 use glam::{Affine2, Vec2, vec2};
 use gpu_renderer::{GpuCanvas, GpuContext, PreviewProgress, Renderer, TileBudget, wgpu};
 
@@ -12,6 +12,7 @@ const INK: Paint = Paint {
     tip: None,
     grain: None,
     sheet: None,
+    effects: Effects::NONE,
 };
 const RED: [u8; 4] = [255, 0, 0, 255];
 const HALF_GREEN: [u8; 4] = [0, 128, 0, 128];
@@ -308,7 +309,13 @@ fn every_kind_of_change_is_noticed() {
     r.canvas.select_layer(&r.gpu, first);
     r.canvas.edit_layers(&r.gpu, |s| {
         s.get_mut(second).unwrap().opacity = 0.5;
-        s.move_to(second, 0);
+        s.move_to(
+            second,
+            Spot {
+                parent: None,
+                at: 0,
+            },
+        );
         s.background.visible = false;
     });
     r.canvas.commit_edit();

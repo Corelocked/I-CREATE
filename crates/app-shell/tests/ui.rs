@@ -2,10 +2,10 @@
 //! Saves images for a human to look at.
 
 use app_shell::{
-    Action, App, AppUi, CanvasOp, EditKey, FileRequest, KeyPress, LayerOp, Leave, Placement,
-    SelectionOp, StatsInfo, Summary, ToolMode, UiInfo,
+    Action, App, AppUi, CanvasOp, Copying, EditKey, FileRequest, Handles, InputEvent, KeyPress,
+    LayerOp, Leave, Placement, SelectionOp, StatsInfo, Summary, ToolMode, UiInfo,
 };
-use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Tool};
+use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Spot, Tool};
 use glam::Vec2;
 use gpu_renderer::{GpuContext, LoadedPicture, Renderer, TileBudget, wgpu};
 use std::time::Duration;
@@ -18,6 +18,20 @@ struct Screen {
     renderer: Renderer,
     layers: LayerStack,
     stats: bool,
+}
+
+fn sample(phase: Phase, pos: Vec2) -> InputSample {
+    InputSample {
+        pointer_id: 1,
+        tool: Tool::Mouse,
+        phase,
+        button: PointerButton::Primary,
+        pos,
+        pressure: 1.0,
+        tilt: 0.0,
+        azimuth: 0.0,
+        timestamp: Duration::ZERO,
+    }
 }
 
 impl Screen {
@@ -73,15 +87,8 @@ impl Screen {
     fn with_tool(&mut self, tool: Tool, phase: Phase, pos: Vec2) -> bool {
         let taken = self.ui.pointer(
             &InputSample {
-                pointer_id: 1,
                 tool,
-                phase,
-                button: PointerButton::Primary,
-                pos,
-                pressure: 1.0,
-                tilt: 0.0,
-                azimuth: 0.0,
-                timestamp: Duration::ZERO,
+                ..sample(phase, pos)
             },
             false,
         );
@@ -89,6 +96,12 @@ impl Screen {
             self.run();
         }
         taken
+    }
+
+    /// Unfold a part of the tools panel.
+    fn unfold(&mut self, name: &str) {
+        self.click(name);
+        self.run();
     }
 
     fn click(&mut self, name: &str) -> Vec<CanvasOp> {
@@ -184,7 +197,12 @@ fn the_layer_panel_asks_for_changes() {
     let layer = |op| [CanvasOp::Layer(op)];
     assert_eq!(s.click("add layer"), layer(LayerOp::Add));
     assert_eq!(s.click("merge"), layer(LayerOp::MergeDown));
-    assert_eq!(s.click("down"), layer(LayerOp::MoveTo(0)));
+    let bottom = Spot {
+        parent: None,
+        at: 0,
+    };
+    let top = s.layers.active().id;
+    assert_eq!(s.click("down"), layer(LayerOp::Move(top, bottom)));
     assert_eq!(s.click("up"), [], "it is at the top already");
     s.layers.select(below);
     s.ui.invalidate();
@@ -246,6 +264,49 @@ fn a_picture_can_be_added_and_placed() {
     s.ui.invalidate();
     s.run();
     s.shot("picture-placing");
+    s.click("layers");
+    s.click("handles distort");
+    let handles = |s: &Screen| {
+        let marks = s.app.marks().into_iter().filter(|m| m.from == m.to);
+        // Each has two, one on top of the other.
+        let places: Vec<_> = marks.step_by(2).map(|m| m.from).collect();
+        places
+    };
+    assert_eq!(handles(&s).len(), 8);
+    let start = s.app.moving().unwrap().placed();
+    for (handles_for, corner, by) in [
+        (Handles::Distort, 1, Vec2::new(-90.0, 110.0)),
+        (Handles::Warp, 5, Vec2::new(50.0, 60.0)),
+    ] {
+        let name = format!("{handles_for:?}").to_lowercase();
+        s.click(&format!("handles {name}"));
+        assert_eq!(s.app.moving().unwrap().handles(), handles_for);
+        let from = s.app.view.to_screen(handles(&s)[corner]);
+        for (phase, pos) in [
+            (Phase::Down, from),
+            (Phase::Move, from + by),
+            (Phase::Up, from + by),
+        ] {
+            assert!(!s.pointer(phase, pos), "the interface is in the way");
+            s.app.handle(InputEvent::Pointer(sample(phase, pos)));
+        }
+        let to = s.app.view.to_screen(handles(&s)[corner]);
+        assert!(to.distance(from + by) < 0.5, "{to}");
+        let canvas = &mut s.renderer.canvas;
+        canvas.set_move(s.app.moving().unwrap().placed());
+        canvas.flush_move(&s.renderer.gpu);
+        canvas.set_marks(&s.renderer.gpu, &s.app.marks(), 1.5);
+        s.ui.invalidate();
+        s.run();
+        s.shot(&format!("picture-{name}"));
+    }
+    s.click("flip");
+    s.click("turn");
+    assert_ne!(s.app.moving().unwrap().placed(), start);
+    s.click("reset move");
+    assert_eq!(s.app.moving().unwrap().placed(), start);
+    s.click("handles move");
+    assert_eq!(s.app.moving().unwrap().handles(), Handles::Move);
     assert_eq!(s.click("confirm"), [CanvasOp::Place]);
 }
 
@@ -445,6 +506,7 @@ fn many_brushes_and_palettes_fit() {
         missing_tip: (i % 3 == 0).then(|| "elsewhere".into()),
         ..Default::default()
     });
+    let presets = s.app.shelf.brushes().len();
     assert_eq!(s.app.shelf.add(imported.collect()), 70);
     s.app.shelf.palettes.push(brush_io::Palette {
         name: "Imported palette".into(),
@@ -461,13 +523,14 @@ fn many_brushes_and_palettes_fit() {
     assert_eq!(asked, [FileRequest::ChooseTip, FileRequest::Import]);
 
     s.click("remove brush");
-    assert_eq!(s.app.shelf.brushes().len(), 76);
+    assert_eq!(s.app.shelf.brushes().len(), presets + 70);
     s.click("remove brush");
-    assert_eq!(s.app.shelf.brushes().len(), 75);
+    assert_eq!(s.app.shelf.brushes().len(), presets + 69);
     s.click("remove brush");
     s.click("copy brush");
     s.click("remove brush");
-    assert_eq!(s.app.shelf.brushes().len(), 76, "not asked again");
+    let left = s.app.shelf.brushes().len();
+    assert_eq!(left, presets + 70, "not asked again");
 
     s.click("color");
     s.run();
@@ -479,6 +542,7 @@ fn many_brushes_and_palettes_fit() {
 fn every_preset_draws() {
     let mut s = Screen::new();
     let count = s.app.shelf.brushes().len();
+    let apart = 660.0 / count as f32;
     let mut before = s.shot("presets");
     for index in 0..count {
         s.app.choose_brush(index);
@@ -496,7 +560,7 @@ fn every_preset_draws() {
                 button: PointerButton::Primary,
                 pos: Vec2::new(
                     330.0 + 620.0 * t,
-                    150.0 + 110.0 * index as f32 + 25.0 * (t * 9.0).sin(),
+                    150.0 + apart * index as f32 + 25.0 * (t * 9.0).sin(),
                 ),
                 pressure: 1.0,
                 tilt: 0.0,
@@ -557,6 +621,8 @@ fn smearing_and_symmetry_have_settings() {
     s.run();
     s.shot("smudge");
     s.click("tools");
+    assert_eq!(s.ui.find("symmetry around"), None, "folded");
+    s.unfold("symmetry section");
     s.click("symmetry around");
     assert_eq!(s.app.symmetry.kind, SymmetryKind::Around);
     s.run();
@@ -656,6 +722,7 @@ fn liquify_and_lasso_fill_have_settings() {
 fn the_canvas_can_be_cropped_and_resized() {
     let mut s = Screen::new();
     s.click("tools");
+    s.unfold("canvas section");
     s.shot("tools-canvas");
     s.click("crop canvas");
     assert_eq!(s.app.mode(), ToolMode::Crop);
@@ -689,6 +756,7 @@ fn the_canvas_can_be_cropped_and_resized() {
     assert!(matches!(done[..], [CanvasOp::Crop { .. }]), "{done:?}");
 
     s.click("tools");
+    // Still unfolded.
     s.click("resize canvas");
     s.shot("resize");
     let undo = KeyPress {
@@ -735,6 +803,7 @@ fn a_typed_size_counts_without_enter() {
     for tool in [Tool::Mouse, Tool::Pen] {
         let mut s = Screen::new();
         s.click("tools");
+        s.unfold("canvas section");
         s.click("resize canvas");
         let tap = |s: &mut Screen, name: &str| {
             let pos = s.ui.find(name).unwrap();
@@ -756,4 +825,297 @@ fn a_typed_size_counts_without_enter() {
             "{tool:?}"
         );
     }
+}
+
+#[test]
+fn guides_have_settings_and_can_be_seen() {
+    use app_shell::GuideKind;
+    let mut s = Screen::new();
+    // Light, dark, and a blue like that of the lines.
+    let layer = s.renderer.canvas.layers().active().id;
+    for coord in CanvasSize::new(1024, 1024).tiles() {
+        let color = match coord.x {
+            0 | 1 => continue,
+            2 => [20, 20, 24, 255],
+            _ => [50, 120, 200, 255],
+        };
+        let pixels = color.repeat(256 * 256);
+        let id = core_engine::TileId { layer, coord };
+        let Renderer { gpu, canvas, .. } = &mut s.renderer;
+        canvas.write_tile(gpu, id, &pixels).unwrap();
+    }
+    let show = |s: &mut Screen, name: &str| {
+        s.run();
+        s.run();
+        let marks = s.app.marks();
+        s.renderer.canvas.set_marks(&s.renderer.gpu, &marks, 1.5);
+        s.shot(&format!("guide-{name}"));
+    };
+    s.click("tools");
+    s.unfold("guides section");
+    for (name, kind) in [
+        ("ruler", GuideKind::Ruler),
+        ("circle", GuideKind::Circle),
+        ("rays", GuideKind::Rays),
+        ("grid", GuideKind::Grid),
+        ("perspective", GuideKind::Perspective),
+    ] {
+        s.click(&format!("guide {name}"));
+        assert_eq!(s.app.guides.kind, kind);
+        show(&mut s, name);
+        if kind == GuideKind::Grid {
+            s.click("isometric grid");
+            assert!(s.app.guides.isometric);
+            let pos = s.ui.find("grid size").unwrap();
+            let before = s.app.guides.cell();
+            s.pointer(Phase::Down, pos + Vec2::new(30.0, 0.0));
+            s.pointer(Phase::Up, pos + Vec2::new(30.0, 0.0));
+            assert_ne!(s.app.guides.cell(), before);
+            show(&mut s, "isometric");
+        }
+    }
+    for (name, count) in [("one point", 1), ("three points", 3)] {
+        s.click(name);
+        assert_eq!(s.app.guides.vanishing, count);
+        show(&mut s, name);
+    }
+    s.click("guide snap");
+    assert!(!s.app.guides.snaps());
+    s.click("move guide");
+    assert!(s.app.is_moving_guide());
+    s.run();
+    assert_eq!(s.ui.find("move guide"), None, "the panel closes");
+    show(&mut s, "moving");
+    // Something else to place on the canvas.
+    s.click("tools");
+    s.unfold("symmetry section");
+    s.click("symmetry left");
+    s.run();
+    s.click("symmetry centre");
+    assert!(s.app.placing_center && !s.app.is_moving_guide());
+    s.click("symmetry off");
+    s.run();
+    s.click("tools");
+    s.run();
+    s.click("bar move guide");
+    s.run();
+    s.click("bar reset guide");
+    s.click("confirm");
+    assert!(!s.app.is_moving_guide());
+    show(&mut s, "bar");
+    s.click("bar snap");
+    assert!(s.app.guides.snaps());
+    s.click("bar move guide");
+    s.run();
+    s.click("abandon");
+    s.run();
+    s.click("bar guide off");
+    assert!(!s.app.guides.is_on() && s.app.marks().is_empty());
+    s.run();
+    assert_eq!(s.ui.find("bar snap"), None);
+}
+
+#[test]
+fn the_clipboard_and_the_reference_picture_work_with_a_mouse() {
+    let mut s = Screen::new();
+    s.click("menu");
+    s.shot("files-clipboard");
+    for (name, request) in [
+        ("copy", FileRequest::Copy(Copying::Layer)),
+        ("cut", FileRequest::Copy(Copying::Cut)),
+        ("copy all", FileRequest::Copy(Copying::All)),
+        ("paste", FileRequest::Paste),
+        ("reference", FileRequest::ChooseReference),
+        ("overview", FileRequest::ShowOverview),
+        ("export", FileRequest::Export),
+        ("export photoshop", FileRequest::ExportPhotoshop),
+    ] {
+        if s.ui.find(name).is_none() {
+            s.click("menu");
+        }
+        s.click(name);
+        assert_eq!(s.app.take_file_requests(), [request], "{name}");
+    }
+    assert!(s.ui.find("share").is_none(), "only where the system can");
+
+    // Transparent paper and a dark line.
+    let rgba: Vec<u8> = (0..300 * 500)
+        .flat_map(|i| {
+            if (i % 300 + i / 300) % 60 < 6 {
+                [20, 30, 60, 255]
+            } else {
+                [0; 4]
+            }
+        })
+        .collect();
+    s.ui.show_reference(300, 500, &rgba);
+    s.run();
+    s.run();
+    s.shot("reference");
+    let bar = s.ui.find("reference bar").unwrap();
+    assert!(s.pointer(Phase::Down, bar));
+    assert!(s.pointer(Phase::Move, bar - 100.0));
+    assert!(s.pointer(Phase::Up, bar - 100.0));
+    s.run();
+    let moved = s.ui.find("reference bar").unwrap();
+    assert!((moved - bar + 100.0).length() < 1.0);
+    let middle = s.ui.find("reference picture").unwrap();
+    assert!(s.ui.wheel(middle, 3.0));
+    s.run();
+    s.shot("reference-zoomed");
+    s.click("close reference");
+    s.run();
+    assert!(!s.ui.wheel(middle, 3.0));
+}
+
+#[test]
+fn gradients_have_a_bar_and_a_panel() {
+    let mut s = Screen::new();
+    s.app.set_rgb([0.2, 0.45, 0.8]);
+    s.click("tools");
+    s.click("tool gradient");
+    assert_eq!(s.app.mode(), ToolMode::Gradient);
+    s.run();
+    s.shot("gradient-hint");
+    for (phase, x) in [
+        (Phase::Down, 420.0),
+        (Phase::Move, 600.0),
+        (Phase::Up, 860.0),
+    ] {
+        let pos = Vec2::new(x, 300.0 + x * 0.1);
+        assert!(!s.pointer(phase, pos));
+        s.app
+            .handle(app_shell::InputEvent::Pointer(sample(phase, pos)));
+    }
+    assert_eq!(s.app.take_ops(), [CanvasOp::Gradient]);
+    s.renderer.canvas.begin_gradient(&s.renderer.gpu).unwrap();
+    let show = |s: &mut Screen, name: &str| {
+        s.ui.invalidate();
+        s.run();
+        s.run();
+        let Renderer { gpu, canvas, .. } = &mut s.renderer;
+        canvas.set_gradient(s.app.gradient_fill().unwrap());
+        canvas.set_marks(gpu, &s.app.marks(), 1.5);
+        s.shot(name)
+    };
+    let mut last = show(&mut s, "gradient-straight");
+    for (button, name) in [
+        ("gradient mirrored", "gradient-mirrored"),
+        ("gradient round", "gradient-round"),
+        ("gradient around", "gradient-around"),
+        ("gradient reverse", "gradient-reverse"),
+        ("gradient colours", "gradient-colours"),
+        ("gradient two", "gradient-two"),
+        ("gradient rainbow", "gradient-rainbow"),
+        ("copy gradient", "gradient-own"),
+    ] {
+        if s.ui.find(button).unwrap().y > 780.0 {
+            // Further down in the list.
+            let at = s.ui.find("gradient fading").unwrap();
+            for _ in 0..12 {
+                s.ui.wheel(at, -3.0);
+                s.run();
+            }
+        }
+        if button == "copy gradient" {
+            let at = s.ui.find("gradient rainbow").unwrap();
+            for _ in 0..12 {
+                s.ui.wheel(at, 3.0);
+                s.run();
+            }
+        }
+        s.click(button);
+        if button == "gradient rainbow" {
+            // It gets larger by the settings of two colours being gone.
+            s.run();
+        }
+        let now = show(&mut s, name);
+        let pairs = last.chunks(4).zip(now.chunks(4));
+        assert!(pairs.filter(|(a, b)| a != b).count() > 2_000, "{name}");
+        last = now;
+    }
+    assert_eq!(s.app.shelf.gradients.own.len(), 1);
+    // Drag one of its colours, but not past the next.
+    let bar = s.ui.find("gradient stops").unwrap();
+    let count = s.app.shelf.gradients.own[0].stops.len();
+    s.click("gradient stops");
+    let stops = |s: &Screen| s.app.shelf.gradients.own[0].stops.clone();
+    let before = stops(&s);
+    assert_eq!(before.len(), count, "there is one in the middle already");
+    s.pointer(Phase::Down, bar);
+    s.pointer(Phase::Move, bar + Vec2::new(12.0, 0.0));
+    s.pointer(Phase::Move, bar + Vec2::new(200.0, 0.0));
+    s.pointer(Phase::Up, bar + Vec2::new(200.0, 0.0));
+    let after = stops(&s);
+    assert_ne!(after, before);
+    assert!(after.is_sorted_by(|a, b| a.at <= b.at));
+    s.click("remove gradient");
+    s.click("remove gradient");
+    assert!(s.app.shelf.gradients.own.is_empty());
+    s.click("gradient colours");
+    assert!(s.ui.find("copy gradient").is_none(), "the panel closes");
+    s.click("gradient colours");
+    // Another tool has no use for it.
+    s.click("eraser");
+    s.run();
+    assert!(s.ui.find("copy gradient").is_none());
+}
+
+#[test]
+fn hundreds_of_brushes_can_be_sorted_and_found() {
+    let mut s = Screen::new();
+    for set in 0..5 {
+        let brushes = (0..80).map(|i| brush_engine::Brush {
+            name: format!("Brush {set}-{i}"),
+            ..Default::default()
+        });
+        let name = format!("Set {set}");
+        assert_eq!(s.app.shelf.add_to_folder(brushes.collect(), &name), 80);
+    }
+    s.app.shelf.choose(2);
+    s.click("brush");
+    for _ in 0..3 {
+        s.run();
+    }
+    s.shot("folders-panel");
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        s.ui.invalidate();
+        s.run();
+    }
+    let each = started.elapsed() / 20;
+    println!("{each:?} for each frame with 400 brushes");
+    // No more than what can be seen has to be drawn.
+    let wanted = s.ui.take_wanted_strokes();
+    assert!(wanted.len() < 12, "{}", wanted.len());
+    assert!(each < Duration::from_millis(60), "{each:?}");
+    s.click("find brush");
+    for text in "3-7".chars() {
+        let press = app_shell::KeyPress {
+            text: Some(text),
+            ..Default::default()
+        };
+        assert!(s.ui.key(&press));
+        s.run();
+    }
+    s.shot("folders-search");
+    let place = s.ui.find("folder of brush").unwrap();
+    s.click("folder of brush");
+    s.run();
+    s.shot("folders-move");
+    s.click("new folder");
+    // The jump of the pointer pulled the list along. It springs back.
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(16));
+        s.ui.invalidate();
+        s.run();
+    }
+    s.shot("folders-new");
+    let now = s.ui.find("folder name").unwrap();
+    assert!(
+        (now.y - place.y).abs() < 2.0,
+        "{now:?} instead of {place:?}"
+    );
+    assert_eq!(s.app.shelf.groups().folders.len(), 6);
+    assert_eq!(s.app.shelf.groups().folder_of(s.app.shelf.id()), Some(5));
 }

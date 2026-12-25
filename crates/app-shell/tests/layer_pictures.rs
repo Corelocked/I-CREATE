@@ -49,7 +49,9 @@ impl Screen {
     /// Runs until nothing is left to do.
     fn settle(&mut self) {
         let mut made = 0;
-        for _ in 0..400 {
+        // Lists slow down in real time.
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
             let info = UiInfo {
                 layers: self.renderer.canvas.layers(),
                 undo_steps: 3,
@@ -295,11 +297,11 @@ fn settings_can_be_reached_on_low_screens() {
     for i in 1..=10 {
         s.touch(
             Phase::Move,
-            at - Vec2::new(0.0, 25.0 * i as f32),
+            at - Vec2::new(0.0, 32.0 * i as f32),
             2000 + i * 16,
         );
     }
-    s.touch(Phase::Up, at - Vec2::new(0.0, 250.0), 2200);
+    s.touch(Phase::Up, at - Vec2::new(0.0, 320.0), 2200);
     s.shot("layer-pictures-low-settings");
     assert!(bottom(&s) < 470.0, "{}", bottom(&s));
     let ops = s.tap("lock shape");

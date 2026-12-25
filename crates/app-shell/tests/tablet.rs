@@ -1,9 +1,9 @@
 //! Integration tests and screenshots for the tablet interface.
 
 use app_shell::{
-    App, AppUi, BrushPreviews, CanvasOp, FileRequest, Gallery, GalleryInfo, Hand, InputEvent,
-    Interface, LayerOp, OwnBrush, PictureKey, Placement, SelectionOp, StatsInfo, Summary,
-    TabletSettings, ToolMode, UiInfo,
+    App, AppUi, BrushPreviews, CanvasOp, Copying, FileRequest, Gallery, GalleryInfo, Hand, Handles,
+    InputEvent, Interface, LayerOp, OwnBrush, PictureKey, Placement, SelectionOp, StatsInfo,
+    Summary, TabletSettings, ToolMode, UiInfo,
 };
 use core_engine::{
     CanvasSize, Combine, InputSample, LayerStack, Phase, PointerButton, Selection, Tool,
@@ -198,7 +198,8 @@ impl Screen {
         let down = self.now_ms;
         assert!(
             self.touch(Tool::Finger, 1, Phase::Down, pos, down),
-            "{name} not clickable"
+            "{name} not clickable at {pos} on {:?}",
+            self.size
         );
         self.now_ms += 40;
         assert!(self.touch(Tool::Finger, 1, Phase::Up, pos, self.now_ms));
@@ -211,7 +212,8 @@ impl Screen {
         let down = self.now_ms;
         assert!(
             self.touch(Tool::Finger, 1, Phase::Down, pos, down),
-            "{name} not clickable"
+            "{name} not clickable at {pos} on {:?}",
+            self.size
         );
         self.now_ms += 40;
         assert!(self.touch(Tool::Finger, 1, Phase::Up, pos, self.now_ms));
@@ -466,6 +468,110 @@ fn a_picture_can_be_added_and_placed() {
         s.shot(&format!("tablet-picture-placing{suffix}"));
         assert_eq!(s.tap("abandon"), [CanvasOp::PutBack]);
         assert_eq!(s.app.mode(), ToolMode::Paint);
+    }
+}
+
+#[test]
+fn a_picture_can_be_distorted_on_every_screen() {
+    for (size, name) in [
+        ((1280, 800), "wide"),
+        ((800, 1280), "upright"),
+        ((1280, 560), "low"),
+        ((640, 360), "tiny"),
+        ((480, 900), "narrow"),
+        ((360, 780), "phone"),
+    ] {
+        for hand in [Hand::Right, Hand::Left] {
+            let mut s = Screen::new(size, Some(hand));
+            let picture = landscape(600, 450, 1.0);
+            let gpu = &s.renderer.gpu;
+            let picture = LoadedPicture::new(gpu, 600, 450, &picture.rgba).unwrap();
+            let start =
+                Placement::fitted(Vec2::new(600.0, 450.0), 1.0, CanvasSize::new(1024, 1024));
+            let canvas = &mut s.renderer.canvas;
+            canvas
+                .begin_picture(gpu, &picture, "Holiday", start.change())
+                .unwrap();
+            s.app.place_picture(start);
+            s.layers = canvas.layers().clone();
+            let show = |s: &mut Screen, what: &str| {
+                let canvas = &mut s.renderer.canvas;
+                canvas.set_move(s.app.moving().unwrap().placed());
+                canvas.flush_move(&s.renderer.gpu);
+                canvas.set_marks(&s.renderer.gpu, &s.app.marks(), 1.5);
+                s.ui.invalidate();
+                s.settle();
+                let context = format!("{what} {name} {hand:?}");
+                s.check_targets_min_48(&context);
+                let targets = s.ui.targets();
+                let names = [
+                    "handles move",
+                    "handles distort",
+                    "handles warp",
+                    "flip",
+                    "flip over",
+                    "turn",
+                    "reset move",
+                    "abandon",
+                    "confirm",
+                ];
+                for wanted in names {
+                    let found = targets.iter().find(|(name, ..)| name == wanted);
+                    let (_, min, max) = found.unwrap_or_else(|| panic!("{context}: no {wanted}"));
+                    let fits = min.cmpge(Vec2::ZERO).all()
+                        && max.x <= size.0 as f32
+                        && max.y <= size.1 as f32;
+                    assert!(fits, "{context}: {wanted} is off the screen");
+                    for (other, b_min, b_max) in &targets {
+                        let apart = max.cmple(b_min + 0.5) | b_max.cmple(min + 0.5);
+                        // The buttons at the side reach far down on such screens.
+                        let fine = apart.any() || other == wanted || size.1 < 400 || size.0 < 400;
+                        assert!(fine, "{context}: {wanted} is under {other}");
+                    }
+                }
+                if hand == Hand::Right {
+                    s.shot(&format!("tablet-{what}-{name}"));
+                }
+            };
+            show(&mut s, "move");
+            if size.0 < 400 {
+                // The picture is below the buttons, unless one moves the view.
+                continue;
+            }
+            for (handles, name, grab, by) in [
+                (Handles::Distort, "distort", 1, Vec2::new(-20.0, 40.0)),
+                (Handles::Warp, "warp", 6, Vec2::new(15.0, -30.0)),
+            ] {
+                s.tap(&format!("handles {name}"));
+                assert_eq!(s.app.moving().unwrap().handles(), handles);
+                let marks = s.app.marks().into_iter().filter(|m| m.from == m.to);
+                let at = marks.step_by(2).nth(grab).unwrap().from;
+                let before = s.app.moving().unwrap().placed();
+                let from = s.app.view.to_screen(at) + Vec2::new(2.0, 2.0);
+                s.app.finger_paint = app_shell::FingerPaint::Always;
+                s.now_ms += 1000;
+                for (phase, pos) in [
+                    (Phase::Down, from),
+                    (Phase::Move, from + by * 0.5),
+                    (Phase::Move, from + by),
+                    (Phase::Up, from + by),
+                ] {
+                    s.now_ms += 300;
+                    s.touch(Tool::Finger, 1, phase, pos, s.now_ms);
+                }
+                assert_ne!(s.app.moving().unwrap().placed(), before, "{name}");
+                s.app.take_ops();
+                show(&mut s, name);
+            }
+            for button in ["flip", "flip over", "turn"] {
+                let before = s.app.moving().unwrap().placed();
+                s.tap(button);
+                assert_ne!(s.app.moving().unwrap().placed(), before);
+            }
+            s.tap("reset move");
+            assert_eq!(s.app.moving().unwrap().placed(), start.placed());
+            assert_eq!(s.tap("abandon"), [CanvasOp::PutBack]);
+        }
     }
 }
 
@@ -923,6 +1029,39 @@ fn the_hand_is_asked_once() {
 }
 
 impl Screen {
+    /// Swipe the panel until all of something can be reached, as it can be further down than
+    /// there is room for.
+    fn scroll_to(&mut self, name: &str) {
+        let height = self.size.1 as f32;
+        for _ in 0..20 {
+            let at = self.ui.find(name).unwrap_or_else(|| panic!("no {name}"));
+            if at.y < height - 45.0 {
+                return;
+            }
+            let (top, low) = (height * 0.5, height * 0.75);
+            self.now_ms += 500;
+            for (i, y) in [low, low - 30.0, top].into_iter().enumerate() {
+                let phase = if i == 0 { Phase::Down } else { Phase::Move };
+                self.now_ms += 16;
+                self.touch(Tool::Finger, 1, phase, Vec2::new(at.x, y), self.now_ms);
+            }
+            self.now_ms += 200;
+            self.touch(
+                Tool::Finger,
+                1,
+                Phase::Up,
+                Vec2::new(at.x, top),
+                self.now_ms,
+            );
+            self.settle();
+        }
+        panic!(
+            "{name} is out of reach at {:?}: {:?}",
+            self.size,
+            self.ui.find(name)
+        );
+    }
+
     /// Do to the canvas what the engine would do.
     fn work(&mut self) -> Vec<CanvasOp> {
         let ops = self.app.take_ops();
@@ -956,12 +1095,23 @@ impl Screen {
                     canvas.set_adjust(adjustment.unwrap_or_default(), false);
                     canvas.end_adjust(gpu, adjustment.is_some());
                 }
+                CanvasOp::Gradient => {
+                    let ready = canvas.begin_gradient(gpu).map_err(|_| "nowhere");
+                    self.app.gradient_ready(ready);
+                }
+                CanvasOp::EndGradient(gradient) => {
+                    gradient.iter().for_each(|g| canvas.set_gradient(g.clone()));
+                    canvas.end_gradient(gpu, gradient.is_some());
+                }
                 _ => {}
             }
             canvas.flush_stroke(gpu);
         }
         if let Some(adjusting) = self.app.adjusting() {
             canvas.set_adjust(adjusting.adjustment, adjusting.original);
+        }
+        if let Some(gradient) = self.app.gradient_fill() {
+            canvas.set_gradient(gradient);
         }
         self.app.has_selection = canvas.selection().is_some();
         canvas.set_marks(gpu, &self.app.marks(), 2.0);
@@ -1007,6 +1157,8 @@ fn tools_can_be_reached_and_used() {
 
             s.tap("tools");
             show(&mut s, "tools");
+            s.tap("canvas section");
+            s.settle();
             s.tap("mirror view");
             assert!(s.app.view.mirrored);
             s.tap("mirror view");
@@ -1256,24 +1408,10 @@ fn the_canvas_can_be_cropped_and_resized() {
             s.work();
             s.ui.clear_notice();
             s.tap("tools");
-            // It can be further down than there is room for.
-            for _ in 0..10 {
-                let at = s.ui.find("crop canvas").unwrap();
-                if at.y < size.1 as f32 - 60.0 {
-                    break;
-                }
-                let x = at.x;
-                let (top, low) = (size.1 as f32 * 0.35, size.1 as f32 * 0.75);
-                s.now_ms += 500;
-                for (i, y) in [low, low - 30.0, top].into_iter().enumerate() {
-                    let phase = if i == 0 { Phase::Down } else { Phase::Move };
-                    s.now_ms += 16;
-                    s.touch(Tool::Finger, 1, phase, Vec2::new(x, y), s.now_ms);
-                }
-                s.now_ms += 200;
-                s.touch(Tool::Finger, 1, Phase::Up, Vec2::new(x, top), s.now_ms);
-                s.settle();
-            }
+            s.scroll_to("canvas section");
+            s.tap("canvas section");
+            s.settle();
+            s.scroll_to("crop canvas");
             shot(&mut s, "tools-canvas");
             s.tap("crop canvas");
             assert_eq!(s.app.mode(), ToolMode::Crop);
@@ -1366,7 +1504,12 @@ fn the_tool_bar_and_panels_leave_each_other_room() {
     let sizes = [(1280, 800), (800, 1280), (900, 480), (600, 960), (420, 900)];
     for size in sizes {
         for hand in [Hand::Right, Hand::Left] {
-            for tool in [ToolMode::Lasso, ToolMode::Liquify, ToolMode::Crop] {
+            for tool in [
+                ToolMode::Lasso,
+                ToolMode::Liquify,
+                ToolMode::Crop,
+                ToolMode::Move,
+            ] {
                 let mut s = Screen::new(size, Some(hand));
                 let all = Selection::all(CanvasSize::new(1024, 1024));
                 s.renderer.canvas.select(&s.renderer.gpu, Some(all));
@@ -1375,7 +1518,7 @@ fn the_tool_bar_and_panels_leave_each_other_room() {
                 s.work();
                 let ours = |name: &str| {
                     let ends = [" selected", " selection", "invert", "abandon", "confirm"];
-                    let starts = ["crop ", "liquify ", "select ", "deselect"];
+                    let starts = ["crop ", "liquify ", "select ", "deselect", "handles "];
                     ends.iter().any(|end| name.ends_with(end))
                         || starts.iter().any(|start| name.starts_with(start))
                 };
@@ -1448,5 +1591,719 @@ fn the_buttons_of_the_tray_fit_small_windows() {
             let fits = min.x >= 0.0 && max.x <= width as f32;
             assert!(fits, "{width}: {name} from {} to {}", min.x, max.x);
         }
+    }
+}
+
+#[test]
+fn guides_can_be_used_on_every_screen() {
+    use app_shell::GuideKind;
+    for (size, name) in [
+        ((1280, 800), "wide"),
+        ((800, 1280), "upright"),
+        ((1280, 560), "low"),
+        ((640, 360), "tiny"),
+        ((480, 900), "narrow"),
+    ] {
+        for hand in [Hand::Right, Hand::Left] {
+            let context = format!("guides {name} {hand:?}");
+            let shot = |s: &mut Screen, what: &str| {
+                s.check_targets_min_48(&context);
+                if hand == Hand::Right {
+                    s.shot(&format!("tablet-guides-{what}-{name}"));
+                }
+            };
+            let fits = |s: &Screen, names: &[&str]| {
+                let targets = s.ui.targets();
+                for name in names {
+                    let (_, min, max) = targets
+                        .iter()
+                        .find(|(n, ..)| n == name)
+                        .unwrap_or_else(|| panic!("{context}: no {name}"));
+                    let inside = min.min_element() >= 0.0
+                        && max.x <= size.0 as f32
+                        && max.y <= size.1 as f32;
+                    assert!(inside, "{context}: {name} is off the screen");
+                }
+            };
+            let mut s = Screen::new(size, Some(hand));
+            s.ui.clear_notice();
+            s.tap("tools");
+            shot(&mut s, "folded");
+            s.scroll_to("guides section");
+            s.tap("guides section");
+            s.settle();
+            for (button, kind) in [
+                ("guide grid", GuideKind::Grid),
+                ("guide perspective", GuideKind::Perspective),
+            ] {
+                s.scroll_to(button);
+                s.tap(button);
+                assert_eq!(s.app.guides.kind, kind);
+                s.settle();
+                s.work();
+                shot(
+                    &mut s,
+                    if kind == GuideKind::Grid {
+                        "grid"
+                    } else {
+                        "panel"
+                    },
+                );
+            }
+            s.tap_scrolled("guide snap");
+            assert!(!s.app.guides.snaps());
+            s.tap("guide snap");
+            s.tap_scrolled("move guide");
+            assert!(s.app.is_moving_guide());
+            assert_eq!(s.ui.find("move guide"), None, "the panel closes");
+            s.settle();
+            s.work();
+            fits(&s, &["bar reset guide", "abandon", "confirm"]);
+            shot(&mut s, "moving");
+            let at = s.app.view.to_screen(Vec2::splat(512.0));
+            // Pens do not paint now, wherever they are.
+            let middle = Vec2::new(size.0 as f32, size.1 as f32) * 0.5;
+            let before = s.app.guides;
+            s.drag(&[at, at + Vec2::new(0.0, 30.0)]);
+            assert_ne!(s.app.guides, before, "{context} {at}");
+            assert!(s.work().is_empty());
+            s.tap("confirm");
+            s.settle();
+            s.work();
+            fits(&s, &["bar snap", "bar move guide", "bar guide off"]);
+            s.app.active_brush_mut().size = 14.0;
+            s.drag(&[
+                middle,
+                middle + Vec2::new(50.0, 3.0),
+                middle + Vec2::new(90.0, -9.0),
+            ]);
+            assert!(matches!(s.work()[0], CanvasOp::Begin(_)));
+            shot(&mut s, "bar");
+            s.app.has_selection = true;
+            s.run();
+            s.run();
+            fits(&s, &["bar snap", "bar guide off", "deselect"]);
+            shot(&mut s, "selection");
+            s.app.set_mode(ToolMode::Smudge);
+            s.run();
+            s.run();
+            fits(&s, &["bar snap", "bar guide off", "deselect"]);
+            shot(&mut s, "smudge");
+            s.tap("bar guide off");
+            assert!(!s.app.guides.is_on());
+        }
+    }
+}
+
+/// 400 by 300 pixels: red to the left and blue to the right.
+fn show_reference(s: &mut Screen) {
+    let rgba: Vec<u8> = (0..400 * 300)
+        .flat_map(|i| {
+            if i % 400 < 200 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            }
+        })
+        .collect();
+    s.ui.show_reference(400, 300, &rgba);
+    s.run();
+    s.run();
+}
+
+/// As its top left and bottom right corner.
+fn place(s: &Screen, name: &str) -> (Vec2, Vec2) {
+    let mut targets = s.ui.targets().into_iter();
+    let found = targets.find(|(n, ..)| n == name);
+    let (_, min, max) = found.unwrap_or_else(|| panic!("no {name}"));
+    (min, max)
+}
+
+#[test]
+fn the_reference_picture_fits_every_screen() {
+    let sizes = [(1280, 800), (800, 1280), (900, 480), (600, 960), (420, 900)];
+    for size in sizes {
+        for hand in [Hand::Right, Hand::Left] {
+            let context = format!("{size:?} {hand:?}");
+            let mut s = Screen::new(size, Some(hand));
+            let others = s.ui.targets();
+            show_reference(&mut s);
+            s.check_targets_min_48(&context);
+            let ours = |name: &str| name.contains("reference");
+            let (min, _) = place(&s, "reference bar");
+            let (_, max) = place(&s, "reference picture");
+            let min = min - 7.0;
+            let max = max + 7.0;
+            assert!(min.x >= 0.0 && min.y >= 0.0, "{context}: {min}");
+            assert!(max.x <= size.0 as f32 && max.y <= size.1 as f32);
+            for (name, lo, hi) in others.iter().filter(|(name, ..)| !ours(name)) {
+                let apart = lo.x >= max.x || hi.x <= min.x || lo.y >= max.y || hi.y <= min.y;
+                assert!(apart, "{context}: covers {name}");
+            }
+            if hand == Hand::Right {
+                s.shot(&format!("tablet-reference-{}x{}", size.0, size.1));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_reference_picture_is_used_with_fingers_and_pen() {
+    let mut s = Screen::new((1280, 800), Some(Hand::Right));
+    show_reference(&mut s);
+    let drag = |s: &mut Screen, from: Vec2, by: Vec2| {
+        let now = s.now_ms + 500;
+        assert!(s.touch(Tool::Finger, 1, Phase::Down, from, now));
+        assert!(s.touch(Tool::Finger, 1, Phase::Move, from + by, now + 20));
+        assert!(s.touch(Tool::Finger, 1, Phase::Up, from + by, now + 40));
+        s.run();
+        assert!(s.app.take_ops().is_empty());
+    };
+    let view = s.app.view;
+    let (before, _) = place(&s, "reference bar");
+    let bar = s.ui.find("reference bar").unwrap();
+    drag(&mut s, bar, Vec2::new(-300.0, 200.0));
+    let (after, _) = place(&s, "reference bar");
+    assert_eq!(after - before, Vec2::new(-300.0, 200.0));
+    let corner = s.ui.find("reference corner").unwrap();
+    let (_, before) = place(&s, "reference picture");
+    drag(&mut s, corner, Vec2::new(90.0, 70.0));
+    let (_, after) = place(&s, "reference picture");
+    assert_eq!(after - before, Vec2::new(90.0, 70.0));
+
+    // Two fingers on it zoom the picture, not the canvas.
+    let middle = s.ui.find("reference picture").unwrap();
+    let now = s.now_ms + 500;
+    let side = Vec2::new(20.0, 0.0);
+    assert!(s.touch(Tool::Finger, 1, Phase::Down, middle - side, now));
+    assert!(s.touch(Tool::Finger, 2, Phase::Down, middle + side, now + 5));
+    assert!(s.touch(Tool::Finger, 1, Phase::Move, middle - side * 3.0, now + 20));
+    assert!(s.touch(Tool::Finger, 2, Phase::Move, middle + side * 3.0, now + 25));
+    s.shot("tablet-reference-zoomed");
+    assert!(s.touch(Tool::Finger, 1, Phase::Up, middle - side * 3.0, now + 40));
+    assert!(s.touch(Tool::Finger, 2, Phase::Up, middle + side * 3.0, now + 45));
+    assert_eq!(s.app.view, view);
+    assert!(!s.ui.is_holding());
+
+    // A tap only picks a colour if that was asked for.
+    let color = s.app.color();
+    let left = middle - Vec2::new(60.0, 0.0);
+    drag(&mut s, left, Vec2::ZERO);
+    assert_eq!(s.app.color(), color);
+    s.tap("pick from reference");
+    drag(&mut s, left, Vec2::ZERO);
+    let red = s.app.color();
+    assert!(red[0] > 0.99 && red[2] < 0.01, "{red:?}");
+    s.tap("mirror reference");
+    s.now_ms += 500;
+    let now = s.now_ms;
+    assert!(s.touch(Tool::Pen, 9, Phase::Down, left, now));
+    assert!(s.touch(Tool::Pen, 9, Phase::Up, left, now + 30));
+    s.run();
+    let blue = s.app.color();
+    assert!(blue[2] > 0.99 && blue[0] < 0.01, "{blue:?}");
+    s.now_ms += 2000;
+    s.shot("tablet-reference-picking");
+
+    // Turning the tablet keeps all of it on the screen, and turning it back all as it was.
+    let before = place(&s, "reference picture");
+    s.app.set_viewport(Vec2::new(800.0, 600.0), 1.0);
+    s.run();
+    s.run();
+    let (_, max) = place(&s, "reference picture");
+    assert!(max.x <= 800.0 && max.y <= 600.0);
+    s.app.set_viewport(Vec2::new(1280.0, 800.0), 1.0);
+    s.run();
+    s.run();
+    assert_eq!(place(&s, "reference picture"), before);
+
+    s.tap("close reference");
+    s.run();
+    assert!(s.ui.find("reference bar").is_none());
+    assert!(!s.touch(Tool::Pen, 9, Phase::Hover, middle, s.now_ms + 10));
+}
+
+#[test]
+fn a_palm_on_the_reference_picture_does_not_matter() {
+    let mut s = Screen::new((1280, 800), Some(Hand::Right));
+    show_reference(&mut s);
+    let before = place(&s, "reference bar");
+    let bar = s.ui.find("reference bar").unwrap();
+    // The hand comes down first, and then the pen.
+    let now = s.now_ms + 500;
+    assert!(s.touch(Tool::Finger, 1, Phase::Down, bar, now));
+    assert!(s.touch(Tool::Finger, 1, Phase::Move, bar - 40.0, now + 10));
+    let start = Vec2::new(600.0, 500.0);
+    assert!(!s.touch(Tool::Pen, 9, Phase::Down, start, now + 50));
+    assert!(s.app.is_drawing());
+    assert!(s.touch(Tool::Finger, 1, Phase::Move, bar + 90.0, now + 60));
+    s.run();
+    assert_eq!(place(&s, "reference bar"), before);
+    // The stroke goes on over the window, and ends there.
+    let picture = s.ui.find("reference picture").unwrap();
+    assert!(!s.touch(Tool::Pen, 9, Phase::Move, picture, now + 80));
+    assert!(s.app.is_drawing());
+    assert!(!s.touch(Tool::Pen, 9, Phase::Up, picture, now + 100));
+    assert!(!s.app.is_drawing());
+    let ops = s.app.take_ops();
+    assert_eq!(ops.last(), Some(&CanvasOp::End));
+    // Right after the pen it is still the palm.
+    assert!(s.touch(Tool::Finger, 1, Phase::Up, bar, now + 110));
+    assert!(s.touch(Tool::Finger, 2, Phase::Down, bar, now + 150));
+    s.touch(Tool::Finger, 2, Phase::Move, bar - 60.0, now + 170);
+    s.touch(Tool::Finger, 2, Phase::Up, bar - 60.0, now + 180);
+    s.run();
+    assert_eq!(place(&s, "reference bar"), before);
+}
+
+#[test]
+fn the_clipboard_is_within_reach() {
+    for (size, suffix) in [
+        ((1280, 800), ""),
+        ((800, 1280), "-upright"),
+        ((900, 480), "-low"),
+    ] {
+        let mut s = Screen::new(size, Some(Hand::Right));
+        s.app.can_share = true;
+        s.tap("menu");
+        s.run();
+        s.check_targets_min_48("menu");
+        s.shot(&format!("tablet-menu-clipboard{suffix}"));
+        for (name, request) in [
+            ("paste", FileRequest::Paste),
+            ("copy", FileRequest::Copy(Copying::Layer)),
+            ("cut", FileRequest::Copy(Copying::Cut)),
+            ("copy all", FileRequest::Copy(Copying::All)),
+            ("export photoshop", FileRequest::ExportPhotoshop),
+        ] {
+            if name == "export photoshop" && suffix == "-low" {
+                // It takes a swipe to get there.
+                continue;
+            }
+            if s.ui.find(name).is_none() {
+                s.tap("menu");
+                s.run();
+            }
+            s.tap(name);
+            assert_eq!(s.app.take_file_requests(), [request], "{name}");
+        }
+        let all = Selection::all(CanvasSize::new(1024, 1024));
+        s.renderer.canvas.select(&s.renderer.gpu, Some(all));
+        s.app.set_mode(ToolMode::Lasso);
+        s.work();
+        s.work();
+        s.check_targets_min_48("selected");
+        s.shot(&format!("tablet-selected-clipboard{suffix}"));
+        s.tap("clipboard cut selected");
+        let requests = s.app.take_file_requests();
+        assert_eq!(requests, [FileRequest::Copy(Copying::Cut)]);
+    }
+}
+
+#[test]
+fn long_messages_fit() {
+    for (size, suffix) in [
+        ((1280, 800), ""),
+        ((800, 1280), "-upright"),
+        ((900, 480), "-low"),
+    ] {
+        let mut s = Screen::new(size, Some(Hand::Right));
+        s.ui.notify(
+            "Opened as a new artwork. Left out: 12 adjustment layers, 2 fill layers, layer \
+             effects, vector masks, soft edges of masks and paint beyond the edges. Text and \
+             linked pictures are paint now. Colours may look a little different",
+        );
+        s.run();
+        s.shot(&format!("tablet-long-message{suffix}"));
+    }
+}
+
+const SCREENS: [((u32, u32), &str); 6] = [
+    ((1280, 800), "wide"),
+    ((800, 1280), "upright"),
+    ((1280, 560), "low"),
+    ((640, 360), "tiny"),
+    ((480, 900), "narrow"),
+    ((360, 780), "phone"),
+];
+
+impl Screen {
+    /// Everything is large enough, and what is not in a list that scrolls is on the screen.
+    fn check(&mut self, context: &str, scrolls: &[&str]) {
+        self.settle();
+        self.check_targets_min_48(context);
+        for (name, min, max) in self.ui.targets() {
+            let listed = scrolls.iter().any(|part| name.contains(part));
+            let fits = min.x >= 0.0
+                && min.y >= 0.0
+                && max.x <= self.size.0 as f32
+                && max.y <= self.size.1 as f32;
+            assert!(fits || listed, "{context}: {name} is off the screen");
+        }
+    }
+
+    /// Swipe a list, whose ends are these two, until something in it can be pressed.
+    fn bring(&mut self, name: &str, top: f32, bottom: f32) {
+        // Beside everything that can be dragged itself.
+        let x = self.ui.find("close panel").unwrap().x + 4.0;
+        let middle = (top + bottom) * 0.5;
+        for _ in 0..60 {
+            let at = self.ui.find(name).unwrap_or_else(|| panic!("no {name}")).y;
+            if (top + 24.0..=bottom - 24.0).contains(&at) {
+                return;
+            }
+            let way = (middle - at).clamp(-(bottom - top) * 0.45, (bottom - top) * 0.45);
+            self.now_ms += 500;
+            for part in [0.0, 0.5, 1.0, 1.0] {
+                let phase = if part == 0.0 {
+                    Phase::Down
+                } else {
+                    Phase::Move
+                };
+                self.now_ms += 16;
+                let pos = Vec2::new(x, middle + way * part);
+                self.touch(Tool::Finger, 1, phase, pos, self.now_ms);
+            }
+            self.now_ms += 200;
+            let pos = Vec2::new(x, middle + way);
+            self.touch(Tool::Finger, 1, Phase::Up, pos, self.now_ms);
+            self.settle();
+        }
+        panic!("{name} is out of reach at {:?}", self.size);
+    }
+
+    /// Something in a panel that scrolls as a whole.
+    fn tap_scrolled(&mut self, name: &str) {
+        let top = self.ui.find("close panel").unwrap().y + 34.0;
+        let bottom = (self.size.1 as f32 - 24.0).min(top + 640.0);
+        self.bring(name, top, bottom);
+        self.tap(name);
+        self.settle();
+    }
+
+    /// Something in the list of brushes.
+    fn tap_listed(&mut self, name: &str) {
+        if self.size.1 < 400 {
+            // There, everything scrolls together.
+            return self.tap_scrolled(name);
+        }
+        let above = ["find brush", "new brush", "choose tab"];
+        let above = above.iter().filter_map(|name| self.ui.find(name));
+        let bottom = self.ui.find("import").unwrap().y - 28.0;
+        let bottom = bottom.min(self.size.1 as f32 - 24.0);
+        let top = above.map(|p| p.y).filter(|y| *y < bottom - 60.0);
+        let title = self.ui.find("close panel").unwrap().y;
+        let top = top.fold(title, f32::max) + 28.0;
+        self.bring(name, top, bottom);
+        self.tap(name);
+        self.settle();
+    }
+}
+
+#[test]
+fn gradients_work_on_every_screen() {
+    let scrolls = ["gradient", "stop", "colour"];
+    for (size, name) in SCREENS {
+        for hand in [Hand::Right, Hand::Left] {
+            let mut s = Screen::new(size, Some(hand));
+            let context = |what: &str| format!("{what} {name} {hand:?}");
+            let shot = |s: &mut Screen, what: &str| {
+                if hand == Hand::Right {
+                    s.shot(&format!("tablet-gradient-{what}-{name}"));
+                }
+            };
+            let at = |x: f32, y: f32| Vec2::new(size.0 as f32 * 0.5 + x, size.1 as f32 * 0.4 + y);
+            s.app.set_rgb([0.85, 0.3, 0.2]);
+            s.app.set_mode(ToolMode::Gradient);
+            s.work();
+            s.check(&context("hint"), &[]);
+            shot(&mut s, "hint");
+            assert!(s.ui.find("confirm").is_none());
+            s.tap("gradient round");
+            s.drag(&[at(-60.0, -20.0), at(0.0, 0.0), at(70.0, 30.0)]);
+            assert_eq!(s.work(), [CanvasOp::Gradient]);
+            assert!(s.renderer.canvas.is_filling());
+            s.check(&context("undecided"), &[]);
+            shot(&mut s, "bar");
+
+            // With a selection as well, there is one more row.
+            s.app.has_selection = true;
+            s.ui.invalidate();
+            s.check(&context("selection"), &[]);
+            s.app.has_selection = false;
+            s.ui.invalidate();
+            s.settle();
+
+            let before = s.app.shelf.gradients.strength;
+            let slider = s.ui.find("gradient strength").unwrap();
+            s.now_ms += 500;
+            s.touch(Tool::Finger, 1, Phase::Down, slider, s.now_ms);
+            s.touch(Tool::Finger, 1, Phase::Up, slider, s.now_ms + 30);
+            assert!(s.app.shelf.gradients.strength < before);
+
+            s.tap("gradient colours");
+            s.check(&context("colours"), &scrolls);
+            shot(&mut s, "colours");
+            s.tap_scrolled("gradient sunset");
+            assert_eq!(s.app.shelf.gradients.chosen, "Sunset");
+            assert_eq!(s.work(), []);
+            s.tap_scrolled("copy gradient");
+            assert_eq!(s.app.shelf.gradients.own.len(), 1);
+            s.check(&context("own"), &scrolls);
+            s.tap_scrolled("gradient stops");
+            assert_eq!(s.app.shelf.gradients.own[0].stops.len(), 5);
+            s.work();
+            shot(&mut s, "own");
+            s.tap_scrolled("remove stop");
+            assert_eq!(s.app.shelf.gradients.own[0].stops.len(), 4);
+            // Changing the line leaves the panel open where there is room for both.
+            if name == "wide" {
+                let [_, to] = s.app.gradient().unwrap();
+                let to = s.app.view.to_screen(to);
+                let end = to + Vec2::new(if hand == Hand::Right { 60.0 } else { -60.0 }, 40.0);
+                let line = s.app.gradient();
+                if s.ui.find("confirm").is_some() && !s.is_covered(to) {
+                    s.drag(&[to, end]);
+                    assert_ne!(s.app.gradient(), line);
+                    assert!(s.ui.find("close panel").is_some(), "{hand:?}");
+                }
+            }
+            s.tap("close panel");
+            s.check(&context("again"), &[]);
+            let kept = s.tap("confirm");
+            assert!(matches!(kept[..], [CanvasOp::EndGradient(Some(_))]));
+            assert!(!s.app.is_drawing() && s.app.gradient().is_none());
+            // Undo gives up one that is not decided yet, even if there is nothing else to undo.
+            s.undo_steps = 0;
+            s.drag(&[at(-60.0, -20.0), at(70.0, 30.0)]);
+            s.work();
+            assert_eq!(s.tap("undo"), [CanvasOp::EndGradient(None)]);
+        }
+    }
+}
+
+impl Screen {
+    fn is_covered(&mut self, pos: Vec2) -> bool {
+        self.now_ms += 500;
+        let taken = self.touch(Tool::Finger, 7, Phase::Down, pos, self.now_ms);
+        self.touch(Tool::Finger, 7, Phase::Cancel, pos, self.now_ms + 5);
+        taken
+    }
+
+    fn write(&mut self, text: &str) {
+        for text in text.chars() {
+            let press = app_shell::KeyPress {
+                text: Some(text),
+                ..Default::default()
+            };
+            assert!(self.ui.key(&press), "nothing takes {text}");
+            self.settle();
+        }
+    }
+}
+
+fn brushes(names: &str, count: usize) -> Vec<brush_engine::Brush> {
+    let brush = |i| brush_engine::Brush {
+        name: format!("{names} {i}"),
+        size: 10.0 + 7.0 * i as f32,
+        scatter: (i % 3) as f32,
+        ..Default::default()
+    };
+    (0..count).map(brush).collect()
+}
+
+#[test]
+fn brushes_are_sorted_on_every_screen() {
+    let scrolls = [
+        "brush",
+        "folder",
+        "find",
+        "import",
+        " tab",
+        "chosen",
+        "tip",
+        "Thin",
+        "Flow",
+        "Spacing",
+        "Hardness",
+        "Round",
+        "Angle",
+        "Grain",
+        "Scatter",
+        "Count",
+        "Size",
+        "Turning",
+        "Strength",
+        "Stabilizer",
+        "Mixing",
+        "Runs dry",
+        "Wet",
+    ];
+    for (size, name) in SCREENS {
+        for hand in [Hand::Right, Hand::Left] {
+            let mut s = Screen::new(size, Some(hand));
+            let context = |what: &str| format!("{what} {name} {hand:?}");
+            let shot = |s: &mut Screen, what: &str| {
+                if hand == Hand::Right {
+                    s.shot(&format!("tablet-folders-{what}-{name}"));
+                }
+            };
+            let presets = s.app.shelf.brushes().len();
+            s.app.shelf.add_to_folder(brushes("Leaf", 8), "Nature");
+            s.app
+                .shelf
+                .add_to_folder(brushes("Cloud", 9), "Sky and weather");
+            let first = s.app.shelf.brushes()[0].0;
+            s.app.shelf.choose_id(first);
+            s.tap("brush");
+            s.check(&context("list"), &scrolls);
+            shot(&mut s, "list");
+            // There are more than twenty.
+            s.tap_listed("brush star");
+            assert!(s.app.shelf.is_favourite(first));
+            assert!(s.ui.find("favourite brushes").is_some());
+            // Everything folded, so that all headings can be reached.
+            for heading in ["favourite brushes", "recent brushes", "loose brushes"] {
+                if s.ui.find(heading).is_some() {
+                    s.tap_listed(heading);
+                }
+            }
+            assert!(!s.app.shelf.is_open(app_shell::Group::Favourites));
+            s.tap_listed("brush folder 1");
+            shot(&mut s, "folded");
+            s.tap_listed("folder menu 1");
+            s.check(&context("menu"), &scrolls);
+            shot(&mut s, "menu");
+            s.tap("rename folder");
+            s.settle();
+            s.check(&context("name"), &scrolls);
+            s.write("!");
+            shot(&mut s, "name");
+            assert_eq!(s.app.shelf.groups().folders[0].name, "Nature!");
+            s.ui.go_back();
+            s.settle();
+            s.tap_listed("folder menu 1");
+            s.tap("remove folder and brushes");
+            s.settle();
+            assert_eq!(s.app.shelf.groups().folders.len(), 2, "it asks first");
+            s.tap("remove folder and brushes");
+            s.settle();
+            assert_eq!(s.app.shelf.groups().folders.len(), 1);
+            assert_eq!(s.app.shelf.brushes().len(), presets + 9);
+
+            // The chosen one into a new folder.
+            s.tap_scrolled("adjust tab");
+            s.check(&context("adjust"), &scrolls);
+            s.tap_scrolled("folder of brush");
+            s.check(&context("move"), &scrolls);
+            shot(&mut s, "move");
+            s.tap("new folder");
+            s.settle();
+            shot(&mut s, "new");
+            s.check(&context("new"), &scrolls);
+            assert_eq!(s.app.shelf.groups().folder_of(first), Some(1));
+            // Painting with one makes it a recent one; the panel closes.
+            s.app.set_mode(ToolMode::Erase);
+            s.settle();
+            s.tap_scrolled("choose tab");
+            s.check(&context("eraser"), &scrolls);
+            assert_eq!(s.app.shelf.brushes().len(), presets + 9);
+        }
+    }
+}
+
+#[test]
+fn several_brushes_can_be_moved_on_the_page() {
+    let folder = sample_gallery("several");
+    for (size, name) in [((1280, 800), "wide"), ((800, 1280), "upright")] {
+        let mut s = Screen::with_gallery(&folder.0, size, Hand::Right);
+        s.app.shelf.add(brushes("Leaf", 12));
+        let first = s.app.shelf.brushes()[0].0;
+        s.app.shelf.choose_id(first);
+        s.tap_gallery("Brushes");
+        s.tap_gallery("Select");
+        s.check_targets_min_48("select");
+        s.tap_gallery("Ink");
+        s.tap_gallery("Pencil");
+        s.tap_gallery("Airbrush");
+        s.tap_gallery("Airbrush");
+        s.shot(&format!("tablet-page-several-{name}"));
+        s.tap_gallery("several favourites");
+        s.check_targets_min_48("favourites");
+        s.tap_gallery("move several");
+        s.shot(&format!("tablet-page-move-{name}"));
+        s.tap_gallery("new folder");
+        s.write("?");
+        let folders = &s.app.shelf.groups().folders;
+        assert_eq!(
+            (folders[0].name.as_str(), folders[0].brushes.len()),
+            ("?", 2)
+        );
+        assert_eq!(s.app.shelf.groups().favourites.len(), 2);
+        assert!(s.ui.find("done with several").is_none());
+        s.check_targets_min_48("folders on the page");
+        s.shot(&format!("tablet-page-folders-{name}"));
+        assert_eq!(s.app.shelf.id(), first, "it is still the same brush");
+    }
+}
+
+#[test]
+fn brushes_that_are_gone_are_not_selected_any_more() {
+    let folder = sample_gallery("several-gone");
+    let mut s = Screen::with_gallery(&folder.0, (1280, 800), Hand::Right);
+    s.app.shelf.add_to_folder(brushes("Leaf", 3), "Nature");
+    // All of them have to fit on one screen.
+    let more: Vec<_> = s.app.shelf.brushes()[6..]
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    let more: Vec<_> = more.into_iter().take(5).collect();
+    s.app.shelf.remove_all(&more);
+    let first = s.app.shelf.brushes()[0].0;
+    s.app.shelf.choose_id(first);
+    s.tap_gallery("Brushes");
+    s.tap_gallery("Select");
+    s.tap_gallery("Leaf 0");
+    s.tap_gallery("Ink");
+    s.tap_gallery("folder menu 1");
+    s.tap_gallery("remove folder and brushes");
+    s.tap_gallery("remove folder and brushes");
+    assert!(s.app.shelf.groups().folders.is_empty());
+    s.settle();
+    s.tap_gallery("several favourites");
+    assert_eq!(s.app.shelf.groups().favourites, [first]);
+}
+
+#[test]
+fn a_folder_is_not_renamed_forever() {
+    // Everything that takes the panel away while the name is being typed.
+    type Leave = fn(&mut Screen);
+    let ways: [(&str, Leave); 3] = [
+        ("close", |s| drop(s.tap("close panel"))),
+        ("back", |s| {
+            for _ in 0..3 {
+                s.ui.go_back();
+                s.settle();
+            }
+        }),
+        ("another panel", |s| drop(s.tap("layers"))),
+    ];
+    for (what, leave) in ways {
+        let mut s = Screen::new((1280, 800), Some(Hand::Right));
+        s.app.shelf.add_to_folder(brushes("Leaf", 3), "Nature");
+        s.tap("brush");
+        s.settle();
+        s.tap_listed("folder menu 1");
+        s.tap("rename folder");
+        s.settle();
+        s.write("!");
+        leave(&mut s);
+        s.settle();
+        assert!(s.ui.find("folder menu 1").is_none(), "{what}: still open");
+        s.tap("brush");
+        s.settle();
+        assert!(s.ui.find("folder menu 1").is_some(), "{what}");
+        assert!(s.ui.find("folder name").is_none(), "{what}");
+        assert_eq!(s.app.shelf.groups().folders[0].name, "Nature!");
     }
 }

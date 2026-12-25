@@ -1,11 +1,11 @@
 use crate::GpuContext;
-use crate::layer_tiles::LayerTiles;
+use crate::layer_tiles::{LayerTiles, Target};
 use crate::masks::Masks;
 use crate::stroke::{begin_pass, pipeline, touched_tiles, view_entry};
 use crate::tile_pool::{TILE_FORMAT, TilePool, TileSlot};
 use brush_engine::{Dab, Warp, WarpKind};
 use bytemuck::{Pod, Zeroable};
-use core_engine::{CanvasSize, Layer, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
+use core_engine::{CanvasSize, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
 use glam::{UVec2, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -246,16 +246,16 @@ impl WarpPass {
         gpu: &GpuContext,
         warp: Warp,
         size: CanvasSize,
-        layer: &Layer,
+        target: Target,
         selection: Option<Arc<Selection>>,
         pool: &mut TilePool,
         tiles: &LayerTiles,
     ) {
         debug_assert!(!self.is_active());
-        let same = |s: &Session| s.layer == layer.id && s.lock_alpha == layer.lock_alpha;
+        let same = |s: &Session| s.layer == target.id && s.lock_alpha == target.lock_alpha;
         if !self.session.as_ref().is_some_and(same) {
             self.forget(pool);
-            let session = Session::new(gpu, self, size, layer, pool, tiles);
+            let session = Session::new(gpu, self, size, target, pool, tiles);
             self.session = Some(session);
         }
         let session = self.session.as_mut().expect("just made");
@@ -542,7 +542,7 @@ impl Session {
         gpu: &GpuContext,
         pass: &WarpPass,
         size: CanvasSize,
-        layer: &Layer,
+        target: Target,
         pool: &mut TilePool,
         tiles: &LayerTiles,
     ) -> Self {
@@ -562,7 +562,7 @@ impl Session {
         let copy = map(TextureUsages::TEXTURE_BINDING);
         let before = map(TextureUsages::empty());
 
-        let own = tiles.iter().filter(|(tile, _)| tile.layer == layer.id);
+        let own = tiles.iter().filter(|(tile, _)| tile.layer == target.id);
         let originals: HashMap<_, _> = own
             .map(|(tile, slot)| (tile.coord, pool.share(slot)))
             .collect();
@@ -616,8 +616,8 @@ impl Session {
             ],
         });
         Self {
-            layer: layer.id,
-            lock_alpha: layer.lock_alpha,
+            layer: target.id,
+            lock_alpha: target.lock_alpha,
             size,
             cell: cell as f32,
             map: shown,

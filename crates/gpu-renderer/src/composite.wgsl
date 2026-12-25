@@ -4,6 +4,8 @@ struct Paint {
     opacity: f32,
     erase: u32,
     lock_alpha: u32,
+    // How opaque the paint itself is. Less than 1 only on masks.
+    cover: f32,
 }
 
 struct Sheet {
@@ -58,5 +60,5 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     if (paint.erase != 0u) {
         return below * (1.0 - a);
     }
-    return vec4f(paint.color, 1.0) * a + below * (1.0 - a);
+    return vec4f(paint.color, 1.0) * paint.cover * a + below * (1.0 - a);
 }

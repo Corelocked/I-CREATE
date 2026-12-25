@@ -7,8 +7,8 @@ use crate::resample::{ResamplePass, Work, sources};
 use crate::stroke::begin_pass;
 use crate::tile_pool::{PoolFull, TilePool, TileSlot};
 use core_engine::{CanvasSize, LayerId, TILE_SIZE, TileCoord, TileId};
-use glam::{Affine2, DVec2, IVec2};
-use std::collections::HashMap;
+use glam::{Affine2, DVec2, IVec2, Vec2};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wgpu::*;
 
@@ -48,8 +48,8 @@ impl GpuCanvas {
         self.reshape(gpu, size, change, Shape::Scale(Box::new(pass)))
     }
 
-    /// How things moved on the canvas since the last call, if it was cropped or resized, or if
-    /// that was undone or done again.
+    /// How things moved on the canvas since the last call, if it was cropped, resized or
+    /// mirrored, or if that was undone or done again.
     pub fn take_reshaped(&mut self) -> Option<Affine2> {
         self.reshaped.take()
     }
@@ -74,11 +74,12 @@ impl GpuCanvas {
             change,
         };
         self.history.open(Before {
+            stack: self.texts_before(),
             selection: Some(self.selection.clone()),
             reshaped: Some(reshaped),
             ..Default::default()
         });
-        let layers: Vec<_> = self.layers.layers().iter().map(|l| l.id).collect();
+        let layers = self.layers.tile_owners();
         let mut made = Made::new();
         // One after the other, as undo can move the old tiles of each to RAM.
         for layer in layers {
@@ -89,6 +90,8 @@ impl GpuCanvas {
             }
         }
         self.history.close(&mut self.pool);
+        self.move_all_texts(self.size, change);
+        self.remember_blurred();
         self.selection = match shape {
             Shape::Crop(origin) => {
                 let old = self.selection.take();
@@ -116,6 +119,20 @@ impl GpuCanvas {
         self.reshaped = Some(change * before);
     }
 
+    /// Everything is on the other side now. Returns how it got there.
+    pub(super) fn mirrored(&mut self, vertical: bool) -> Affine2 {
+        let size = Vec2::new(self.size.width as f32, self.size.height as f32);
+        let (scale, offset) = if vertical {
+            (Vec2::new(1.0, -1.0), Vec2::new(0.0, size.y))
+        } else {
+            (Vec2::new(-1.0, 1.0), Vec2::new(size.x, 0.0))
+        };
+        let change = Affine2::from_scale_angle_translation(scale, 0.0, offset);
+        let before = self.reshaped.unwrap_or(Affine2::IDENTITY);
+        self.reshaped = Some(change * before);
+        change
+    }
+
     /// What undo, or redo, does to the size of the canvas once the tiles and layers are back.
     pub(super) fn follow(&mut self, gpu: &GpuContext, step: Option<Reshaped>, redo: bool) {
         if let Some(step) = step {
@@ -134,7 +151,8 @@ impl GpuCanvas {
     fn remove_strays(&mut self) {
         let (cols, rows) = self.size.tile_counts();
         let outside = |tile: &TileId| tile.coord.x >= cols || tile.coord.y >= rows;
-        let lost = |tile: &TileId| outside(tile) || self.layers.get(tile.layer).is_none();
+        let owners: HashSet<_> = self.layers.tile_owners().into_iter().collect();
+        let lost = |tile: &TileId| outside(tile) || !owners.contains(&tile.layer);
         let tiles = self.tiles.iter().map(|(tile, _)| tile);
         for tile in tiles.filter(lost).collect::<Vec<_>>() {
             let slot = self.tiles.set(tile, None);

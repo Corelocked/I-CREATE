@@ -102,6 +102,16 @@ pub fn import_codes(path: &Path) -> Result<Imported, String> {
     from_codes(codes)?.ok_or_else(|| "there is no QR code in it".into())
 }
 
+/// Brushes and palettes in the QR codes of a picture, if there are any that can be used.
+pub fn codes_in(bytes: &[u8]) -> Option<Imported> {
+    if !is_picture(bytes) {
+        return None;
+    }
+    // The search gives up like this on odd pictures, which are fine otherwise.
+    let codes = std::panic::catch_unwind(|| switch_io::qr::read_codes(bytes));
+    from_codes(codes.ok()?.ok()?).ok()?
+}
+
 /// `None` if there are no codes at all.
 fn from_codes(codes: Codes) -> Result<Option<Imported>, String> {
     if codes.contents.is_empty() && codes.unreadable == 0 {

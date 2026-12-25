@@ -1,3 +1,4 @@
+use crate::clipboard;
 use app_shell::{BRUSHES_EXTENSION, DOCUMENT_EXTENSION, FileCommand, ShellRequest};
 use rfd::FileDialog;
 use std::fs::File;
@@ -84,13 +85,29 @@ pub fn ask(
     let documents = |dialog: FileDialog| dialog.add_filter("iCreate", &[DOCUMENT_EXTENSION]);
     let choose: Box<dyn FnOnce() -> Option<FileCommand> + Send> = match request {
         // Computers have a keyboard, and files can be written anywhere.
-        ShellRequest::Quit | ShellRequest::Keyboard(_) | ShellRequest::HandOver(_) => return,
+        ShellRequest::Quit
+        | ShellRequest::Keyboard(_)
+        | ShellRequest::KeyboardLines(_)
+        | ShellRequest::HandOver(_)
+        | ShellRequest::CopyFile(_)
+        | ShellRequest::Share(_) => return,
+        ShellRequest::Copy(clipping) => {
+            clipboard::later(move || answer(FileCommand::Copied(clipboard::copy(&clipping))));
+            return;
+        }
+        ShellRequest::Paste => {
+            clipboard::later(move || answer(FileCommand::Pasted(clipboard::paste())));
+            return;
+        }
         ShellRequest::ShowFile(path) => {
             show(&path);
             return;
         }
         ShellRequest::ChooseFileToOpen => {
-            let dialog = documents(dialog);
+            let kinds = [DOCUMENT_EXTENSION, "psd", "psb"];
+            let dialog = dialog
+                .add_filter("iCreate, Photoshop", &kinds)
+                .add_filter("All files", &["*"]);
             Box::new(|| dialog.pick_file().map(FileCommand::Open))
         }
         ShellRequest::ChooseFileToSave(name) => {
@@ -102,6 +119,12 @@ pub fn ask(
                 .add_filter("PNG", &["png"])
                 .set_file_name(format!("{name}.png"));
             Box::new(|| choose_name(dialog, "png").map(FileCommand::Export))
+        }
+        ShellRequest::ChooseFileToExportPhotoshop(name) => {
+            let dialog = dialog
+                .add_filter("Photoshop", &["psd"])
+                .set_file_name(format!("{name}.psd"));
+            Box::new(|| choose_name(dialog, "psd").map(FileCommand::ExportPhotoshop))
         }
         ShellRequest::ChooseFileToSaveVideo(name) => {
             let dialog = dialog
@@ -119,6 +142,8 @@ pub fn ask(
                 "png",
                 "jpg",
                 "jpeg",
+                "psd",
+                "psb",
             ];
             let dialog = dialog
                 .add_filter("Brushes, backups, pictures", &kinds)
@@ -144,6 +169,18 @@ pub fn ask(
                 .add_filter("Pictures", &["png", "jpg", "jpeg", "jfif", "webp"])
                 .add_filter("All files", &["*"]);
             Box::new(|| dialog.pick_file().map(FileCommand::AddPicture))
+        }
+        ShellRequest::ChooseReference => {
+            let dialog = dialog
+                .add_filter("Pictures", &["png", "jpg", "jpeg", "jfif", "webp"])
+                .add_filter("All files", &["*"]);
+            Box::new(|| dialog.pick_file().map(FileCommand::SetReference))
+        }
+        ShellRequest::ChooseFonts => {
+            let dialog = dialog
+                .add_filter("Fonts", &["ttf", "otf", "ttc", "otc", "zip"])
+                .add_filter("All files", &["*"]);
+            Box::new(|| dialog.pick_files().map(FileCommand::ImportFonts))
         }
     };
     let shown = std::thread::Builder::new()

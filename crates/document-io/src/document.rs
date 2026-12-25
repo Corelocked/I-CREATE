@@ -1,17 +1,21 @@
 use crate::image::{read_png, write_png};
 use crate::{Error, Picture, temporary_path};
 use core_engine::{
-    Background, BlendMode, CanvasSize, Layer, LayerId, LayerStack, TILE_SIZE, TileCoord, TileId,
+    Background, BlendMode, CanvasSize, Layer, LayerId, LayerKind, LayerStack, Mask, TILE_SIZE,
+    TileCoord, TileId,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// Goes up when older versions of the app could no longer read new files correctly.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// Of files without folders and masks, so that older versions can go on using them.
+const FLAT_VERSION: u32 = 1;
 const TILE_BYTES: usize = (TILE_SIZE * TILE_SIZE * 4) as usize;
 /// Far more than any document needs, but not enough to exhaust memory.
 const MAX_META_BYTES: u64 = 16 << 20;
@@ -21,6 +25,7 @@ const PREVIEW: &str = "preview.png";
 const LARGE: &str = "large.png";
 const TIMELAPSE: &str = "timelapse";
 const MAX_TIMELAPSE_BYTES: u64 = 256 << 20;
+const REFERENCE: &str = "reference.png";
 
 /// Everything about a document except its pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +70,30 @@ struct FileLayer {
     clip: bool,
     #[serde(default)]
     lock_alpha: bool,
+    /// Only folders have this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<FileFolder>,
+    /// The id of the folder it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mask: Option<FileMask>,
+    /// What its paint says. As older versions show it just the same, it takes no newer one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<serde_json::Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FileFolder {
+    open: bool,
+    through: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FileMask {
+    /// Of its tiles.
+    id: u32,
+    on: bool,
 }
 
 /// Writes next to the target and replaces it only once everything is on disk, so a crash or a
@@ -118,6 +147,13 @@ impl DocumentWriter {
     pub fn timelapse(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.entry(TIMELAPSE, CompressionMethod::Stored)?
             .write_all(bytes)?;
+        Ok(())
+    }
+
+    /// A PNG picture to look at while painting. Older versions of the app leave it out.
+    pub fn reference(&mut self, png: &[u8]) -> Result<(), Error> {
+        self.entry(REFERENCE, CompressionMethod::Stored)?
+            .write_all(png)?;
         Ok(())
     }
 
@@ -186,7 +222,7 @@ impl DocumentReader {
             let name = name?;
             if let Some(name) = name.strip_prefix("tiles/") {
                 let id = parse_tile(name)
-                    .filter(|id| meta.layers.get(id.layer).is_some())
+                    .filter(|id| meta.layers.owns_tiles(id.layer))
                     .filter(|id| id.coord.x < columns && id.coord.y < rows)
                     .ok_or_else(|| Error::Invalid(format!("unexpected tile {name}")))?;
                 tiles.push((index, id));
@@ -269,6 +305,18 @@ pub fn read_timelapse(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     Ok(Some(bytes))
 }
 
+/// What was given to [`DocumentWriter::reference`], or `None` if there was nothing.
+pub fn read_reference(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
+    if zip.index_for_name(REFERENCE).is_none() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    let entry = zip.by_name(REFERENCE)?;
+    entry.take(MAX_PICTURE_BYTES).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 #[derive(Deserialize)]
 struct FileVersion {
     version: u32,
@@ -289,8 +337,13 @@ fn parse_tile(name: &str) -> Option<TileId> {
 impl From<&Meta> for FileMeta {
     fn from(meta: &Meta) -> Self {
         let layers = &meta.layers;
+        let is_flat = |l: &Layer| !l.is_folder() && l.mask.is_none();
         Self {
-            version: VERSION,
+            version: if layers.layers().iter().all(is_flat) {
+                FLAT_VERSION
+            } else {
+                VERSION
+            },
             width: meta.size.width,
             height: meta.size.height,
             background: FileBackground {
@@ -308,6 +361,16 @@ impl From<&Meta> for FileMeta {
                     blend: layer.blend.key().into(),
                     clip: layer.clip,
                     lock_alpha: layer.lock_alpha,
+                    folder: match layer.kind {
+                        LayerKind::Paint => None,
+                        LayerKind::Folder { open, through } => Some(FileFolder { open, through }),
+                    },
+                    parent: layer.parent.map(|parent| parent.0),
+                    mask: layer.mask.map(|mask| FileMask {
+                        id: mask.id.0,
+                        on: mask.on,
+                    }),
+                    text: layer.text.as_deref().and_then(crate::text::to_file),
                 })
                 .collect(),
             active: layers.active().id.0,
@@ -332,6 +395,7 @@ impl TryFrom<FileMeta> for Meta {
         }
         let mut layers = Vec::new();
         for layer in file.layers {
+            let text = layer.text.filter(|_| layer.folder.is_none());
             layers.push(Layer {
                 id: LayerId(layer.id),
                 name: layer.name,
@@ -341,6 +405,16 @@ impl TryFrom<FileMeta> for Meta {
                     .ok_or_else(|| invalid("unknown blend mode"))?,
                 clip: layer.clip,
                 lock_alpha: layer.lock_alpha,
+                kind: match layer.folder {
+                    None => LayerKind::Paint,
+                    Some(FileFolder { open, through }) => LayerKind::Folder { open, through },
+                },
+                parent: layer.parent.map(LayerId),
+                mask: layer.mask.map(|mask| Mask {
+                    id: LayerId(mask.id),
+                    on: mask.on,
+                }),
+                text: text.and_then(crate::text::from_file).map(Arc::new),
             });
         }
         let background = Background {
@@ -452,6 +526,88 @@ mod tests {
         assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 1);
     }
 
+    fn json(path: &Path) -> String {
+        let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let mut text = String::new();
+        let mut entry = zip.by_name("document.json").unwrap();
+        entry.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    #[test]
+    fn text_survives_and_older_versions_still_read_it() {
+        let folder = Folder::new("text");
+        let path = folder.0.join("picture.icreate");
+        let (mut meta, tiles) = document(2);
+        let id = meta.layers.layers()[0].id;
+        let text = core_engine::TextBlock {
+            content: "Hello\nñ".into(),
+            ..Default::default()
+        };
+        meta.layers.get_mut(id).unwrap().text = Some(Arc::new(text));
+        save(&path, &meta, &tiles);
+        let written = json(&path);
+        assert!(written.contains("\"version\": 1,"));
+        assert!(load(&path).unwrap() == (meta.clone(), tiles.clone()));
+
+        // One that makes no sense is no reason to lose the drawing.
+        let mut file: serde_json::Value = serde_json::from_str(&written).unwrap();
+        file["layers"][0]["text"]["size"] = "large".into();
+        let file: FileMeta = serde_json::from_value(file).unwrap();
+        let read = Meta::try_from(file).unwrap();
+        meta.layers.get_mut(id).unwrap().text = None;
+        assert!(read == meta);
+    }
+
+    #[test]
+    fn folders_and_masks_survive_and_older_versions_refuse_them() {
+        let folder = Folder::new("folders");
+        let path = folder.0.join("picture.icreate");
+        let (meta, tiles) = document(3);
+        save(&path, &meta, &tiles);
+        // Just as before there were any, so that older versions can read it.
+        let text = json(&path);
+        assert!(text.contains("\"version\": 1,"));
+        for new in ["folder", "parent", "mask"] {
+            assert!(!text.contains(new), "{new}");
+        }
+
+        type Tiles = HashMap<TileId, Vec<u8>>;
+        let with = |change: &dyn Fn(&mut LayerStack, &mut Tiles)| {
+            let (mut meta, mut tiles) = (meta.clone(), tiles.clone());
+            change(&mut meta.layers, &mut tiles);
+            meta.layers.select(meta.layers.active().id);
+            save(&path, &meta, &tiles);
+            assert!(json(&path).contains("\"version\": 2,"));
+            assert!(load(&path).unwrap() == (meta, tiles));
+        };
+        with(&|layers, _| {
+            layers.add_folder();
+        });
+        with(&|layers, tiles| {
+            let id = layers.active().id;
+            let layer = layers.add_mask(id).unwrap();
+            let coord = TileCoord { x: 1, y: 0 };
+            tiles.insert(
+                TileId { layer, coord },
+                [0, 0, 0, 90].repeat(TILE_BYTES / 4),
+            );
+            layers.get_mut(id).unwrap().mask.as_mut().unwrap().on = false;
+        });
+        with(&|layers, _| {
+            let outer = layers.add_folder().unwrap();
+            layers.add();
+            let inner = layers.add_folder().unwrap();
+            layers.add();
+            layers.open_folder(inner, false);
+            layers.add_mask(outer);
+            layers.get_mut(outer).unwrap().kind = LayerKind::Folder {
+                open: true,
+                through: false,
+            };
+        });
+    }
+
     #[test]
     fn details_and_previews_are_read_on_their_own() {
         let folder = Folder::new("previews");
@@ -536,7 +692,7 @@ mod tests {
         write(json, Some(("tiles/1/1_1", TILE_BYTES)));
         assert_eq!(load(&path).unwrap().1.len(), 1);
 
-        write(&json.replace(r#""version":1"#, r#""version":2"#), None);
+        write(&json.replace(r#""version":1"#, r#""version":3"#), None);
         assert!(matches!(load(&path), Err(Error::TooNew)));
         for (from, to) in [
             (r#""width":300"#, r#""width":0"#),
@@ -562,6 +718,36 @@ mod tests {
                 matches!(load(&path), Err(Error::Invalid(_))),
                 "{name} {size}"
             );
+        }
+
+        let layer = r#""visible":true,"opacity":1,"blend":"normal""#;
+        let folder = r#""folder":{"open":true,"through":true}"#;
+        let json = json.replace("\"version\":1", "\"version\":2");
+        let json = json.replace(
+            "}]}",
+            &format!(r#","parent":2,"mask":{{"id":3,"on":true}}}},{{"id":2,"name":"b",{layer},{folder}}}]}}"#),
+        );
+        write(&json, Some(("tiles/3/1_1", TILE_BYTES)));
+        assert_eq!(load(&path).unwrap().1.len(), 1);
+        // A folder has no paint.
+        write(&json, Some(("tiles/2/1_1", TILE_BYTES)));
+        assert!(matches!(load(&path), Err(Error::Invalid(_))));
+        for (from, to) in [
+            (r#""parent":2"#, r#""parent":1"#),
+            (r#""parent":2"#, r#""parent":4"#),
+            (r#""parent":2"#, r#""parent":-1"#),
+            (r#""parent":2"#, r#""parent":2,"parent":2"#),
+            (folder, r#""lock_alpha":true"#),
+            (folder, r#""folder":{"open":true}"#),
+            (folder, &format!("{folder},\"parent\":2")),
+            (folder, &format!("{folder},\"parent\":1")),
+            (r#""mask":{"id":3"#, r#""mask":{"id":1"#),
+            (r#""mask":{"id":3"#, r#""mask":{"id":2"#),
+            (r#""mask":{"id":3"#, r#""mask":{"id":4294967295"#),
+        ] {
+            assert!(json.contains(from));
+            write(&json.replace(from, to), None);
+            assert!(matches!(load(&path), Err(Error::Invalid(_))), "{to}");
         }
         std::fs::write(&path, b"not a zip file").unwrap();
         assert!(load(&path).is_err());

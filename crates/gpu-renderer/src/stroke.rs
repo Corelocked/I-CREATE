@@ -1,12 +1,16 @@
+mod rich;
+mod wet;
+
+use self::rich::{Rich, RichPass};
 use crate::GpuContext;
 use crate::history::History;
-use crate::layer_tiles::LayerTiles;
+use crate::layer_tiles::{LayerTiles, Target};
 use crate::masks::Masks;
 use crate::tile_pool::{PoolFull, TILE_FORMAT, TilePool, TileSlot};
 use crate::tips::{DabInstance, Tips};
-use brush_engine::{Dab, Paint, Sheet};
+use brush_engine::{Dab, DabKind, Paint, Sheet};
 use bytemuck::{Pod, Zeroable};
-use core_engine::{CanvasSize, Coverage, Layer, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
+use core_engine::{CanvasSize, Coverage, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -14,6 +18,9 @@ use wgpu::*;
 
 /// Low-flow brushes build up in steps far finer than 8 bits can hold.
 const MASK_FORMAT: TextureFormat = TextureFormat::R16Float;
+/// Kept after strokes that needed several for each tile, 0.1 MB each.
+const MAX_SPARE_MASKS: usize = 256;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PaintUniform {
@@ -21,7 +28,8 @@ struct PaintUniform {
     opacity: f32,
     erase: u32,
     lock_alpha: u32,
-    _pad: [u32; 2],
+    cover: f32,
+    _pad: u32,
 }
 
 /// Paper over a whole stroke, on one tile.
@@ -49,6 +57,8 @@ pub struct StrokePass {
     blank_mask: TextureView,
     instances: Buffer,
     spare_masks: Vec<TextureView>,
+    /// For brushes that need more than this. Made when the first one is used.
+    rich: Option<RichPass>,
     active: Option<Active>,
 }
 
@@ -69,36 +79,46 @@ impl Inputs {
         sheet: Option<&(Buffer, TextureView)>,
         views: [&TextureView; 4],
     ) -> BindGroup {
-        let [base, mask, tail, selection] = views;
-        let (sheet, paper) = sheet.unwrap_or(&self.no_sheet);
         device.create_bind_group(&BindGroupDescriptor {
             label: Some("composite"),
             layout: &self.layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: self.paint.as_entire_binding(),
-                },
-                view_entry(1, base),
-                view_entry(2, mask),
-                view_entry(3, tail),
-                view_entry(4, selection),
-                BindGroupEntry {
-                    binding: 5,
-                    resource: sheet.as_entire_binding(),
-                },
-                view_entry(6, paper),
-                BindGroupEntry {
-                    binding: 7,
-                    resource: BindingResource::Sampler(&self.repeated),
-                },
-            ],
+            entries: &self.entries(sheet, views),
         })
+    }
+
+    fn entries<'a>(
+        &'a self,
+        sheet: Option<&'a (Buffer, TextureView)>,
+        views: [&'a TextureView; 4],
+    ) -> Vec<BindGroupEntry<'a>> {
+        let [base, mask, tail, selection] = views;
+        let (sheet, paper) = sheet.unwrap_or(&self.no_sheet);
+        vec![
+            BindGroupEntry {
+                binding: 0,
+                resource: self.paint.as_entire_binding(),
+            },
+            view_entry(1, base),
+            view_entry(2, mask),
+            view_entry(3, tail),
+            view_entry(4, selection),
+            BindGroupEntry {
+                binding: 5,
+                resource: sheet.as_entire_binding(),
+            },
+            view_entry(6, paper),
+            BindGroupEntry {
+                binding: 7,
+                resource: BindingResource::Sampler(&self.repeated),
+            },
+        ]
     }
 }
 
 struct Active {
     layer: LayerId,
+    /// The most tiles it can cover.
+    most: usize,
     /// What the dabs are drawn with.
     tip: BindGroup,
     /// What lies over all of them.
@@ -113,6 +133,8 @@ struct Active {
     /// Tiles showing the previous tail, which has to be wiped.
     tail_shown: Vec<TileCoord>,
     tail_changed: bool,
+    /// What the brush does besides covering tiles with one colour.
+    rich: Option<Rich>,
 }
 
 struct StrokeTile {
@@ -128,6 +150,8 @@ struct StrokeTile {
     composite: Option<BindGroup>,
     /// Whether anything but a provisional tail was ever drawn here.
     marked: bool,
+    /// Whether `composite` knows of a second brush here.
+    has_second: bool,
 }
 
 impl StrokePass {
@@ -196,48 +220,62 @@ impl StrokePass {
             composite_pipeline,
             blank_base: blank(device, TILE_FORMAT),
             blank_mask: blank(device, MASK_FORMAT),
-            instances: instance_buffer(device, 1024),
+            instances: instance_buffer::<DabInstance>(device, 1024),
             spare_masks: Vec::new(),
+            rich: None,
             active: None,
         }
     }
 
-    fn set_paint(&self, gpu: &GpuContext, paint: &Paint, lock_alpha: bool) {
+    fn set_paint(&self, gpu: &GpuContext, paint: &Paint, target: Target) {
+        let (color, cover) = target.color(paint);
         gpu.queue.write_buffer(
             &self.inputs.paint,
             0,
             bytemuck::bytes_of(&PaintUniform {
-                color: paint.color,
+                color,
                 opacity: paint.opacity,
-                erase: paint.erase as u32,
-                lock_alpha: lock_alpha as u32,
-                _pad: [0; 2],
+                erase: target.erases(paint) as u32,
+                lock_alpha: target.lock_alpha as u32,
+                cover,
+                _pad: 0,
             }),
         );
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn begin(
         &mut self,
         gpu: &GpuContext,
         paint: &Paint,
         tips: &mut Tips,
-        layer: &Layer,
+        pool: &TilePool,
+        size: CanvasSize,
+        target: Target,
         selection: Option<Arc<Selection>>,
     ) {
         debug_assert!(self.active.is_none());
-        self.set_paint(gpu, paint, layer.lock_alpha);
+        self.set_paint(gpu, paint, target);
+        let rich = self.begin_rich(gpu, paint, tips, pool, size, target);
         let (tip, paper) = tips.group(gpu, paint.tip.as_ref(), paint.grain.as_ref());
+        let is_wet = rich.as_ref().is_some_and(Rich::is_wet);
         self.active = Some(Active {
-            layer: layer.id,
+            layer: target.id,
+            most: if is_wet {
+                rich::most_tiles(pool)
+            } else {
+                usize::MAX
+            },
             tip,
             sheet: paint.sheet.map(|sheet| (sheet, paper)),
-            existing_only: paint.erase || layer.lock_alpha,
+            existing_only: target.erases(paint) || target.lock_alpha,
             selection,
             tiles: HashMap::new(),
             queued: Vec::new(),
             tail: Vec::new(),
             tail_shown: Vec::new(),
             tail_changed: false,
+            rich,
         });
     }
 
@@ -247,16 +285,18 @@ impl StrokePass {
 
     pub fn add(&mut self, dabs: &[Dab]) {
         if let Some(active) = &mut self.active {
-            active.queued.extend_from_slice(dabs);
+            let dabs: Vec<_> = dabs.iter().filter_map(|dab| active.usable(dab)).collect();
+            active.queued.extend(dabs);
         }
     }
 
     pub fn set_tail(&mut self, dabs: Vec<Dab>) {
-        if let Some(active) = &mut self.active
-            && active.tail != dabs
-        {
-            active.tail = dabs;
-            active.tail_changed = true;
+        if let Some(active) = &mut self.active {
+            let dabs: Vec<_> = dabs.iter().filter_map(|dab| active.usable(dab)).collect();
+            if active.tail != dabs {
+                active.tail = dabs;
+                active.tail_changed = true;
+            }
         }
     }
 
@@ -267,10 +307,12 @@ impl StrokePass {
             .queued
             .iter()
             .chain(&active.tail)
+            .filter(|dab| dab.kind == DabKind::Paint)
             .flat_map(|dab| touched_tiles(dab, size))
             .filter(|coord| !active.tiles.contains_key(coord) && active.can_paint(*coord))
             .collect::<HashSet<_>>()
             .len()
+            .min(active.most.saturating_sub(active.tiles.len()))
     }
 
     pub fn flush(
@@ -287,14 +329,19 @@ impl StrokePass {
         if active.queued.is_empty() && !active.tail_changed {
             return;
         }
+        if active.rich.is_some() {
+            self.flush_rich(gpu, size, masks, pool, tiles);
+            return;
+        }
         let mut instances = Vec::new();
         if active.sheet.is_some() {
             // Not a second time.
             let dabs = active.queued.iter_mut().chain(&mut active.tail);
             dabs.for_each(|dab| dab.grain = 0.0);
         }
-        let dabs = bin(&active.queued, size, &mut instances);
-        let tail = bin(&active.tail, size, &mut instances);
+        let touched = |dab: &Dab| touched_tiles(dab, size);
+        let dabs = bin(&active.queued, touched, &mut instances, DabInstance::new);
+        let tail = bin(&active.tail, touched, &mut instances, DabInstance::new);
         active.queued.clear();
         active.tail_changed = false;
 
@@ -305,8 +352,10 @@ impl StrokePass {
 
         let needed = std::mem::size_of_val(instances.as_slice()) as u64;
         if self.instances.size() < needed {
-            self.instances =
-                instance_buffer(&gpu.device, instances.len().next_power_of_two() as u64);
+            self.instances = instance_buffer::<DabInstance>(
+                &gpu.device,
+                instances.len().next_power_of_two() as u64,
+            );
         }
         gpu.queue
             .write_buffer(&self.instances, 0, bytemuck::cast_slice(&instances));
@@ -317,38 +366,11 @@ impl StrokePass {
                 layer: active.layer,
                 coord,
             };
-            if !active.tiles.contains_key(&coord) {
-                let selection = match &active.selection {
-                    None => masks.full.clone(),
-                    Some(selection) => match masks.view(gpu, selection, coord) {
-                        Some(view) => view,
-                        None => continue,
-                    },
-                };
-                let base = tiles.get(id);
-                if active.existing_only && base.is_none() {
-                    continue;
-                }
-                let Ok(live) = pool.alloc(&gpu.device) else {
-                    log::error!("out of tile memory, part of the stroke is missing");
-                    continue;
-                };
-                tiles.set(id, Some(live));
-                active.tiles.insert(
-                    coord,
-                    StrokeTile {
-                        base,
-                        live,
-                        live_view: pool.level_view(live, 0),
-                        base_view: base.map(|slot| pool.level_view(slot, 0)),
-                        mask: take_mask(&mut self.spare_masks, &gpu.device),
-                        mask_cleared: false,
-                        tail_mask: None,
-                        selection,
-                        composite: None,
-                        marked: false,
-                    },
-                );
+            let spare = &mut self.spare_masks;
+            if !active.open(gpu, coord, masks, pool, tiles, || {
+                take_mask(spare, &gpu.device)
+            }) {
+                continue;
             }
             let tile = active.tiles.get_mut(&coord).unwrap();
             let mut stamp = |view: &TextureView, clear: bool, range: Range<u32>| {
@@ -385,16 +407,7 @@ impl StrokePass {
             }
 
             let bind_group = tile.composite.get_or_insert_with(|| {
-                let sheet = active.sheet.as_ref().map(|(sheet, paper)| {
-                    let scale = sheet.scale.max(1.0);
-                    let uniform = SheetUniform {
-                        // Small numbers, for the sake of precision.
-                        from: coord.origin().map(|v| v as f32 % scale),
-                        scale,
-                        strength: sheet.strength,
-                    };
-                    (sheet_buffer(gpu, uniform), paper.clone())
-                });
+                let sheet = sheet_on(gpu, active.sheet.as_ref(), coord);
                 self.inputs.group(
                     &gpu.device,
                     sheet.as_ref(),
@@ -424,8 +437,7 @@ impl StrokePass {
         &self,
         gpu: &GpuContext,
         paint: &Paint,
-        lock_alpha: bool,
-        layer: LayerId,
+        target: Target,
         region: &Arc<Selection>,
         masks: &mut Masks,
         pool: &mut TilePool,
@@ -433,16 +445,20 @@ impl StrokePass {
         history: &mut History,
     ) -> Result<Vec<(TileId, Option<TileSlot>)>, PoolFull> {
         debug_assert!(self.active.is_none());
-        self.set_paint(gpu, paint, lock_alpha);
+        self.set_paint(gpu, paint, target);
+        let (erase, lock_alpha) = (target.erases(paint), target.lock_alpha);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut painted = Vec::new();
         for (coord, coverage) in region.tiles() {
-            let id = TileId { layer, coord };
+            let id = TileId {
+                layer: target.id,
+                coord,
+            };
             let base = tiles.get(id);
-            if base.is_none() && (paint.erase || lock_alpha) {
+            if base.is_none() && (erase || lock_alpha) {
                 continue;
             }
-            if paint.erase && paint.opacity >= 1.0 && !lock_alpha && *coverage == Coverage::Full {
+            if erase && paint.opacity >= 1.0 && !lock_alpha && *coverage == Coverage::Full {
                 painted.push((id, None));
                 continue;
             }
@@ -492,13 +508,17 @@ impl StrokePass {
             return Vec::new();
         };
         let mut replaced = Vec::new();
+        let is_wet = active.rich.as_ref().is_some_and(Rich::is_wet);
         for (coord, tile) in active.tiles {
             let id = TileId {
                 layer: active.layer,
                 coord,
             };
-            self.spare_masks.push(tile.mask);
-            self.spare_masks.extend(tile.tail_mask);
+            let both = std::iter::once(tile.mask).chain(tile.tail_mask);
+            match &mut self.rich {
+                Some(rich) if is_wet => rich.keep_spare(both),
+                _ => self.spare_masks.extend(both),
+            }
             if keep && tile.marked {
                 replaced.push((id, tile.base));
                 continue;
@@ -506,15 +526,108 @@ impl StrokePass {
             tiles.set(id, tile.base);
             pool.release(tile.live);
         }
+        if let Some(rich) = active.rich {
+            self.spare_masks.extend(rich.into_masks());
+            self.spare_masks.truncate(MAX_SPARE_MASKS);
+        }
         replaced
     }
 }
 
 impl Active {
+    /// `None` for dabs that do nothing here, like those that pick up paint on a mask.
+    fn usable(&self, dab: &Dab) -> Option<Dab> {
+        let rich = self.rich.as_ref();
+        let is_wet = rich.is_some_and(Rich::is_wet);
+        let used = match dab.kind {
+            DabKind::Paint => true,
+            DabKind::Second => rich.is_some_and(Rich::has_second),
+            DabKind::Pickup => is_wet,
+        };
+        let mut dab = *dab;
+        if !is_wet && dab.dry > 0.0 {
+            dab.flow *= 1.0 - dab.dry;
+        }
+        used.then_some(dab)
+    }
+
+    /// Have a tile ready to be painted on. Returns false if that is not possible.
+    fn open(
+        &mut self,
+        gpu: &GpuContext,
+        coord: TileCoord,
+        masks: &mut Masks,
+        pool: &mut TilePool,
+        tiles: &mut LayerTiles,
+        mask: impl FnOnce() -> TextureView,
+    ) -> bool {
+        if self.tiles.contains_key(&coord) {
+            return true;
+        }
+        let selection = match &self.selection {
+            None => masks.full.clone(),
+            Some(selection) => match masks.view(gpu, selection, coord) {
+                Some(view) => view,
+                None => return false,
+            },
+        };
+        let id = TileId {
+            layer: self.layer,
+            coord,
+        };
+        let base = tiles.get(id);
+        if self.existing_only && base.is_none() {
+            return false;
+        }
+        if self.tiles.len() >= self.most {
+            pool.ran_out = true;
+            return false;
+        }
+        let Ok(live) = pool.alloc(&gpu.device) else {
+            log::error!("out of tile memory, part of the stroke is missing");
+            return false;
+        };
+        tiles.set(id, Some(live));
+        self.tiles.insert(
+            coord,
+            StrokeTile {
+                base,
+                live,
+                live_view: pool.level_view(live, 0),
+                base_view: base.map(|slot| pool.level_view(slot, 0)),
+                mask: mask(),
+                mask_cleared: false,
+                tail_mask: None,
+                selection,
+                composite: None,
+                marked: false,
+                has_second: false,
+            },
+        );
+        true
+    }
+
     fn can_paint(&self, coord: TileCoord) -> bool {
         let selection = self.selection.as_ref();
         selection.is_none_or(|s| s.coverage(coord).is_some())
     }
+}
+
+/// The paper over one tile.
+fn sheet_on(
+    gpu: &GpuContext,
+    sheet: Option<&(Sheet, TextureView)>,
+    coord: TileCoord,
+) -> Option<(Buffer, TextureView)> {
+    let (sheet, paper) = sheet?;
+    let scale = sheet.scale.max(1.0);
+    let uniform = SheetUniform {
+        // Small numbers, for the sake of precision.
+        from: coord.origin().map(|v| v as f32 % scale),
+        scale,
+        strength: sheet.strength,
+    };
+    Some((sheet_buffer(gpu, uniform), paper.clone()))
 }
 
 fn sheet_buffer(gpu: &GpuContext, sheet: SheetUniform) -> Buffer {
@@ -557,17 +670,17 @@ pub fn touched_tiles(dab: &Dab, size: CanvasSize) -> impl Iterator<Item = TileCo
     range(dab.pos.y, rows).flat_map(move |y| xs.clone().map(move |x| TileCoord { x, y }))
 }
 
-/// Sort dabs by tile, in drawing order, and append them to `out` in tile-local coordinates.
-fn bin(
-    dabs: &[Dab],
-    size: CanvasSize,
-    out: &mut Vec<DabInstance>,
+/// Sort dabs by tile, in drawing order, and append what `make` makes of them to `out`.
+fn bin<D, I, T: Iterator<Item = TileCoord>>(
+    dabs: &[D],
+    touched: impl Fn(&D) -> T,
+    out: &mut Vec<I>,
+    make: impl Fn(&D, TileCoord) -> I,
 ) -> HashMap<TileCoord, Range<u32>> {
-    let mut per_tile: HashMap<TileCoord, Vec<DabInstance>> = HashMap::new();
+    let mut per_tile: HashMap<TileCoord, Vec<I>> = HashMap::new();
     for dab in dabs {
-        for coord in touched_tiles(dab, size) {
-            let instance = DabInstance::new(dab, coord);
-            per_tile.entry(coord).or_default().push(instance);
+        for coord in touched(dab) {
+            per_tile.entry(coord).or_default().push(make(dab, coord));
         }
     }
     per_tile
@@ -609,11 +722,19 @@ pub fn begin_pass<'a>(
 }
 
 fn take_mask(spare: &mut Vec<TextureView>, device: &Device) -> TextureView {
+    take_mask_of(spare, device, MASK_FORMAT)
+}
+
+fn take_mask_of(
+    spare: &mut Vec<TextureView>,
+    device: &Device,
+    format: TextureFormat,
+) -> TextureView {
     spare.pop().unwrap_or_else(|| {
         texture(
             device,
             TILE_SIZE,
-            MASK_FORMAT,
+            format,
             TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
         )
         .create_view(&Default::default())
@@ -642,10 +763,10 @@ fn texture(device: &Device, size: u32, format: TextureFormat, usage: TextureUsag
     })
 }
 
-fn instance_buffer(device: &Device, count: u64) -> Buffer {
+fn instance_buffer<I>(device: &Device, count: u64) -> Buffer {
     device.create_buffer(&BufferDescriptor {
         label: Some("dabs"),
-        size: count * size_of::<DabInstance>() as u64,
+        size: count * size_of::<I>() as u64,
         usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -659,12 +780,26 @@ pub fn pipeline(
     topology: PrimitiveTopology,
     target: ColorTargetState,
 ) -> RenderPipeline {
+    let entries = ["vs", "fs"];
+    pipeline_with(device, layout, module, entries, buffers, topology, target)
+}
+
+/// The same with other names than usual for its two functions.
+fn pipeline_with(
+    device: &Device,
+    layout: Option<&PipelineLayout>,
+    module: &ShaderModule,
+    [vertex, fragment]: [&str; 2],
+    buffers: &[Option<VertexBufferLayout<'_>>],
+    topology: PrimitiveTopology,
+    target: ColorTargetState,
+) -> RenderPipeline {
     device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("stroke"),
         layout,
         vertex: VertexState {
             module,
-            entry_point: Some("vs"),
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
             buffers,
         },
@@ -676,7 +811,7 @@ pub fn pipeline(
         multisample: Default::default(),
         fragment: Some(FragmentState {
             module,
-            entry_point: Some("fs"),
+            entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[Some(target)],
         }),

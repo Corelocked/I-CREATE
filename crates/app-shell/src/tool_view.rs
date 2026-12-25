@@ -2,12 +2,21 @@
 //! the size.
 
 use crate::adjust_view::adjust_bar;
-use crate::icons::Icon;
-use crate::ui::{labelled_icon, look, percent, setting, surface, toggle_button, tray_slider};
-use crate::{Action, App, CropShape, LayerOp, SelectionOp, Symmetry, SymmetryKind, ToolMode};
+use crate::gradient_view::gradient_bar;
+use crate::guide_view::{guide_bar, guide_name, guide_settings, guides_tool, moving_guide};
+use crate::icons::{self, Icon};
+use crate::layer_view::mask_bar;
+use crate::ui::{
+    ACCENT, BUTTON, RAISED, TEXT, labelled_icon, look, percent, setting, surface, toggle_button,
+    tray_slider,
+};
+use crate::{
+    Action, App, Copying, CropShape, Handles, LayerOp, Placement, SelectionOp, Symmetry,
+    SymmetryKind, ToolMode,
+};
 use brush_engine::WarpKind;
-use core_engine::Combine;
-use egui::{Align2, Rect, RichText, Ui, vec2};
+use core_engine::{Combine, Surface};
+use egui::{Align2, CornerRadius, Rect, RichText, Sense, Ui, pos2, vec2};
 use std::collections::HashMap;
 
 type Rects = HashMap<&'static str, Rect>;
@@ -18,19 +27,23 @@ const SELECT: [ToolMode; 4] = [
     ToolMode::Wand,
     ToolMode::Move,
 ];
-const PAINT: [ToolMode; 9] = [
+const PAINT: [ToolMode; 11] = [
     ToolMode::Smudge,
     ToolMode::Blur,
     ToolMode::Liquify,
     ToolMode::Adjust,
     ToolMode::Fill,
     ToolMode::LassoFill,
+    ToolMode::Gradient,
     ToolMode::Line,
     ToolMode::Rectangle,
     ToolMode::Ellipse,
+    ToolMode::Text,
 ];
 const COLUMNS: usize = 5;
 const GAP: f32 = 8.0;
+/// For all that can be done while moving, large enough for fingers.
+const LEAST_ONE_ROW: f32 = 530.0;
 
 /// Picture, name, and what it is called in tests.
 fn face(tool: ToolMode) -> (Icon, &'static str, &'static str) {
@@ -47,11 +60,13 @@ fn face(tool: ToolMode) -> (Icon, &'static str, &'static str) {
         ToolMode::Box => (Icon::Box, "Box", "tool box"),
         ToolMode::Wand => (Icon::Wand, "By colour", "tool wand"),
         ToolMode::Fill => (Icon::Fill, "Fill", "tool fill"),
+        ToolMode::Gradient => (Icon::Gradient, "Gradient", "tool gradient"),
         ToolMode::Move => (Icon::Move, "Move", "tool move"),
         ToolMode::Line => (Icon::Line, "Line", "tool line"),
         ToolMode::Rectangle => (Icon::Rectangle, "Rectangle", "tool rectangle"),
         ToolMode::Ellipse => (Icon::Ellipse, "Ellipse", "tool ellipse"),
         ToolMode::Crop => (Icon::Crop, "Crop", "tool crop"),
+        ToolMode::Text => (Icon::Text, "Text", "tool text"),
     }
 }
 
@@ -89,10 +104,94 @@ pub(crate) fn tools(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) -
             });
         }
     }
+    let state = symmetry_name(app.symmetry.kind);
+    let on = app.symmetry.is_on();
+    if section(ui, "symmetry section", "Symmetry", state, on, width, rects) {
+        symmetry(ui, app, width, rects);
+    }
+    let on = app.guides.is_on();
+    if section(
+        ui,
+        "guides section",
+        "Guides",
+        guide_name(app),
+        on,
+        width,
+        rects,
+    ) {
+        chosen |= guide_settings(ui, app, width, rects);
+    }
+    let on = app.view.mirrored;
+    let state = if on { "Mirrored view" } else { "" };
+    if section(
+        ui,
+        "canvas section",
+        "Whole canvas",
+        state,
+        on,
+        width,
+        rects,
+    ) {
+        chosen |= whole_canvas(ui, app, width, rects);
+    }
+    chosen
+}
+
+/// The heading of a part of the panel that can be folded, with what is chosen there. Returns
+/// whether to show the rest. Until the user decides, that depends on whether anything is `on`.
+fn section(
+    ui: &mut Ui,
+    name: &'static str,
+    title: &str,
+    state: &str,
+    on: bool,
+    width: f32,
+    rects: &mut Rects,
+) -> bool {
     ui.separator();
-    symmetry(ui, app, width, rects);
-    ui.separator();
-    ui.label(RichText::new("Whole canvas").strong());
+    // Remembered for as long as the app runs.
+    let id = egui::Id::unique(("tools panel", name));
+    let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(on);
+    let height = look(ui).touch.max(BUTTON);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    rects.insert(name, rect);
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+        if open {
+            // What is in it may be further down than there is room for.
+            response.scroll_to_me(Some(egui::Align::TOP));
+        }
+    }
+    if response.hovered() {
+        let corners = CornerRadius::same(10);
+        ui.painter().rect_filled(rect, corners, RAISED);
+    }
+    let mut text = egui::text::LayoutJob::default();
+    let strong = ui.visuals().strong_text_color();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let state_color = if on { ACCENT } else { TEXT };
+    let title = if state.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title}:  ")
+    };
+    for (text_part, color) in [(title.as_str(), strong), (state, state_color)] {
+        let format = egui::TextFormat::simple(font.clone(), color);
+        text.append(text_part, 0.0, format);
+    }
+    let text = ui.painter().layout_job(text);
+    let at = pos2(rect.left() + 4.0, rect.center().y - text.size().y * 0.5);
+    ui.painter().galley(at, text, TEXT);
+    let arrow = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(18.0, 18.0));
+    let icon = if open { Icon::Up } else { Icon::Down };
+    icons::paint(ui.painter(), arrow, icon, TEXT);
+    open
+}
+
+/// Returns whether the panel is in the way now.
+fn whole_canvas(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) -> bool {
+    let mut chosen = false;
     let height = look(ui).touch.max(36.0);
     let half = vec2(((width - GAP) * 0.5).floor(), height);
     ui.horizontal(|ui| {
@@ -144,18 +243,23 @@ pub(crate) fn tools(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) -
     chosen
 }
 
+const SYMMETRIES: [(SymmetryKind, &str, &str); 5] = [
+    (SymmetryKind::Off, "symmetry off", "Off"),
+    (SymmetryKind::LeftRight, "symmetry left", "Left-right"),
+    (SymmetryKind::UpDown, "symmetry up", "Up-down"),
+    (SymmetryKind::Four, "symmetry four", "Four"),
+    (SymmetryKind::Around, "symmetry around", "Around"),
+];
+
+fn symmetry_name(kind: SymmetryKind) -> &'static str {
+    let found = SYMMETRIES.iter().find(|(k, ..)| *k == kind);
+    found.map_or("Off", |(.., name)| name)
+}
+
 fn symmetry(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) {
     let height = look(ui).touch.max(32.0);
-    ui.label(RichText::new("Symmetry").strong());
     let third = ((width - GAP * 2.0) / 3.0).floor();
-    let kinds = [
-        (SymmetryKind::Off, "symmetry off", "Off"),
-        (SymmetryKind::LeftRight, "symmetry left", "Left-right"),
-        (SymmetryKind::UpDown, "symmetry up", "Up-down"),
-        (SymmetryKind::Four, "symmetry four", "Four"),
-        (SymmetryKind::Around, "symmetry around", "Around"),
-    ];
-    for row in kinds.chunks(3) {
+    for row in SYMMETRIES.chunks(3) {
         ui.horizontal(|ui| {
             // The names just fit.
             ui.spacing_mut().button_padding.x = 4.0;
@@ -195,6 +299,7 @@ fn symmetry(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) {
             let response = toggle_button(ui, app.placing_center, text, half);
             rects.insert("symmetry centre", response.rect);
             if response.clicked() {
+                app.leave_guide(true);
                 app.placing_center = !app.placing_center;
             }
             let response = ui.add(egui::Button::new("To the middle").min_size(half));
@@ -207,11 +312,31 @@ fn symmetry(ui: &mut Ui, app: &mut App, width: f32, rects: &mut Rects) {
     }
 }
 
+/// Not while something else has to be decided first.
+fn shows_mask_bar(app: &App) -> bool {
+    // Texts get a layer of their own.
+    let elsewhere = matches!(
+        app.mode(),
+        ToolMode::Move | ToolMode::Adjust | ToolMode::Text
+    );
+    let busy = elsewhere || app.gradient().is_some();
+    app.surface == Surface::Mask && !busy && app.crop().is_none()
+}
+
+/// The tool for texts waits for a place to write.
+fn writes_soon(app: &App) -> bool {
+    app.mode() == ToolMode::Text && app.texting().is_none()
+}
+
 /// Whether there is anything to show in the bar.
 pub(crate) fn has_tool_bar(app: &App) -> bool {
     let mode = app.mode();
     app.has_selection
+        || app.is_moving_guide()
+        || guides_tool(app)
         || app.crop().is_some()
+        || shows_mask_bar(app)
+        || writes_soon(app)
         || mode.selects()
         || mode.smears().is_some()
         || matches!(
@@ -220,6 +345,7 @@ pub(crate) fn has_tool_bar(app: &App) -> bool {
                 | ToolMode::Adjust
                 | ToolMode::Fill
                 | ToolMode::LassoFill
+                | ToolMode::Gradient
                 | ToolMode::Liquify
         )
 }
@@ -245,9 +371,11 @@ pub(crate) fn tool_bar(
         mode,
         app.has_selection,
         app.crop().is_some(),
+        shows_mask_bar(app),
+        (app.is_moving_guide(), app.guides.kind, app.guides.vanishing),
         width.to_bits(),
     );
-    egui::Area::new(egui::Id::unique(("tool bar", kind)))
+    let shown = egui::Area::new(egui::Id::unique(("tool bar", kind)))
         .anchor(Align2::CENTER_BOTTOM, vec2(center, -12.0))
         .order(egui::Order::Middle)
         .fade_in(false)
@@ -255,12 +383,16 @@ pub(crate) fn tool_bar(
             surface(ui).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
                 let room = width - 40.0;
+                if app.is_moving_guide() {
+                    moving_guide(ui, app, rects);
+                    return;
+                }
                 if app.crop().is_some() {
                     cropping(ui, app, room, rects);
                     return;
                 }
                 if mode == ToolMode::Move {
-                    ui.horizontal(|ui| moving(ui, app, room, rects));
+                    moving(ui, app, room, rects);
                     return;
                 }
                 if mode == ToolMode::Adjust {
@@ -268,6 +400,9 @@ pub(crate) fn tool_bar(
                     return;
                 }
                 ui.vertical_centered(|ui| {
+                    if shows_mask_bar(app) {
+                        ui.horizontal(|ui| mask_bar(ui, app, rects));
+                    }
                     if mode.selects() {
                         ui.horizontal(|ui| combining(ui, app, mode, rects));
                     } else if mode.smears().is_some() {
@@ -280,17 +415,43 @@ pub(crate) fn tool_bar(
                         choose = response.clicked();
                     } else if mode == ToolMode::Liquify {
                         liquify(ui, app, room, rects);
+                    } else if mode == ToolMode::Gradient {
+                        ui.vertical(|ui| gradient_bar(ui, app, room, rects));
                     } else if mode == ToolMode::LassoFill {
                         ui.horizontal(|ui| lasso_fills(ui, app, rects));
+                    } else if writes_soon(app) {
+                        let text = "Tap the canvas to write there, or a text to change it";
+                        let hint = ui.horizontal(|ui| {
+                            ui.set_min_height(look(ui).touch);
+                            ui.label(text);
+                        });
+                        rects.insert("text hint", hint.response.rect);
                     } else if mode == ToolMode::Fill {
                         ui.horizontal(|ui| tolerance(ui, app, rects));
                     }
+                    // Side by side, if they fit.
+                    let guides = guides_tool(app);
+                    let beside = guides && app.has_selection && room >= 620.0;
                     if app.has_selection {
-                        ui.horizontal(|ui| selected(ui, app, mode, room, rects));
+                        ui.horizontal(|ui| {
+                            selected(ui, app, mode, room, rects);
+                            if beside {
+                                ui.separator();
+                                guide_bar(ui, app, rects);
+                            }
+                        });
+                    }
+                    if guides && !beside {
+                        ui.horizontal(|ui| guide_bar(ui, app, rects));
+                    }
+                    if app.has_selection && mode.selects() {
+                        ui.horizontal(|ui| clipboard(ui, app, rects));
                     }
                 });
             });
         });
+    // So that messages stay above it, however high it is.
+    rects.insert("tool bar", shown.response.rect);
     choose
 }
 
@@ -338,20 +499,67 @@ fn lasso_fills(ui: &mut Ui, app: &mut App, rects: &mut Rects) {
     }
 }
 
-fn cell(room: f32, count: f32) -> egui::Vec2 {
+pub(crate) fn cell(room: f32, count: f32) -> egui::Vec2 {
     vec2(((room - 4.0 * count) / count).clamp(36.0, 62.0), 56.0)
 }
 
 fn moving(ui: &mut Ui, app: &mut App, room: f32, rects: &mut Rects) {
-    let size = cell(room, 5.0);
-    let mut button = |ui: &mut Ui, name, icon, word, on| {
-        let response = labelled_icon(ui, icon, word, size, on, true);
+    const HANDLES: [(Handles, &str, Icon, &str); 3] = [
+        (Handles::Move, "handles move", Icon::Move, "Move"),
+        (
+            Handles::Distort,
+            "handles distort",
+            Icon::Distort,
+            "Distort",
+        ),
+        (Handles::Warp, "handles warp", Icon::Warp, "Warp"),
+    ];
+    let handles = app.moving().map(Placement::handles);
+    let mut chosen = None;
+    if room >= LEAST_ONE_ROW {
+        ui.horizontal(|ui| {
+            // As much as the line between the two groups takes.
+            let size = cell(room - 14.0, 9.0);
+            for (kind, name, icon, word) in HANDLES {
+                let response = labelled_icon(ui, icon, word, size, handles == Some(kind), true);
+                rects.insert(name, response.rect);
+                if response.clicked() {
+                    chosen = Some(kind);
+                }
+            }
+            ui.separator();
+            move_buttons(ui, app, size, rects);
+        });
+    } else {
+        let size = cell(room, 6.0);
+        let third = vec2(size.x * 2.0 + 4.0, look(ui).touch.max(32.0));
+        ui.horizontal(|ui| {
+            for (kind, name, _, word) in HANDLES {
+                let response = toggle_button(ui, handles == Some(kind), word, third);
+                rects.insert(name, response.rect);
+                if response.clicked() {
+                    chosen = Some(kind);
+                }
+            }
+        });
+        ui.horizontal(|ui| move_buttons(ui, app, size, rects));
+    }
+    if let (Some(kind), Some(moving)) = (chosen, app.moving_mut()) {
+        moving.set_handles(kind);
+    }
+}
+
+fn move_buttons(ui: &mut Ui, app: &mut App, size: egui::Vec2, rects: &mut Rects) {
+    let mut button = |ui: &mut Ui, name, icon, word, on, enabled| {
+        let response = labelled_icon(ui, icon, word, size, on, enabled);
         rects.insert(name, response.rect);
-        response.clicked()
+        response.clicked() && enabled
     };
-    let flip = button(ui, "flip", Icon::Flip, "Flip", false);
-    let over = button(ui, "flip over", Icon::UpsideDown, "Flip over", false);
-    let turn = button(ui, "turn", Icon::Turn, "Turn 90\u{b0}", false);
+    let changed = app.moving().is_some_and(Placement::is_changed);
+    let flip = button(ui, "flip", Icon::Flip, "Flip", false, true);
+    let over = button(ui, "flip over", Icon::UpsideDown, "Flip over", false, true);
+    let turn = button(ui, "turn", Icon::Turn, "Turn 90\u{b0}", false, true);
+    let reset = button(ui, "reset move", Icon::PutBack, "Reset", false, changed);
     if let Some(moving) = app.moving_mut() {
         if flip || over {
             moving.flip(over);
@@ -359,11 +567,14 @@ fn moving(ui: &mut Ui, app: &mut App, room: f32, rects: &mut Rects) {
         if turn {
             moving.turn();
         }
+        if reset {
+            moving.reset();
+        }
     }
-    if button(ui, "abandon", Icon::Close, "Cancel", false) {
+    if button(ui, "abandon", Icon::Close, "Cancel", false, true) {
         app.act(Action::Abandon);
     }
-    if button(ui, "confirm", Icon::Done, "Done", true) {
+    if button(ui, "confirm", Icon::Done, "Done", true, true) {
         app.act(Action::Confirm);
     }
 }
@@ -536,6 +747,25 @@ fn selected(ui: &mut Ui, app: &mut App, mode: ToolMode, room: f32, rects: &mut R
                 Some(op) => app.selection(op),
                 None => app.set_mode(ToolMode::Move),
             }
+        }
+    }
+}
+
+/// What is selected, for other apps. Beside the ones above, which make a layer of it.
+fn clipboard(ui: &mut Ui, app: &mut App, rects: &mut Rects) {
+    let height = look(ui).touch.max(32.0);
+    for (name, text, what) in [
+        (
+            "clipboard copy selected",
+            "Copy to clipboard",
+            Copying::Layer,
+        ),
+        ("clipboard cut selected", "Cut to clipboard", Copying::Cut),
+    ] {
+        let response = ui.add(egui::Button::new(text).min_size(vec2(160.0, height)));
+        rects.insert(name, response.rect);
+        if response.clicked() {
+            app.act(Action::Copy(what));
         }
     }
 }

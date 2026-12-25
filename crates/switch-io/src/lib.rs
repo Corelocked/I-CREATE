@@ -1,10 +1,12 @@
-//! Reads what other painting apps export, for people who switch from them.
+//! Reads what other painting apps export, for people who switch from them, and writes drawings
+//! that they can open.
 
 mod bplist;
 mod bytes;
 pub mod ibis;
 pub mod photoshop;
 pub mod procreate;
+pub mod psd;
 pub mod qr;
 
 pub use qr::brightness;
@@ -32,7 +34,8 @@ pub struct Found {
 
 impl Found {
     fn add(&mut self, brush: Brush) -> Result<(), Error> {
-        for image in brush.tip.iter().chain(&brush.grain_image) {
+        let second = brush.second.iter().filter_map(|second| second.tip.as_ref());
+        for image in brush.tip.iter().chain(&brush.grain_image).chain(second) {
             self.picture_bytes += image.levels().iter().map(Vec::len).sum::<usize>();
         }
         if self.picture_bytes > MAX_PICTURE_BYTES || self.brushes.len() == MAX_BRUSHES {

@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::picture::{read_tip, write_tip};
-use brush_engine::{Brush, Follow, TipImage};
+use brush_engine::{Brush, DualMode, Follow, Second, TipImage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
@@ -71,6 +71,114 @@ struct FileBrush {
     stabilizer: f32,
     taper_start: f32,
     taper_end: f32,
+    // Older versions of the app do not know these and leave them out. They are only there if
+    // they are used, so that other brushes are saved as ever.
+    #[serde(skip_serializing_if = "is_zero")]
+    mixing: f32,
+    #[serde(skip_serializing_if = "is_zero")]
+    drying: f32,
+    #[serde(skip_serializing_if = "is_zero")]
+    wet_edges: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second: Option<FileSecond>,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// The brush inside of a brush.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct FileSecond {
+    mode: FileMode,
+    /// Which of the `tips`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tip: Option<usize>,
+    hardness: f32,
+    size: f32,
+    size_jitter: f32,
+    spacing: f32,
+    scatter: f32,
+    count: u32,
+    count_jitter: f32,
+    roundness: f32,
+    angle: f32,
+    angle_jitter: f32,
+    follow: FileFollow,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FileMode {
+    Darken,
+    Subtract,
+    Overlay,
+    Burn,
+    /// Also for those that later versions may have.
+    #[serde(other)]
+    Multiply,
+}
+
+const MODES: [(FileMode, DualMode); 5] = [
+    (FileMode::Multiply, DualMode::Multiply),
+    (FileMode::Darken, DualMode::Darken),
+    (FileMode::Subtract, DualMode::Subtract),
+    (FileMode::Overlay, DualMode::Overlay),
+    (FileMode::Burn, DualMode::Burn),
+];
+
+impl Default for FileSecond {
+    fn default() -> Self {
+        Self::new(&Second::default(), None)
+    }
+}
+
+impl FileSecond {
+    fn new(second: &Second, tip: Option<usize>) -> Self {
+        let mode = MODES.iter().find(|(_, mode)| *mode == second.mode);
+        Self {
+            mode: mode.map_or(FileMode::Multiply, |(mode, _)| *mode),
+            tip,
+            hardness: second.hardness,
+            size: second.size,
+            size_jitter: second.size_jitter,
+            spacing: second.spacing,
+            scatter: second.scatter,
+            count: second.count,
+            count_jitter: second.count_jitter,
+            roundness: second.roundness,
+            angle: second.angle,
+            angle_jitter: second.angle_jitter,
+            follow: second.follow.into(),
+            flip_x: second.flip_x,
+            flip_y: second.flip_y,
+        }
+    }
+
+    fn into_second(self, tip: Option<Arc<TipImage>>) -> Second {
+        let known = |mode: &FileMode| *mode as usize == self.mode as usize;
+        let mode = MODES.iter().find(|(mode, _)| known(mode));
+        Second {
+            mode: mode.map_or(DualMode::Multiply, |(_, mode)| *mode),
+            tip,
+            hardness: self.hardness,
+            size: self.size,
+            size_jitter: self.size_jitter,
+            spacing: self.spacing,
+            scatter: self.scatter,
+            count: self.count,
+            count_jitter: self.count_jitter,
+            roundness: self.roundness,
+            angle: self.angle,
+            angle_jitter: self.angle_jitter,
+            follow: self.follow.into(),
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,14 +189,39 @@ enum FileFollow {
     Stroke,
 }
 
+impl From<Follow> for FileFollow {
+    fn from(follow: Follow) -> Self {
+        match follow {
+            Follow::Nothing => Self::Nothing,
+            Follow::Pen => Self::Pen,
+            Follow::Stroke => Self::Stroke,
+        }
+    }
+}
+
+impl From<FileFollow> for Follow {
+    fn from(follow: FileFollow) -> Self {
+        match follow {
+            FileFollow::Nothing => Self::Nothing,
+            FileFollow::Pen => Self::Pen,
+            FileFollow::Stroke => Self::Stroke,
+        }
+    }
+}
+
 impl Default for FileBrush {
     fn default() -> Self {
-        Self::new(&Brush::default(), None, None)
+        Self::new(&Brush::default(), None, None, None)
     }
 }
 
 impl FileBrush {
-    fn new(brush: &Brush, tip: Option<usize>, paper: Option<usize>) -> Self {
+    fn new(
+        brush: &Brush,
+        tip: Option<usize>,
+        paper: Option<usize>,
+        second_tip: Option<usize>,
+    ) -> Self {
         Self {
             name: brush.name.clone(),
             tip,
@@ -108,11 +241,7 @@ impl FileBrush {
             tilt_widening: brush.tilt_widening,
             roundness: brush.roundness,
             angle: brush.angle,
-            follow: match brush.follow {
-                Follow::Nothing => FileFollow::Nothing,
-                Follow::Pen => FileFollow::Pen,
-                Follow::Stroke => FileFollow::Stroke,
-            },
+            follow: brush.follow.into(),
             angle_jitter: brush.angle_jitter,
             size_jitter: brush.size_jitter,
             flow_jitter: brush.flow_jitter,
@@ -128,10 +257,19 @@ impl FileBrush {
             stabilizer: brush.stabilizer,
             taper_start: brush.taper_start,
             taper_end: brush.taper_end,
+            mixing: brush.mixing,
+            drying: brush.drying,
+            wet_edges: brush.wet_edges,
+            second: (brush.second.as_ref()).map(|second| FileSecond::new(second, second_tip)),
         }
     }
 
-    fn into_brush(self, tip: Option<Arc<TipImage>>, paper: Option<Arc<TipImage>>) -> Brush {
+    fn into_brush(
+        self,
+        tip: Option<Arc<TipImage>>,
+        paper: Option<Arc<TipImage>>,
+        second_tip: Option<Arc<TipImage>>,
+    ) -> Brush {
         let brush = Brush {
             name: self.name.chars().take(MAX_NAME_CHARS).collect(),
             tip,
@@ -151,11 +289,7 @@ impl FileBrush {
             tilt_widening: self.tilt_widening,
             roundness: self.roundness,
             angle: self.angle,
-            follow: match self.follow {
-                FileFollow::Nothing => Follow::Nothing,
-                FileFollow::Pen => Follow::Pen,
-                FileFollow::Stroke => Follow::Stroke,
-            },
+            follow: self.follow.into(),
             angle_jitter: self.angle_jitter,
             size_jitter: self.size_jitter,
             flow_jitter: self.flow_jitter,
@@ -171,6 +305,10 @@ impl FileBrush {
             stabilizer: self.stabilizer,
             taper_start: self.taper_start,
             taper_end: self.taper_end,
+            mixing: self.mixing,
+            drying: self.drying,
+            wet_edges: self.wet_edges,
+            second: self.second.map(|second| second.into_second(second_tip)),
         };
         brush.in_range()
     }
@@ -192,7 +330,8 @@ pub fn write_brushes<'a>(brushes: impl IntoIterator<Item = &'a Brush>) -> Result
             }))
         };
         let (tip, paper) = (number(&brush.tip), number(&brush.grain_image));
-        file_brushes.push(FileBrush::new(brush, tip, paper));
+        let second = brush.second.as_ref().and_then(|second| number(&second.tip));
+        file_brushes.push(FileBrush::new(brush, tip, paper, second));
     }
     if file_brushes.len() > MAX_BRUSHES || tips.len() > MAX_TIPS {
         return Err(Error::TooLarge);
@@ -260,7 +399,8 @@ pub fn read_brushes(bytes: &[u8]) -> Result<Vec<Brush>, Error> {
     };
     for brush in contents.brushes {
         let (tip, paper) = (image(brush.tip)?, image(brush.paper)?);
-        brushes.push(brush.into_brush(tip, paper));
+        let second = image(brush.second.as_ref().and_then(|second| second.tip))?;
+        brushes.push(brush.into_brush(tip, paper, second));
     }
     Ok(brushes)
 }
@@ -285,7 +425,7 @@ mod tests {
     #[test]
     fn brushes_survive_and_share_their_tips() {
         let mut brushes = Brush::presets();
-        let mut copy = brushes.last().unwrap().clone();
+        let mut copy = brushes[5].clone();
         copy.missing_tip = Some("elsewhere".into());
         copy.name = "Blätter 🍃".into();
         copy.tip = Some(Arc::new(TipImage::clone(copy.tip.as_ref().unwrap())));
@@ -299,7 +439,54 @@ mod tests {
         let read = read_brushes(&bytes).unwrap();
         assert_eq!(read, brushes);
         let tip = |i: usize| read[i].tip.as_ref().unwrap();
-        assert!(Arc::ptr_eq(tip(5), tip(6)));
+        assert!(Arc::ptr_eq(tip(5), tip(brushes.len() - 1)));
+    }
+
+    #[test]
+    fn what_is_new_is_only_in_brushes_that_use_it() {
+        let settings = |brush: &Brush| {
+            let file = write_brushes([brush]).unwrap();
+            let mut zip = ZipArchive::new(Cursor::new(file)).unwrap();
+            let mut json = String::new();
+            let mut entry = zip.by_name("brushes.json").unwrap();
+            entry.read_to_string(&mut json).unwrap();
+            json
+        };
+        let mut brush = Brush::default();
+        let plain = settings(&brush);
+        for key in ["mixing", "drying", "wet_edges", "second"] {
+            assert!(!plain.contains(key), "{key}");
+        }
+        for mode in DualMode::ALL {
+            brush.second = Some(Second {
+                mode,
+                tip: Brush::presets()[5].tip.clone(),
+                follow: Follow::Stroke,
+                flip_x: true,
+                ..Second::default()
+            });
+            let json = settings(&brush);
+            // Still the same version, as others can use the brush without it.
+            assert!(json.contains("\"version\": 1"));
+            let read = read_brushes(&write_brushes([&brush]).unwrap()).unwrap();
+            assert_eq!(read[0], brush);
+        }
+    }
+
+    #[test]
+    fn damaged_second_brushes_are_brought_into_range() {
+        let json = r#"{"version":1,"brushes":[{"mixing":7,"drying":-1,"wet_edges":2,
+            "second":{"mode":"from later","size":1e30,"spacing":0,"count":99}}]}"#;
+        let brush = read_settings(json).unwrap().remove(0);
+        assert_eq!(
+            (brush.mixing, brush.drying, brush.wet_edges),
+            (1.0, 0.0, 1.0)
+        );
+        let second = brush.second.unwrap();
+        assert_eq!((second.mode, second.size), (DualMode::Multiply, 5.0));
+        assert_eq!((second.spacing, second.count), (0.01, Brush::MAX_COUNT));
+        let no_tip = r#"{"version":1,"brushes":[{"second":{"tip":3}}]}"#;
+        assert!(matches!(read_settings(no_tip), Err(Error::Invalid(_))));
     }
 
     #[test]

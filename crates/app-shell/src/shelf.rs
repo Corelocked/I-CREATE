@@ -1,5 +1,9 @@
+mod groups;
+
+pub use groups::Group;
+
 use brush_engine::{Brush, Follow, TipImage};
-use brush_io::{BrushId, Library, Opened, Palette};
+use brush_io::{BrushId, Gradients, Groups, Library, Opened, Palette};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -32,11 +36,14 @@ impl OwnBrush {
 /// The user's brushes and palettes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shelf {
-    /// Never empty.
+    /// Never empty. In the order of the list: those in no folder first.
     brushes: Vec<(BrushId, Brush)>,
     chosen: usize,
     next: u64,
     pub palettes: Vec<Palette>,
+    groups: Groups,
+    /// The user's gradients, and how the tool for them was left.
+    pub gradients: Gradients,
     /// Any brush can erase and so on. These have settings of their own.
     own: [Brush; OwnBrush::ALL.len()],
 }
@@ -55,6 +62,8 @@ impl Shelf {
             chosen: 0,
             next,
             palettes,
+            groups: Groups::default(),
+            gradients: Gradients::default(),
             own: OwnBrush::ALL.map(OwnBrush::plain),
         };
         if shelf.brushes.is_empty() {
@@ -128,8 +137,17 @@ impl Shelf {
         let added = self.brushes.len() - before;
         if added > 0 {
             self.chosen = before;
+            self.arrange();
         }
         added
+    }
+
+    /// Those built-in brushes that are new in this version of the app come last. Nothing else
+    /// changes, and older ones that were removed stay away.
+    fn add_new_presets(&mut self, known: usize) {
+        let chosen = self.chosen;
+        self.add(Brush::presets().into_iter().skip(known).collect());
+        self.chosen = chosen;
     }
 
     fn new_id(&mut self) -> BrushId {
@@ -150,20 +168,23 @@ impl Shelf {
         let id = self.new_id();
         self.brushes.push((id, brush));
         self.chosen = self.brushes.len() - 1;
+        self.arrange();
     }
 
     pub fn duplicate(&mut self) {
         let mut copy = self.brush().clone();
         copy.name.push_str(" copy");
-        let id = self.new_id();
+        let (original, id) = (self.id(), self.new_id());
         self.chosen += 1;
         self.brushes.insert(self.chosen, (id, copy));
+        self.place_beside(original, id);
     }
 
     /// The last one stays.
     pub fn remove(&mut self) {
         if self.brushes.len() > 1 {
-            self.brushes.remove(self.chosen);
+            let (id, _) = self.brushes.remove(self.chosen);
+            self.groups.forget(id);
             self.choose(self.chosen);
         }
     }
@@ -215,6 +236,10 @@ enum Change {
     Remove(BrushId),
     Order(Vec<BrushId>),
     Palettes(Vec<Palette>),
+    Groups(Groups),
+    Gradients(Gradients),
+    /// So many of the built-in brushes are there or were removed.
+    Presets(usize),
     /// The brush of one of the tools.
     Own(usize, Brush),
 }
@@ -224,6 +249,11 @@ pub struct ShelfKeeper {
     /// What the thread was told last.
     known: Vec<(BrushId, Brush)>,
     known_palettes: Vec<Palette>,
+    known_groups: Groups,
+    known_gradients: Gradients,
+    known_presets: usize,
+    /// How many there are in this version.
+    presets: usize,
     known_own: [Brush; OwnBrush::ALL.len()],
     /// `None` once finished.
     changes: Option<Sender<Change>>,
@@ -239,14 +269,23 @@ impl ShelfKeeper {
             brushes,
             next,
             palettes,
+            groups,
+            gradients,
+            presets,
             tools,
             problems,
         } = Library::open(folder).map_err(|e| e.to_string())?;
         let known = brushes.unwrap_or_default();
         let mut shelf = Shelf::new(known.clone(), next, palettes.clone());
+        if !known.is_empty() {
+            shelf.add_new_presets(presets);
+        }
         for (own, brush) in shelf.own.iter_mut().zip(tools) {
             *own = brush.unwrap_or_else(|| own.clone());
         }
+        shelf.groups = groups.clone();
+        shelf.gradients = gradients.clone();
+        shelf.arrange();
         let (changes, incoming) = channel();
         let (failed, failures) = channel();
         let thread = std::thread::Builder::new()
@@ -256,6 +295,10 @@ impl ShelfKeeper {
         let keeper = Self {
             known,
             known_palettes: palettes,
+            known_groups: groups,
+            known_gradients: gradients,
+            known_presets: presets,
+            presets: Brush::presets().len(),
             known_own: shelf.own.clone(),
             changes: Some(changes),
             failures,
@@ -286,9 +329,23 @@ impl ShelfKeeper {
             }
             self.known.clone_from(&shelf.brushes);
         }
+        if self.known_presets < self.presets {
+            // After the brushes, which would be missing if this was cut short.
+            send(Change::Presets(self.presets));
+            self.known_presets = self.presets;
+        }
         if self.known_palettes != shelf.palettes {
             send(Change::Palettes(shelf.palettes.clone()));
             self.known_palettes.clone_from(&shelf.palettes);
+        }
+        // After the brushes: a folder never speaks of one that is not there yet.
+        if self.known_groups != shelf.groups {
+            send(Change::Groups(shelf.groups.clone()));
+            self.known_groups.clone_from(&shelf.groups);
+        }
+        if self.known_gradients != shelf.gradients {
+            send(Change::Gradients(shelf.gradients.clone()));
+            self.known_gradients.clone_from(&shelf.gradients);
         }
         for (tool, own) in shelf.own.iter().enumerate() {
             if self.known_own[tool] != *own {
@@ -333,7 +390,22 @@ fn write_changes(library: &Library, changes: &Receiver<Change>, failed: &Sender<
                 // It may never have been written.
                 Change::Remove(id) => library.remove(*id),
                 Change::Order(ids) => library.save_order(ids),
+                Change::Presets(count) => library.save_presets(*count),
                 Change::Palettes(palettes) => library.save_palettes(palettes),
+                Change::Groups(groups) => {
+                    let mut later = waiting[i + 1..].iter();
+                    if later.any(|c| matches!(c, Change::Groups(_))) {
+                        continue;
+                    }
+                    library.save_groups(groups)
+                }
+                Change::Gradients(gradients) => {
+                    let mut later = waiting[i + 1..].iter();
+                    if later.any(|c| matches!(c, Change::Gradients(_))) {
+                        continue;
+                    }
+                    library.save_gradients(gradients)
+                }
                 Change::Own(tool, brush) => {
                     let mut later = waiting[i + 1..].iter();
                     if later.any(|c| matches!(c, Change::Own(other, _) if other == tool)) {
@@ -413,6 +485,153 @@ mod tests {
         );
         assert!(again.next > again.brushes().iter().map(|(id, _)| id.0).max().unwrap());
         drop(keeper);
+    }
+
+    #[test]
+    fn folders_and_gradients_are_there_again_next_time() {
+        let name = format!("i-create-{}-shelf-folders", std::process::id());
+        let folder = Folder(std::env::temp_dir().join(name));
+        let (mut keeper, mut shelf, _) = ShelfKeeper::open(&folder.0).unwrap();
+        keeper.sync(&shelf);
+        let ids: Vec<_> = shelf.brushes().iter().map(|(id, _)| *id).collect();
+        let ink = shelf.add_folder("Ink");
+        shelf.move_to(&[ids[4], ids[0]], Some(ink));
+        shelf.set_favourite(ids[1], true);
+        shelf.fold(Group::Folder(ink), false);
+        shelf.used();
+        shelf.gradients.reversed = true;
+        keeper.sync(&shelf);
+        assert_eq!(keeper.failure(), None);
+        drop(keeper);
+        let (keeper, mut again, problems) = ShelfKeeper::open(&folder.0).unwrap();
+        assert_eq!(problems, [""; 0]);
+        assert_eq!(again.brushes(), shelf.brushes());
+        assert_eq!(again.groups(), shelf.groups());
+        assert_eq!(again.gradients, shelf.gradients);
+        // Deleting more than there is leaves neither traces nor nothing at all.
+        again.remove_all(&ids);
+        assert_eq!(again.brushes().len(), 1);
+        let left = again.id();
+        let folders = again.groups().folders.iter().flat_map(|f| &f.brushes);
+        assert!(
+            folders
+                .chain(&again.groups().favourites)
+                .all(|id| *id == left)
+        );
+        drop(keeper);
+
+        // An older version wrote another order.
+        let order = ids.iter().rev().map(|id| id.0.to_string());
+        let order = format!("[{}]", order.collect::<Vec<_>>().join(","));
+        std::fs::write(folder.0.join("order.json"), order).unwrap();
+        let (_keeper, again, _) = ShelfKeeper::open(&folder.0).unwrap();
+        assert_eq!(again.brushes().len(), ids.len());
+        let last: Vec<_> = again.brushes()[ids.len() - 2..]
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(last, again.groups().folders[ink].brushes);
+        assert_eq!(again.grouped().last().unwrap().1.len(), 2);
+    }
+
+    #[test]
+    fn new_presets_come_once_to_libraries_of_older_versions() {
+        let name = format!("i-create-{}-older-shelf", std::process::id());
+        let folder = Folder(std::env::temp_dir().join(name));
+        let library = Library::open(&folder.0).unwrap().library;
+        // Two of the first ones are left, in another order, and one is from the user.
+        let first = Brush::presets();
+        let mine = Brush {
+            name: "Mine".into(),
+            ..Brush::default()
+        };
+        let old = [(4, &first[3]), (9, &mine), (1, &first[0])];
+        for (id, brush) in old {
+            library.save(BrushId(id), brush).unwrap();
+        }
+        let ids = old.map(|(id, _)| BrushId(id));
+        library.save_order(&ids).unwrap();
+
+        let (mut keeper, mut shelf, _) = ShelfKeeper::open(&folder.0).unwrap();
+        let names = |shelf: &Shelf| -> Vec<String> {
+            let brushes = shelf.brushes().iter();
+            brushes.map(|(_, brush)| brush.name.clone()).collect()
+        };
+        let new = first.len() - Brush::FIRST_PRESETS;
+        assert_eq!(
+            names(&shelf)[..3],
+            ["Lettering", "Mine", "Ink"].map(String::from)
+        );
+        assert_eq!((shelf.brushes().len(), shelf.index()), (3 + new, 0));
+        assert!(shelf.brushes()[..3].iter().map(|(id, _)| *id).eq(ids));
+        assert_eq!(shelf.brushes()[3].0, BrushId(10));
+        shelf.choose(4);
+        let removed = shelf.brush().name.clone();
+        shelf.remove();
+        keeper.sync(&shelf);
+        drop(keeper);
+
+        let (_keeper, again, problems) = ShelfKeeper::open(&folder.0).unwrap();
+        assert_eq!(problems, [""; 0]);
+        assert_eq!(again.brushes(), shelf.brushes());
+        assert!(!names(&again).contains(&removed));
+    }
+
+    /// The first start writes one brush after the other, and the order last.
+    #[test]
+    fn a_first_start_that_was_cut_short_loses_no_presets() {
+        let name = format!("i-create-{}-cut-shelf", std::process::id());
+        let folder = Folder(std::env::temp_dir().join(name));
+        let library = Library::open(&folder.0).unwrap().library;
+        let all = Brush::presets();
+        for (id, brush) in (1..).zip(&all[..2]) {
+            library.save(BrushId(id), brush).unwrap();
+        }
+        let (mut keeper, shelf, _) = ShelfKeeper::open(&folder.0).unwrap();
+        let brushes = |shelf: &Shelf| -> Vec<Brush> {
+            let brushes = shelf.brushes().iter();
+            brushes.map(|(_, brush)| brush.clone()).collect()
+        };
+        assert!(brushes(&shelf) == all);
+        keeper.sync(&shelf);
+        drop(keeper);
+        let (_keeper, again, _) = ShelfKeeper::open(&folder.0).unwrap();
+        assert!(brushes(&again) == all);
+    }
+
+    /// Whatever of it was written, the next start adds the rest, once.
+    #[test]
+    fn new_presets_survive_every_crash_on_their_way() {
+        let new = Brush::presets().len() - Brush::FIRST_PRESETS;
+        for written in 0..=new {
+            let name = format!("i-create-{}-crash-shelf-{written}", std::process::id());
+            let folder = Folder(std::env::temp_dir().join(name));
+            let library = Library::open(&folder.0).unwrap().library;
+            let all = Brush::presets();
+            let ids: Vec<_> = (1..=6).map(BrushId).collect();
+            for (id, brush) in ids.iter().zip(&all) {
+                library.save(*id, brush).unwrap();
+            }
+            library.save_order(&ids).unwrap();
+            for (id, brush) in (7..).zip(&all[6..]).take(written) {
+                library.save(BrushId(id), brush).unwrap();
+            }
+            let (mut keeper, mut shelf, _) = ShelfKeeper::open(&folder.0).unwrap();
+            assert!(shelf.brushes().iter().map(|(_, b)| b).eq(&all), "{written}");
+            // At once in a folder, and among the favourites.
+            let id = shelf.brushes()[8].0;
+            let wet = shelf.add_folder("Wet");
+            shelf.move_to(&[id], Some(wet));
+            shelf.set_favourite(id, true);
+            keeper.sync(&shelf);
+            drop(keeper);
+            // The number of them is the last thing that is written.
+            std::fs::remove_file(folder.0.join("presets.json")).unwrap();
+            let (_keeper, again, problems) = ShelfKeeper::open(&folder.0).unwrap();
+            assert_eq!(problems, [""; 0]);
+            assert_eq!(again.brushes(), shelf.brushes(), "{written}");
+            assert_eq!(again.groups(), shelf.groups(), "{written}");
+        }
     }
 
     #[test]

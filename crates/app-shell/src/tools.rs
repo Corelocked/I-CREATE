@@ -1,8 +1,12 @@
 //! What the tools besides brush and eraser do, apart from the pixels.
 
+mod shaping;
+
+pub use shaping::Handles;
+
 use crate::OwnBrush;
 use brush_engine::{Brush, Dab, SmearKind, Stroke, StrokePoint};
-use core_engine::{CanvasSize, ViewTransform};
+use core_engine::{CanvasSize, Distortion, TextBlock, ViewTransform};
 use glam::{Affine2, Vec2, vec2};
 use gpu_renderer::Mark;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
@@ -40,6 +44,8 @@ pub enum ToolMode {
     Fill,
     /// Draw around something to fill it.
     LassoFill,
+    /// Fill with colours that change along a line.
+    Gradient,
     /// Move, scale and turn the paint of a layer, or what is selected of it.
     Move,
     Line,
@@ -47,6 +53,8 @@ pub enum ToolMode {
     Ellipse,
     /// Choose which part of the plane the canvas is.
     Crop,
+    /// Write something, or change what is written.
+    Text,
 }
 
 impl ToolMode {
@@ -114,6 +122,15 @@ pub struct Placement {
     angle: f32,
     /// Negative if mirrored.
     scale: Vec2,
+    /// What offset and scale were at first.
+    home: (Vec2, Vec2),
+    handles: Handles,
+    /// If it is distorted: how, where the box around it was from -1 to 1.
+    shape: Option<Distortion>,
+    /// Of the frame around all of that, in the same way: its middle, and how far it goes to
+    /// each side.
+    middle: Vec2,
+    reach: Vec2,
 }
 
 /// Where the frame around moving paint was grabbed.
@@ -123,6 +140,11 @@ pub(crate) enum Grip {
     /// A corner or the middle of a side, each coordinate being -1, 0 or 1.
     Handle(Vec2),
     Turn,
+    /// One of the four corners on its own, or together with the one after it.
+    Corner(usize),
+    Side(usize),
+    /// Of the grid over all of it.
+    Point(usize),
 }
 
 const HANDLES: [Vec2; 8] = [
@@ -144,6 +166,11 @@ impl Placement {
             offset: Vec2::ZERO,
             angle: 0.0,
             scale: Vec2::ONE,
+            home: (Vec2::ZERO, Vec2::ONE),
+            handles: Handles::Move,
+            shape: None,
+            middle: Vec2::ZERO,
+            reach: Vec2::ONE,
         }
     }
 
@@ -157,10 +184,34 @@ impl Placement {
             // Exactly on the pixels of the canvas.
             offset = offset.round();
         }
+        let scale = Vec2::splat(scale);
         Self {
             offset,
-            scale: Vec2::splat(scale),
+            scale,
+            home: (offset, scale),
             ..Self::new([Vec2::ZERO, size])
+        }
+    }
+
+    /// A picture of this size with its corner on this pixel of the canvas.
+    pub(crate) fn at(size: Vec2, corner: glam::IVec2) -> Self {
+        Self {
+            offset: corner.as_vec2(),
+            ..Self::new([Vec2::ZERO, size])
+        }
+    }
+
+    /// Of a text, from its own coordinates.
+    pub(crate) fn around(text: &TextBlock) -> Self {
+        let [lo, hi] = text.frame();
+        let middle = (lo + hi) * 0.5;
+        let offset = text.place().transform_point2(middle) - middle;
+        Self {
+            offset,
+            angle: text.angle,
+            scale: text.stretch,
+            home: (offset, text.stretch),
+            ..Self::new([lo, hi])
         }
     }
 
@@ -174,10 +225,11 @@ impl Placement {
 
     /// A position in the frame, whose corners are at -1 and 1, on the canvas.
     fn point(&self, at: Vec2) -> Vec2 {
+        let at = self.middle + at * self.reach;
         self.center() + Vec2::from_angle(self.angle).rotate(at * self.half() * self.scale)
     }
 
-    /// From where the paint was to where it is.
+    /// From where the paint was to where it is, as long as it is not distorted.
     pub fn change(&self) -> Affine2 {
         // Exactly nothing, or whole pixels, while it is only moved.
         if self.angle == 0.0 && self.scale == Vec2::ONE {
@@ -188,6 +240,7 @@ impl Placement {
     }
 
     pub fn flip(&mut self, vertical: bool) {
+        let middle = self.point(Vec2::ZERO);
         // Mirroring what is turned to the left turns it to the right.
         self.angle = -self.angle;
         if vertical {
@@ -195,27 +248,34 @@ impl Placement {
         } else {
             self.scale.x = -self.scale.x;
         }
+        self.offset += middle - self.point(Vec2::ZERO);
     }
 
     pub fn turn(&mut self) {
+        let middle = self.point(Vec2::ZERO);
         self.angle += FRAC_PI_2;
+        self.offset += middle - self.point(Vec2::ZERO);
     }
 
     fn turn_handle(&self, view: &ViewTransform, pixels_per_point: f32) -> Vec2 {
         let top = view.to_screen(self.point(vec2(0.0, -1.0)));
-        let way = (top - view.to_screen(self.center())).normalize_or(vec2(0.0, -1.0));
+        let way = (top - view.to_screen(self.point(Vec2::ZERO))).normalize_or(vec2(0.0, -1.0));
         view.to_canvas(top + way * TURN_DISTANCE * pixels_per_point)
     }
 
     /// `pos` is on the screen.
     pub(crate) fn grip(&self, view: &ViewTransform, pos: Vec2, pixels_per_point: f32) -> Grip {
+        if self.handles != Handles::Move {
+            return self.shape_grip(view, pos, pixels_per_point);
+        }
         let reach = REACH * pixels_per_point;
         let near = |p: Vec2| view.to_screen(p).distance(pos);
         if near(self.turn_handle(view, pixels_per_point)) < reach {
             return Grip::Turn;
         }
         let back = Vec2::from_angle(-self.angle).rotate(view.to_canvas(pos) - self.center());
-        let inside = (back / (self.half() * self.scale)).abs();
+        let inside = back / (self.half() * self.scale);
+        let inside = ((inside - self.middle) / self.reach).abs();
         // Small things have to be movable too, though the handles nearly cover them.
         if inside.max_element() < 0.6 {
             return Grip::Move;
@@ -233,8 +293,9 @@ impl Placement {
         let mut new = *self;
         match grip {
             Grip::Move => new.offset += (to - from).round(),
+            Grip::Corner(_) | Grip::Side(_) | Grip::Point(_) => new.reshape(grip, to - from),
             Grip::Turn => {
-                let center = self.center();
+                let center = self.point(Vec2::ZERO);
                 let (a, b) = (from - center, to - center);
                 let angle = self.angle + a.perp_dot(b).atan2(a.dot(b));
                 let straight = (angle / FRAC_PI_4).round() * FRAC_PI_4;
@@ -243,13 +304,14 @@ impl Placement {
                 } else {
                     angle
                 };
+                new.offset += center - new.point(Vec2::ZERO);
             }
             Grip::Handle(at) => {
                 // The opposite side stays where it is.
                 let anchor = self.point(-at);
                 let to = to + self.point(at) - from;
                 let way = Vec2::from_angle(-self.angle).rotate(to - anchor);
-                let full = 2.0 * self.half();
+                let full = 2.0 * self.half() * self.reach;
                 // No smaller than a pixel, and never through to the other side.
                 let least = 1.0 / full.max(Vec2::ONE);
                 if at.x != 0.0 && at.y != 0.0 {
@@ -275,18 +337,25 @@ impl Placement {
         new
     }
 
+    /// One that can be seen on everything.
+    pub(crate) fn line(from: Vec2, to: Vec2, pixels_per_point: f32) -> [Mark; 2] {
+        [(3.5, DARK), (1.5, ACCENT)].map(|(width, color)| Mark {
+            from,
+            to,
+            width: width * pixels_per_point,
+            color: Some(color),
+        })
+    }
+
     pub(crate) fn marks(&self, view: &ViewTransform, pixels_per_point: f32) -> Vec<Mark> {
-        let mut marks = Vec::new();
-        let mut line = |from, to| {
-            for (width, color) in [(3.5, DARK), (1.5, ACCENT)] {
-                marks.push(Mark {
-                    from,
-                    to,
-                    width: width * pixels_per_point,
-                    color: Some(color),
-                });
-            }
+        if self.handles != Handles::Move {
+            return self.shape_marks(pixels_per_point);
+        }
+        let mut marks = match self.shape {
+            Some(_) => self.shape_marks(pixels_per_point),
+            None => Vec::new(),
         };
+        let mut line = |from, to| marks.extend(Self::line(from, to, pixels_per_point));
         for i in 0..4 {
             line(self.point(HANDLES[i]), self.point(HANDLES[(i + 1) % 4]));
         }

@@ -1,10 +1,36 @@
 use crate::tile_pool::TileSlot;
-use core_engine::{LayerId, TileId};
+use brush_engine::Paint;
+use core_engine::{LayerId, TileId, brightness};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Shared by all canvases, so that no two of them ever have the same version of a layer.
 static VERSIONS: AtomicU64 = AtomicU64::new(1);
+
+/// What is painted on: a layer, or a mask.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    /// Whose tiles these are.
+    pub id: LayerId,
+    pub lock_alpha: bool,
+    pub is_mask: bool,
+}
+
+impl Target {
+    /// White paint on a mask lets everything show again, which is just what erasing does.
+    pub fn erases(&self, paint: &Paint) -> bool {
+        paint.erase || (self.is_mask && brightness(paint.color) > 0.998)
+    }
+
+    /// The colour to paint with, and how opaque it is. On a mask, only how dark it is matters.
+    pub fn color(&self, paint: &Paint) -> ([f32; 3], f32) {
+        if self.is_mask {
+            ([0.0; 3], 1.0 - brightness(paint.color))
+        } else {
+            (paint.color, 1.0)
+        }
+    }
+}
 
 /// The pixels of all layers, and what has to be refreshed because of changes to them.
 ///

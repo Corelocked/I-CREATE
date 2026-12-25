@@ -1,12 +1,15 @@
 //! The tablet interface: a tag in the corner, a thumb strip, and one panel at a time, all on
 //! the free hand's side.
 
+use crate::brush_list::{choose_brush, folder_choice, search};
+use crate::gradient_view::gradient_panel;
 use crate::icons::{self, Icon};
+use crate::layer_view::layer_list;
 use crate::tool_view::{tool_bar, tools, tools_face};
 use crate::ui::{
-    ACCENT, AppUi, Panel, RAISED, SURFACE, TEXT, brush_settings, choose_brush, color32, colors,
-    files, icon_button, labelled_icon, layer_actions, layer_list, layer_settings, list, look,
-    maker_buttons, percent, surface, surface_frame, tip_settings, toggle_button,
+    ACCENT, AppUi, Panel, RAISED, SURFACE, TEXT, brush_settings, color32, colors, files,
+    icon_button, labelled_icon, layer_actions, layer_settings, list, look, maker_buttons, percent,
+    surface, surface_frame, tip_settings, toggle_button,
 };
 use crate::{Action, App, FileRequest, FingerPaint, LayerOp, OwnBrush, ToolMode, UiInfo};
 use brush_engine::Brush;
@@ -30,11 +33,18 @@ const TINY_STRIP_HEIGHT: f32 = 168.0;
 const PANEL_OUTER: f32 = 368.0;
 const PANEL_TOP: f32 = 100.0;
 const PANEL_MAX_HEIGHT: f32 = 720.0;
+const LAYERS_MAX_HEIGHT: f32 = 960.0;
 const NARROW_WIDTH: f32 = 488.0;
+/// Beside the editor for texts, for the text to be seen.
+const LEAST_TEXT_ROOM: f32 = 200.0;
 /// Room for any tool bar, with some air.
 const HIGHEST_BAR: f32 = 300.0;
 /// Seven cells side by side, large enough for fingers.
 const LEAST_BAR: f32 = 404.0;
+/// For two rows of tabs, three of buttons and some brushes.
+const LEAST_BRUSHES: f32 = 330.0;
+/// All of the sliders for strokes, together with the room above them.
+const LEAST_STROKE: f32 = 320.0;
 /// The one for colours can be folded.
 const LEAST_ADJUST_BAR: f32 = 168.0;
 /// Below these there is no room for the whole strip under the tag.
@@ -367,12 +377,22 @@ impl AppUi {
             Hand::Left => [0.0, 0.0, inset_px, 0.0],
         });
 
-        let places = layout(
+        let writes = app.texting().is_some() && self.open.is_none();
+        let mut places = layout(
             screen,
             hand,
             self.tablet.settings.strip,
-            self.open.is_some(),
+            self.open.is_some() || writes,
         );
+        if self.open == Some(Panel::Layers) {
+            // More layers on upright screens, but not at the cost of the bar below.
+            let room = screen.height() - PANEL_TOP - HIGHEST_BAR;
+            let height = room.clamp(
+                places.panel.height(),
+                LAYERS_MAX_HEIGHT.max(places.panel.height()),
+            );
+            places.panel.set_height(height);
+        }
         self.tablet.tag = places.tag;
         self.tablet.strip = places.strip.map_or(Rect::NOTHING, |(r, _)| r);
 
@@ -382,6 +402,9 @@ impl AppUi {
             self.tablet_bubble(ctx, app, strip_rect, screen, hand);
         }
         self.tablet_panel(ctx, app, info, places.panel);
+        if writes {
+            self.tablet_text(ctx, app, places);
+        }
         // Beside an open panel, or below it. If there is no room, it waits for the panel to close.
         let below = screen.bottom() - places.panel.bottom() >= HIGHEST_BAR;
         let bar_x = if below {
@@ -396,7 +419,7 @@ impl AppUi {
         };
         let beside = screen.width() >= NARROW_WIDTH && bar_x.span() >= least;
         let center = bar_x.center() - screen.center().x;
-        if (self.open.is_none() || below || beside)
+        if ((self.open.is_none() && !writes) || below || beside)
             && tool_bar(ctx, app, center, bar_x.span(), &mut self.rects)
         {
             self.open = Some(Panel::Brushes);
@@ -835,6 +858,38 @@ impl AppUi {
             });
     }
 
+    /// Where a text is typed, at the place of the panels.
+    fn tablet_text(&mut self, ctx: &egui::Context, app: &mut App, places: Places) {
+        let screen = ctx.content_rect();
+        let (rect, room) = (places.panel, places.free_x);
+        if room.span() >= LEAST_TEXT_ROOM && screen.width() >= NARROW_WIDTH {
+            // Above where the keyboard may be.
+            let bottom = screen.top() + (screen.height() * 0.45).max(PANEL_TOP + 80.0);
+            let scale = ctx.pixels_per_point();
+            app.show_text(
+                glam::vec2(room.min + 40.0, screen.top() + PANEL_TOP + 40.0) * scale,
+                glam::vec2(room.max - 40.0, bottom) * scale,
+            );
+        }
+        let inside = rect.size() - vec2(2.0 * PAD, 2.0 * PAD);
+        let mut color = false;
+        egui::Area::new(egui::Id::unique("tablet text"))
+            .fixed_pos(rect.min)
+            .constrain(false)
+            .movable(false)
+            .fade_in(false)
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                surface(ui).show(ui, |ui| {
+                    ui.set_width(inside.x);
+                    color = self.text_editor(ui, app, inside.x, inside.y);
+                });
+            });
+        if color {
+            self.open = Some(Panel::Color);
+        }
+    }
+
     fn tablet_panel(&mut self, ctx: &egui::Context, app: &mut App, info: &UiInfo<'_>, rect: Rect) {
         let Some(panel) = self.open else {
             return;
@@ -846,9 +901,12 @@ impl AppUi {
             Panel::Layers => ("tablet layers", "Layers", true, true),
             Panel::Stroke => ("tablet stroke", "Stroke", false, false),
             Panel::Tools => ("tablet tools", "Tools", false, false),
+            Panel::Gradient => ("tablet gradient", "Gradient colours", true, true),
         };
         let inside_w = (rect.width() - 2.0 * PAD).max(1.0);
         let inside_h = (rect.height() - 2.0 * PAD).max(1.0);
+        // The sliders for strokes rather cover the tag, unless not even that is enough.
+        let scrolls = panel != Panel::Stroke || inside_h < LEAST_STROKE;
         let mut close = false;
         let mut toggle_pin = false;
         let mut menu_done = false;
@@ -856,6 +914,8 @@ impl AppUi {
 
         egui::Area::new(egui::Id::unique(area_name))
             .fixed_pos(rect.min)
+            // Lists would be moved up while they are measured, and only slowly come down again.
+            .constrain(!scrolls)
             .movable(false)
             .fade_in(false)
             .order(egui::Order::Middle)
@@ -900,11 +960,19 @@ impl AppUi {
                                 menu_done = tools(ui, app, inside_w, &mut self.rects);
                             });
                         }
-                        Panel::Stroke => {
-                            self.stroke_panel(ui, app, inside_w);
+                        Panel::Stroke if scrolls => {
+                            list(ui, "tablet stroke body", room, |ui| {
+                                self.stroke_panel(ui, app, inside_w);
+                            });
                         }
+                        Panel::Stroke => self.stroke_panel(ui, app, inside_w),
                         Panel::Brushes => {
                             self.tablet_brushes(ui, app, info, inside_w, room);
+                        }
+                        Panel::Gradient => {
+                            list(ui, "tablet gradient body", room, |ui| {
+                                gradient_panel(ui, app, &mut self.rects);
+                            });
                         }
                         Panel::Color => {
                             list(ui, "tablet color body", room, |ui| {
@@ -1062,6 +1130,24 @@ impl AppUi {
         width: f32,
         room: f32,
     ) {
+        if room >= LEAST_BRUSHES {
+            self.brushes_body(ui, app, info, width, Some(room));
+        } else {
+            list(ui, "tablet brushes body", room, |ui| {
+                self.brushes_body(ui, app, info, width, None);
+            });
+        }
+    }
+
+    /// Without any `room` of its own, all of it scrolls together.
+    fn brushes_body(
+        &mut self,
+        ui: &mut Ui,
+        app: &mut App,
+        info: &UiInfo<'_>,
+        width: f32,
+        room: Option<f32>,
+    ) {
         let tab_w = ((width - 8.0) * 0.5).max(48.0);
         let current = app.mode();
         let own = current.chosen_brush();
@@ -1081,7 +1167,6 @@ impl AppUi {
                 }
             }
         });
-        let room = room - 56.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let choose = toggle_button(ui, !self.tablet.adjust, "Choose", vec2(tab_w, 48.0));
@@ -1096,25 +1181,39 @@ impl AppUi {
             }
         });
 
-        let left_h = (room - 48.0 - 8.0).max(64.0);
+        let low = room.is_none();
+        let left_h = room.map_or(0.0, |room| room - 2.0 * 56.0).max(64.0);
         if !self.tablet.adjust {
             let mut left_h = left_h;
             if own.is_none() {
                 maker_buttons(ui, app, width, 48.0, &mut self.rects);
                 left_h -= 56.0;
             }
-            let list_h = (left_h - 48.0 - 8.0).max(64.0);
+            let mut list_h = (left_h - 48.0 - 8.0).max(64.0);
+            // It scrolls with the list where that is low.
+            let stays = list_h > 250.0;
+            if stays && search(ui, app, &mut self.rects) {
+                list_h -= 56.0;
+            }
             let mut strokes = std::mem::take(&mut self.gallery.brushes.strokes);
-            egui::ScrollArea::vertical()
-                .id_salt("tablet brush list")
-                .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                .min_scrolled_height(list_h)
-                .max_height(list_h)
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    choose_brush(ui, app, &mut strokes);
-                });
+            let content = |ui: &mut Ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                if !stays {
+                    search(ui, app, &mut self.rects);
+                }
+                choose_brush(ui, app, &mut strokes, &mut self.rects);
+            };
+            if low {
+                ui.scope(content);
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("tablet brush list")
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .min_scrolled_height(list_h)
+                    .max_height(list_h)
+                    .auto_shrink(false)
+                    .show(ui, content);
+            }
             self.gallery.brushes.strokes = strokes;
             if info.gallery.is_some() {
                 let r = ui.add(
@@ -1132,23 +1231,31 @@ impl AppUi {
                 }
             }
         } else {
-            list(ui, "tablet brush settings", left_h, |ui| {
+            let mut content = |ui: &mut Ui| {
                 if own.is_none() {
+                    folder_choice(ui, app, &mut self.rects);
                     tip_settings(ui, app, &mut self.rects);
                 }
                 brush_settings(ui, app.listed_brush_mut(), &mut self.rects);
-            });
+                crate::maker::panel_settings(ui, app, &mut self.rects);
+            };
+            if low {
+                content(ui);
+            } else {
+                list(ui, "tablet brush settings", left_h, content);
+            }
         }
     }
 
     fn tablet_layers(&mut self, ui: &mut Ui, app: &mut App, info: &UiInfo<'_>, room: f32) {
-        // Reserve 190 for the settings block below, plus the separator and action bar height.
-        let list_h = room - 56.0 - 16.0 - 190.0 - 16.0;
+        // Two rows of buttons and a separator above, 190 for the settings and one below.
+        let above = 2.0 * 56.0 + 8.0 + 16.0;
+        let list_h = room - above - 190.0 - 16.0;
         if list_h >= 120.0 {
             self.layers_and_settings(ui, app, info, list_h);
         } else {
             // On low screens the settings start at the bottom, and the rest can be scrolled to.
-            let list_h = (room - 56.0 - 16.0 - 64.0).max(64.0);
+            let list_h = (room - above - 64.0).max(64.0);
             list(ui, "tablet layers body", room, |ui| {
                 self.layers_and_settings(ui, app, info, list_h);
             });
@@ -1328,7 +1435,7 @@ fn stroke_heading(ui: &mut Ui, name: &str, value: &str) {
     );
 }
 
-fn tablet_wide_slider(
+pub(crate) fn tablet_wide_slider(
     ui: &mut Ui,
     id: &str,
     value: &mut f32,

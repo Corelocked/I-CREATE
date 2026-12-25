@@ -212,6 +212,11 @@ fn hard_light(b: f32, s: f32) -> f32 {
     }
 }
 
+/// How bright a colour looks, 0..=1.
+pub fn brightness(color: [f32; 3]) -> f32 {
+    lum(color)
+}
+
 fn lum(c: [f32; 3]) -> f32 {
     0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
 }

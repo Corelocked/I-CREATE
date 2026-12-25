@@ -1,22 +1,28 @@
 use crate::app::PALM_GUARD;
-use crate::brush_view::{Strokes, shortened};
+use crate::brush_list::{choose_brush, folder_choice, search};
+use crate::brush_view::Strokes;
 use crate::film_view::FilmView;
 use crate::gallery::PictureKey;
 use crate::gallery_view::{DIM, GalleryInfo, GalleryView};
+use crate::gradient_view::gradient_panel;
 use crate::icons::{self, Icon};
 use crate::layer_pictures::LayerPictures;
+use crate::layer_view::{blend_choices, blend_text, folder_and_mask, layer_list, settings_hint};
 use crate::maker::Maker;
 use crate::new_canvas::CanvasForm;
+use crate::reference_view::ReferenceView;
 use crate::resize_view::ResizeForm;
 use crate::tablet::{End, Hand, LONG_PRESS, Scrub, Tablet, is_palm, paint_labelled_icon};
+use crate::text_view::{TextStep, TextView, text_question};
 use crate::tool_view::{has_tool_bar, tool_bar, tools, tools_face};
 use crate::{
-    Action, App, EditKey, FileRequest, KeyPress, LayerOp, Leave, OwnBrush, Summary, ToolMode,
+    Action, App, Copying, EditKey, FileRequest, KeyPress, LayerOp, Leave, OwnBrush, SelectionOp,
+    Summary, ToolMode,
 };
 use brush_engine::{Brush, Follow};
 use brush_io::BrushId;
 use core_engine::{
-    Background, BlendMode, CanvasSize, Hsv, InputSample, Layer, LayerStack, Phase, PointerButton,
+    Background, BlendMode, CanvasSize, Hsv, InputSample, LayerStack, Phase, PointerButton, Surface,
     Tool,
 };
 use document_io::Picture;
@@ -163,6 +169,7 @@ pub(crate) enum Panel {
     Layers,
     Stroke,
     Tools,
+    Gradient,
 }
 
 /// A pointer that went down on the interface.
@@ -182,6 +189,10 @@ pub struct AppUi {
     pub(crate) maker: Maker,
     pub(crate) layer_pictures: LayerPictures,
     pub film: FilmView,
+    pub(crate) reference: ReferenceView,
+    pub(crate) text: TextView,
+    /// A text was being written in the last run.
+    writes: bool,
     interface: Interface,
     ctx: egui::Context,
     started: Instant,
@@ -235,6 +246,9 @@ impl AppUi {
             maker: Maker::default(),
             layer_pictures: LayerPictures::default(),
             film: FilmView::default(),
+            reference: ReferenceView::default(),
+            text: TextView::default(),
+            writes: false,
             interface,
             ctx,
             started: Instant::now(),
@@ -286,6 +300,9 @@ impl AppUi {
             let finger_id = held.id;
             self.tablet.ignored.push(finger_id);
             self.let_go();
+        }
+        if let Some(taken) = self.reference_pointer(s, pos, drawing) {
+            return taken;
         }
         if let Some(held) = &mut self.held {
             if held.id != s.pointer_id {
@@ -412,11 +429,60 @@ impl AppUi {
         }
     }
 
+    /// What happens on the window with the reference picture. `None` if it is not about that.
+    fn reference_pointer(
+        &mut self,
+        s: &InputSample,
+        pos: egui::Pos2,
+        drawing: bool,
+    ) -> Option<bool> {
+        if self.reference.holds(s.pointer_id) {
+            self.reference.track(s.pointer_id, s.phase, pos);
+            self.dirty = true;
+            return Some(true);
+        }
+        if s.phase != Phase::Down {
+            return None;
+        }
+        let tablet = self.interface == Interface::Tablet;
+        let is_pen = matches!(s.tool, Tool::Pen | Tool::Eraser);
+        if is_pen && self.reference.is_held() {
+            // Whatever rests there is the hand that holds the pen.
+            let resting = self.reference.let_go();
+            self.tablet.ignored.extend(resting);
+            self.dirty = true;
+        }
+        let layer = self.ctx.layer_id_at(pos);
+        let is_here = layer.is_some_and(|l| l.id == egui::Id::unique(ReferenceView::ID));
+        if drawing || !is_here || self.held.is_some() || s.button != PointerButton::Primary {
+            return None;
+        }
+        let palm = tablet
+            && s.tool == Tool::Finger
+            && (self.tablet.last_pen)
+                .is_some_and(|(seen, _)| s.timestamp.saturating_sub(seen) < PALM_GUARD);
+        if palm || !self.reference.press(s.pointer_id, s.tool, pos) {
+            // The rest of the interface knows what to do with palms and buttons.
+            return None;
+        }
+        if tablet && !self.reference.holds(s.pointer_id) {
+            self.tablet.ignored.push(s.pointer_id);
+        }
+        self.dirty = true;
+        Some(true)
+    }
+
     /// Offer a wheel movement. Returns false if it is meant for the canvas.
     pub fn wheel(&mut self, pos: Vec2, steps: f32) -> bool {
         let pos = self.points(pos);
         if !self.is_over(pos) {
             return false;
+        }
+        let layer = self.ctx.layer_id_at(pos);
+        if layer.is_some_and(|l| l.id == egui::Id::unique(ReferenceView::ID)) {
+            self.reference.wheel(pos, steps);
+            self.dirty = true;
+            return true;
         }
         self.events.push(egui::Event::PointerMoved(pos));
         self.events.push(egui::Event::MouseWheel {
@@ -434,10 +500,48 @@ impl AppUi {
     pub fn key(&mut self, press: &KeyPress) -> bool {
         // Shortcuts would change the artwork behind the window.
         let in_window = self.new_canvas.is_open() || self.resize.is_open() || self.film.is_open();
-        if press.text.is_none() && press.key.is_none() {
-            return in_window;
+        // Whoever is writing means the text, which cannot be copied yet.
+        let copies = matches!(press.action, Some(Action::Copy(_) | Action::Paste));
+        if copies && self.ctx.text_edit_focused() {
+            return true;
         }
-        if !self.ctx.text_edit_focused() && !(in_window && press.key.is_some()) {
+        if let Some(action @ (Action::Undo | Action::Redo)) = press.action
+            && self.ctx.text_edit_focused()
+        {
+            // The last words, rather than the last stroke.
+            self.press(egui::Key::Z, true, action == Action::Redo);
+            return true;
+        }
+        // Pages of the editor, before the text itself is done.
+        if press.key == Some(EditKey::Escape)
+            && !in_window
+            && !self.ctx.text_edit_focused()
+            && self.leave_text_page()
+        {
+            self.dirty = true;
+            return true;
+        }
+        // After pressing a button beside it, letters still belong to the text.
+        let type_again = || !in_window && self.text.type_again(&self.ctx);
+        if press.text.is_none() && press.key.is_none() {
+            let Some(Action::Selection(_) | Action::UseTool(_)) = press.action else {
+                return in_window;
+            };
+            // The canvas and its tools are not what is being written.
+            if !self.ctx.text_edit_focused() && !type_again() {
+                return in_window;
+            }
+            if press.action == Some(Action::Selection(SelectionOp::All)) {
+                self.press(egui::Key::A, true, false);
+            }
+            return true;
+        }
+        let edits = !matches!(
+            press.key,
+            Some(EditKey::Enter | EditKey::Escape | EditKey::Tab)
+        );
+        let writes = || edits && type_again();
+        if !self.ctx.text_edit_focused() && !(in_window && press.key.is_some()) && !writes() {
             return in_window;
         }
         if let Some(key) = press.key {
@@ -446,29 +550,76 @@ impl AppUi {
                 EditKey::Delete => egui::Key::Delete,
                 EditKey::Left => egui::Key::ArrowLeft,
                 EditKey::Right => egui::Key::ArrowRight,
+                EditKey::Up => egui::Key::ArrowUp,
+                EditKey::Down => egui::Key::ArrowDown,
                 EditKey::Home => egui::Key::Home,
                 EditKey::End => egui::Key::End,
                 EditKey::Enter => egui::Key::Enter,
                 EditKey::Escape => egui::Key::Escape,
                 EditKey::Tab => egui::Key::Tab,
             };
-            for pressed in [true, false] {
-                self.events.push(egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers: egui::Modifiers {
-                        shift: press.shift,
-                        ..Default::default()
-                    },
-                });
-            }
+            self.press(key, false, press.shift);
         } else if let Some(text) = press.text {
             self.events.push(egui::Event::Text(text.into()));
         }
         self.dirty = true;
         true
+    }
+
+    /// Returns whether the editor for texts showed something else than its first page.
+    fn leave_text_page(&mut self) -> bool {
+        let hides = match self.interface {
+            Interface::Tablet => self.open.is_some(),
+            Interface::Desktop => self.text_is_hidden(),
+        };
+        self.writes && !hides && self.text.go_back()
+    }
+
+    fn press(&mut self, key: egui::Key, command: bool, shift: bool) {
+        for pressed in [true, false] {
+            self.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    shift,
+                    command,
+                    ctrl: command,
+                    ..Default::default()
+                },
+            });
+        }
+        self.dirty = true;
+    }
+
+    /// The name of a font, written with it.
+    pub(crate) fn show_font(&mut self, key: crate::fonts::FontKey, sample: &text_engine::Sample) {
+        self.text.show_sample(&self.ctx, key, sample);
+        self.dirty = true;
+    }
+
+    /// A font for what the interface could not show so far.
+    pub(crate) fn add_font(&mut self, bytes: text_engine::Bytes, index: u32) {
+        self.text.add_helper(&self.ctx, bytes, index);
+        self.dirty = true;
+    }
+
+    /// The editor for the text that is being written. Returns whether a colour is wanted.
+    pub(crate) fn text_editor(
+        &mut self,
+        ui: &mut Ui,
+        app: &mut App,
+        width: f32,
+        room: f32,
+    ) -> bool {
+        let step = self.text.editor(ui, app, width, room, &mut self.rects);
+        match step {
+            Some(TextStep::Done) => app.act(Action::Confirm),
+            Some(TextStep::Cancel) => app.act(Action::Abandon),
+            Some(TextStep::Color) | None => {}
+        }
+        step == Some(TextStep::Color)
     }
 
     /// Whether something is in front of the canvas that has to be answered or closed first.
@@ -481,12 +632,13 @@ impl AppUi {
 
     /// Whether a pointer went down on the interface and is not up yet.
     pub fn is_holding(&self) -> bool {
-        self.held.is_some()
+        self.held.is_some() || self.reference.is_held()
     }
 
     /// The held pointer's "up" will never arrive.
     pub fn release_pointers(&mut self) {
         self.tablet.ignored.clear();
+        self.reference.let_go();
         self.let_go();
         self.pointer_left();
     }
@@ -501,6 +653,8 @@ impl AppUi {
 
     /// End what the held pointer is doing without clicking anything.
     fn let_go(&mut self) {
+        // The layer stays where it was.
+        self.layer_pictures.dragged = None;
         if let Some(scrub) = &mut self.tablet.scrub {
             scrub.end = Some(End::Cancel);
             self.held = None;
@@ -556,6 +710,13 @@ impl AppUi {
         self.dirty = true;
     }
 
+    /// A picture to look at while painting. `rgba` is premultiplied.
+    pub fn show_reference(&mut self, width: usize, height: usize, rgba: &[u8]) {
+        let levels = crate::reference::Levels::new(width, height, rgba);
+        self.reference.set_picture(levels);
+        self.dirty = true;
+    }
+
     pub fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now() + NOTICE_TIME));
         self.dirty = true;
@@ -564,6 +725,13 @@ impl AppUi {
     /// Until it is cleared, or something else is said.
     pub(crate) fn notify_long(&mut self, text: &str) {
         self.notice = Some((text.into(), Instant::now() + LONG_NOTICE_TIME));
+        self.dirty = true;
+    }
+
+    /// As long as it takes to read more than a few words.
+    pub(crate) fn notify_to_read(&mut self, text: String) {
+        let time = NOTICE_TIME + Duration::from_millis(60) * text.chars().count() as u32;
+        self.notice = Some((text, Instant::now() + time));
         self.dirty = true;
     }
 
@@ -586,8 +754,13 @@ impl AppUi {
     /// Where the text field is that is being typed in, in pixels: left, top, right, bottom.
     pub fn text_field(&self) -> Option<[f32; 4]> {
         let scale = self.ctx.pixels_per_point();
-        let rect = self.text_field?;
+        let rect = self.text.field_rect().or(self.text_field)?;
         Some([rect.min.x, rect.min.y, rect.max.x, rect.max.y].map(|v| (v * scale).round()))
+    }
+
+    /// Whether that field has room for several lines.
+    pub fn writes_lines(&self) -> bool {
+        self.text.field_rect().is_some()
     }
 
     /// Close the topmost thing that can be closed. Returns false if there is none.
@@ -599,6 +772,9 @@ impl AppUi {
         }
         if self.ctx.text_edit_focused() {
             self.ctx.memory_mut(|m| m.stop_text_input());
+            return true;
+        }
+        if self.writes && self.open.is_none() && self.text.go_back() {
             return true;
         }
         if self.leaving.is_none() && self.maker.pad().is_some() {
@@ -675,7 +851,9 @@ impl AppUi {
             )
         };
         let mut all = Vec::new();
-        for (&name, &rect) in &self.rects {
+        // This one is only there to keep messages off it.
+        let widgets = self.rects.iter().filter(|(name, _)| **name != "tool bar");
+        for (&name, &rect) in widgets {
             all.push(to_tuple(name.into(), rect));
         }
         for (name, rect) in self.new_canvas.targets() {
@@ -751,6 +929,14 @@ impl AppUi {
         self.question(ctx, app, info);
         self.gallery.brushes.strokes.start_run();
         self.layer_pictures.start_run();
+        self.text.start_run(ctx.pixels_per_point());
+        self.writes = app.texting().is_some() && !app.in_gallery;
+        if !app.in_gallery && !app.in_maker {
+            text_question(ctx, app, &mut self.rects);
+        }
+        if app.in_maker || app.in_gallery {
+            self.reference.let_go();
+        }
         if app.in_maker {
             self.open = None;
             self.tablet.leave_canvas();
@@ -776,13 +962,29 @@ impl AppUi {
         } else {
             self.gallery.brushes.hide();
             self.tray(ctx, app, info);
+            self.text_window(ctx, app);
             let width = ctx.content_rect().width();
-            if tool_bar(ctx, app, 0.0, width, &mut self.rects) {
+            // Both are needed at once, so the bar goes beside that panel.
+            let taken = if self.open == Some(Panel::Gradient) && width >= 700.0 {
+                PANEL_WIDTH + 2.0 * MARGIN + 16.0
+            } else {
+                0.0
+            };
+            if tool_bar(ctx, app, taken * 0.5, width - taken, &mut self.rects) {
                 self.open = Some(Panel::Brushes);
             }
         }
         if app.in_gallery {
             self.film.close();
+        } else {
+            let look = Look::for_interface(self.interface);
+            let hand = self.tablet.hand();
+            self.reference.show(ctx, &look, hand, &mut self.rects);
+            // Everything that was drawn before this shows it in the next run.
+            if let Some(color) = self.reference.take_picked() {
+                app.set_rgb(color);
+                self.dirty = true;
+            }
         }
         self.film.show(ctx, app, &mut self.rects);
         if let Some(new) = self.new_canvas.show(ctx) {
@@ -797,13 +999,27 @@ impl AppUi {
         if let Some(size) = self.resize.show(ctx, app.canvas, &mut self.rects) {
             app.resize(size);
         }
+        if std::mem::take(&mut app.asks_for_gradient) {
+            let is_open = self.open == Some(Panel::Gradient);
+            self.open = (!is_open).then_some(Panel::Gradient);
+            self.tablet.pinned = false;
+        }
+        if self.open == Some(Panel::Gradient)
+            && !matches!(app.mode(), ToolMode::Gradient | ToolMode::Pick)
+        {
+            self.open = None;
+            self.tablet.pinned = false;
+        }
         if self.interface == Interface::Desktop {
             match self.open {
                 Some(Panel::File) => {
                     let mut finished = false;
                     let mut form = std::mem::take(&mut self.new_canvas);
                     self.panel(ctx, Align2::LEFT_TOP, |ui, rects| {
-                        finished = files(ui, app, info, &mut form, rects);
+                        let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0;
+                        list(ui, "files", room - ui.cursor().top(), |ui| {
+                            finished = files(ui, app, info, &mut form, rects);
+                        });
                     });
                     self.new_canvas = form;
                     if finished {
@@ -837,11 +1053,19 @@ impl AppUi {
                         self.open = None;
                     }
                 }
+                Some(Panel::Gradient) => self.panel(ctx, Align2::LEFT_TOP, |ui, rects| {
+                    let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0;
+                    list(ui, "gradient", room - ui.cursor().top(), |ui| {
+                        gradient_panel(ui, app, rects);
+                    });
+                }),
                 Some(Panel::Stroke) | None => {}
             }
             if let Some(stats) = &info.stats {
-                let left_open =
-                    matches!(self.open, Some(Panel::Brushes | Panel::File | Panel::Tools));
+                let left_open = matches!(
+                    self.open,
+                    Some(Panel::Brushes | Panel::File | Panel::Tools | Panel::Gradient)
+                );
                 let (align, offset) = if left_open {
                     (Align2::RIGHT_BOTTOM, vec2(-MARGIN, -MARGIN))
                 } else {
@@ -857,11 +1081,45 @@ impl AppUi {
         if self.interface == Interface::Desktop || gallery.is_some() {
             let above = match app.mode() {
                 ToolMode::Adjust => 225.0,
-                ToolMode::Crop => 190.0,
+                ToolMode::Crop | ToolMode::Gradient => 190.0,
                 _ if has_tool_bar(app) => 150.0,
                 _ => 40.0,
             };
+            let bar = self.rects.get("tool bar");
+            let bar = bar.map_or(0.0, |bar| ctx.content_rect().bottom() - bar.top() + 10.0);
+            let above = bar.max(above);
             self.show_notice(ctx, Align2::CENTER_BOTTOM, -above);
+        }
+    }
+
+    /// Panels on the same side are in front of it, on the desktop.
+    fn text_is_hidden(&self) -> bool {
+        matches!(self.open, Some(Panel::File | Panel::Brushes | Panel::Tools))
+    }
+
+    /// Beside panels that are on the other side.
+    fn text_window(&mut self, ctx: &egui::Context, app: &mut App) {
+        if self.text_is_hidden() || app.texting().is_none() {
+            return;
+        }
+        let top = 2.0 * MARGIN + BUTTON + 16.0;
+        let screen = ctx.content_rect();
+        let scale = ctx.pixels_per_point();
+        let left = PANEL_WIDTH + 2.0 * MARGIN + 28.0;
+        app.show_text(
+            Vec2::new(left, top) * scale,
+            Vec2::new(screen.right() - 40.0, screen.bottom() - 40.0) * scale,
+        );
+        let mut color = false;
+        area("text", Align2::LEFT_TOP, vec2(MARGIN, top)).show(ctx, |ui| {
+            surface(ui).show(ui, |ui| {
+                ui.set_width(PANEL_WIDTH);
+                let room = screen.bottom() - MARGIN - 8.0 - ui.cursor().top();
+                color = self.text_editor(ui, app, PANEL_WIDTH, room);
+            });
+        });
+        if color {
+            self.open = Some(Panel::Color);
         }
     }
 
@@ -981,7 +1239,7 @@ impl AppUi {
                     let hint = if on {
                         name
                     } else {
-                        "Select, fill, move, shapes"
+                        "Select, move, fill, shapes, text"
                     };
                     if button(ui, "tools", icon, on, true, hint) {
                         toggled = Some(Panel::Tools);
@@ -1038,6 +1296,7 @@ impl AppUi {
             Some(Panel::Brushes) => "brushes",
             Some(Panel::Color) => "colors",
             Some(Panel::Tools) => "tools",
+            Some(Panel::Gradient) => "gradient",
             _ => "layer list",
         };
         let x = if side == Align2::LEFT_TOP {
@@ -1087,29 +1346,99 @@ pub(crate) fn files(
         ui.label(egui::RichText::new("Saves by itself").size(13.0).color(DIM));
     }
     ui.separator();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().button_padding.x = 2.0;
+        let quarter = vec2(((look.list - 12.0) / 4.0).floor(), look.entry);
+        for (name, text, hint, request) in [
+            (
+                "copy",
+                "Copy",
+                "What is selected, or the layer, for other apps too",
+                FileRequest::Copy(Copying::Layer),
+            ),
+            (
+                "cut",
+                "Cut",
+                "Copy it and take it away here",
+                FileRequest::Copy(Copying::Cut),
+            ),
+            (
+                "copy all",
+                "Copy all",
+                "The picture as you see it",
+                FileRequest::Copy(Copying::All),
+            ),
+            (
+                "paste",
+                "Paste",
+                "A picture from here or another app",
+                FileRequest::Paste,
+            ),
+        ] {
+            let button = egui::Button::new(text).min_size(quarter);
+            let response = ui.add(button).on_hover_text(hint);
+            rects.insert(name, response.rect);
+            if response.clicked() {
+                chosen = Some(request);
+            }
+        }
+    });
     let save_as = if kept { "Save a copy..." } else { "Save as..." };
     let mut entries = vec![
         ("open", "Open...", FileRequest::ChooseFile),
         ("save", "Save", FileRequest::Save),
         ("save as", save_as, FileRequest::SaveAs),
         ("export", "Export as PNG...", FileRequest::Export),
+        (
+            "export photoshop",
+            "Export as Photoshop file...",
+            FileRequest::ExportPhotoshop,
+        ),
         ("add picture", "Add a picture...", FileRequest::AddPicture),
+        (
+            "reference",
+            "Reference picture...",
+            FileRequest::ChooseReference,
+        ),
         ("timelapse", "Timelapse...", FileRequest::ShowTimelapse),
+        ("overview", "Artwork overview", FileRequest::ShowOverview),
     ];
     if info.gallery.is_some() && !kept {
         entries.push(("keep", "Add to the gallery", FileRequest::Keep));
     }
-    for (name, text, request) in entries {
-        let button = egui::Button::selectable(false, text).min_size(vec2(look.panel, look.entry));
-        let response = ui.add(button);
-        rects.insert(name, response.rect);
-        if response.clicked() {
-            chosen = Some(request);
+    if app.can_share {
+        entries.insert(4, ("share", "Share...", FileRequest::Share));
+    }
+    // Fingers need so much room that some have to share a row.
+    let beside = ["save as", "share", "reference", "overview"];
+    let mut rows: Vec<Vec<_>> = Vec::new();
+    for entry in entries {
+        match rows.last_mut() {
+            Some(row) if look.tablet && beside.contains(&entry.0) => row.push(entry),
+            _ => rows.push(vec![entry]),
         }
+    }
+    for row in rows {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let width = (look.list + 4.0) / row.len() as f32 - 4.0;
+            for (name, text, request) in row {
+                // Without what grows, the text would be in the middle.
+                let text = (text, egui::Atom::grow());
+                let button =
+                    egui::Button::selectable(false, text).min_size(vec2(width, look.entry));
+                let response = ui.add(button);
+                rects.insert(name, response.rect);
+                if response.clicked() {
+                    chosen = Some(request);
+                }
+            }
+        });
     }
     ui.separator();
     let button =
-        egui::Button::selectable(false, "New canvas...").min_size(vec2(look.panel, look.entry));
+        egui::Button::selectable(false, "New canvas...").min_size(vec2(look.list, look.entry));
     let new = ui.add(button);
     rects.insert("new canvas", new.rect);
     if new.clicked() {
@@ -1173,17 +1502,20 @@ fn brushes(
             app.file(FileRequest::ShowBrushes);
         }
     }
+    search(ui, app, rects);
     let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0 - ui.cursor().top();
     list(ui, "brush list", room * 0.45, |ui| {
-        choose_brush(ui, app, strokes)
+        choose_brush(ui, app, strokes, rects);
     });
     ui.separator();
     let room = ui.ctx().content_rect().bottom() - MARGIN - 8.0 - ui.cursor().top();
     list(ui, "brush settings", room, |ui| {
         if tool.is_none() {
+            folder_choice(ui, app, rects);
             tip_settings(ui, app, rects);
         }
         brush_settings(ui, app.listed_brush_mut(), rects);
+        crate::maker::panel_settings(ui, app, rects);
     });
 }
 
@@ -1221,70 +1553,6 @@ pub(crate) fn list(ui: &mut Ui, name: &'static str, height: f32, content: impl F
         .min_scrolled_height(height)
         .max_height(height)
         .show(ui, content);
-}
-
-/// Its row in the list. Brushes start at 1.
-const PLAIN: BrushId = BrushId(0);
-
-/// The brushes to paint with, or to erase with and so on if that is what the user is doing.
-pub(crate) fn choose_brush(ui: &mut Ui, app: &mut App, strokes: &mut Strokes) {
-    let look = look(ui);
-    // Scroll there if it was not chosen by hand.
-    let shown = egui::Id::unique("shown brush");
-    let tool = app.mode().chosen_brush();
-    let brushes = app.shelf.brushes();
-    let chosen = match tool {
-        Some(tool) => {
-            let index = app.shelf.own_index(tool);
-            index.map_or(PLAIN, |index| brushes[index].0)
-        }
-        None => app.shelf.id(),
-    };
-    let is_new = ui.data(|d| d.get_temp(shown)) != Some(chosen);
-    let mut clicked = None;
-    let plain = tool.map(|tool| (PLAIN, tool.plain()));
-    let brushes = brushes.iter().enumerate().map(|(i, b)| (Some(i), b));
-    for (index, (id, brush)) in plain.iter().map(|b| (None, b)).chain(brushes) {
-        let selected = *id == chosen;
-        let (rect, response) = ui.allocate_exact_size(vec2(look.list, look.row), Sense::click());
-        if ui.is_rect_visible(rect) {
-            let painter = ui.painter();
-            if selected || response.hovered() {
-                let fill = if selected {
-                    ACCENT.gamma_multiply(0.28)
-                } else {
-                    RAISED
-                };
-                painter.rect_filled(rect, CornerRadius::same(8), fill);
-            }
-            let sample = rect.with_min_x(rect.right() - look.row * 3.2);
-            if let Some(texture) = strokes.get(*id, brush) {
-                crate::gallery_view::fill(painter, sample, &texture, 8, Color32::WHITE);
-            }
-            let name = match brush.missing_tip {
-                Some(_) => format!("{} (no tip yet)", brush.name),
-                None => brush.name.clone(),
-            };
-            let width = sample.left() - rect.left() - 10.0;
-            let name = painter.layout_job(shortened(&name, 14.0, width));
-            let at = egui::pos2(rect.left() + 10.0, rect.center().y - name.size().y * 0.5);
-            painter.galley(at, name, TEXT);
-        }
-        if response.clicked() {
-            clicked = Some(index);
-        } else if selected && is_new {
-            let at_once = egui::style::ScrollAnimation::none();
-            response.scroll_to_me_animation(Some(egui::Align::Center), at_once);
-        }
-    }
-    if !ui.is_sizing_pass() {
-        ui.data_mut(|d| d.insert_temp(shown, chosen));
-    }
-    match (clicked, tool) {
-        (Some(index), Some(tool)) => app.shelf.choose_own(tool, index),
-        (Some(Some(index)), None) => app.choose_brush(index),
-        _ => {}
-    }
 }
 
 /// Has to be pressed twice, as there is no way back. The second time it returns true.
@@ -1374,16 +1642,13 @@ pub(crate) fn brush_settings(
     setting(ui, "Strength", &mut brush.flow_jitter, 0.0..=1.0, &percent);
 }
 
-pub(crate) fn colors(ui: &mut Ui, app: &mut App) {
+/// Where to choose a colour. Returns the new one.
+pub(crate) fn color_area(ui: &mut Ui, mut color: Hsv, size: egui::Vec2) -> Hsv {
     let look = look(ui);
-    let mut color = app.hsv();
-    let shades = drag_area(ui, vec2(look.panel, look.shades), |at| {
+    let shades = drag_area(ui, size, |at| {
         (color.s, color.v) = (at.x, 1.0 - at.y);
     });
-    let hues = drag_area(ui, vec2(look.panel, look.hues), |at| color.h = at.x);
-    if color != app.hsv() {
-        app.set_color(color);
-    }
+    let hues = drag_area(ui, vec2(size.x, look.hues), |at| color.h = at.x);
     let painter = ui.painter();
     gradient(painter, shades, 16, 16, |x, y| Hsv {
         s: x,
@@ -1401,6 +1666,15 @@ pub(crate) fn colors(ui: &mut Ui, app: &mut App) {
     };
     mark(shades.lerp_inside(vec2(color.s, 1.0 - color.v)), look.mark);
     mark(hues.lerp_inside(vec2(color.h, 0.5)), look.mark);
+    color
+}
+
+pub(crate) fn colors(ui: &mut Ui, app: &mut App) {
+    let look = look(ui);
+    let color = color_area(ui, app.hsv(), vec2(look.panel, look.shades));
+    if color != app.hsv() {
+        app.set_color(color);
+    }
 
     ui.horizontal(|ui| {
         swatch(ui, app.color(), vec2(BUTTON, 28.0), false);
@@ -1491,6 +1765,10 @@ pub(crate) fn layer_actions(
     let active = stack.active();
     let index = stack.index_of(active.id).expect("the active layer exists");
     let count = stack.layers().len();
+    // Folders go with everything in them.
+    let own = stack.range(index).len();
+    let spots = [true, false].map(|up| stack.next_spot(active.id, up));
+    let [above, below] = spots.map(|spot| spot.filter(|s| stack.can_move(active.id, *s)));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         let mut button = |name, icon, word, enabled, hint: &str| {
@@ -1511,26 +1789,38 @@ pub(crate) fn layer_actions(
         ) {
             app.layer(LayerOp::Add);
         }
-        if button("duplicate", Icon::Duplicate, "Copy", true, "Duplicate") {
+        let room = count + own <= LayerStack::MAX_LAYERS;
+        if button("duplicate", Icon::Duplicate, "Copy", room, "Duplicate") {
             app.layer(LayerOp::Duplicate);
         }
         let can_merge = stack.can_merge_down(active.id);
-        if button("merge", Icon::Merge, "Merge", can_merge, "Merge down") {
+        let hint = if active.is_folder() {
+            "Merge the folder into one layer"
+        } else {
+            "Merge down"
+        };
+        if button("merge", Icon::Merge, "Merge", can_merge, hint) {
             app.layer(LayerOp::MergeDown);
         }
-        if button("clear", Icon::Clear, "Clear", true, "Clear") {
+        let can_clear = stack.surface() != Surface::Folder;
+        if button("clear", Icon::Clear, "Clear", can_clear, "Clear") {
             app.layer(LayerOp::Clear);
         }
-        if button("delete", Icon::Delete, "Delete", count > 1, "Delete") {
+        if button("delete", Icon::Delete, "Delete", count > own, "Delete") {
             app.layer(LayerOp::Remove);
         }
-        if button("up", Icon::Up, "Up", index + 1 < count, "Move up") {
-            app.layer(LayerOp::MoveTo(index + 1));
-        }
-        if button("down", Icon::Down, "Down", index > 0, "Move down") {
-            app.layer(LayerOp::MoveTo(index.saturating_sub(1)));
+        for (name, icon, word, spot, hint) in [
+            ("up", Icon::Up, "Up", above, "Move up"),
+            ("down", Icon::Down, "Down", below, "Move down"),
+        ] {
+            if button(name, icon, word, spot.is_some(), hint)
+                && let Some(spot) = spot
+            {
+                app.layer(LayerOp::Move(active.id, spot));
+            }
         }
     });
+    folder_and_mask(ui, app, stack, rects);
 }
 
 pub(crate) fn layer_settings(
@@ -1542,18 +1832,16 @@ pub(crate) fn layer_settings(
     let look = look(ui);
     let active = stack.active();
     let mut edited = active.clone();
+    // Folders have no paint of their own.
+    let can_lock = !active.is_folder();
     let mut finished = false;
     ui.horizontal(|ui| {
         ui.label("Blend");
         let menu = egui::ComboBox::from_id_salt("blend mode")
-            .selected_text(blend_name(edited.blend))
+            .selected_text(blend_text(&edited))
             .width(if look.tablet { 240.0 } else { 180.0 })
             .height(420.0)
-            .show_ui(ui, |ui| {
-                for mode in BlendMode::ALL {
-                    ui.selectable_value(&mut edited.blend, mode, blend_name(mode));
-                }
-            });
+            .show_ui(ui, |ui| blend_choices(ui, &mut edited));
         rects.insert("blend", menu.response.rect);
     });
     let response = if look.tablet {
@@ -1568,10 +1856,14 @@ pub(crate) fn layer_settings(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let half = ((look.panel - 8.0) * 0.5).floor();
-            let clip = toggle_button(ui, edited.clip, "Clip to below", vec2(half, 48.0));
+            let width = if can_lock { half } else { look.panel };
+            let clip = toggle_button(ui, edited.clip, "Clip to below", vec2(width, 48.0));
             rects.insert("clip", clip.rect);
             if clip.clicked() {
                 edited.clip = !edited.clip;
+            }
+            if !can_lock {
+                return;
             }
             let lock = toggle_button(ui, edited.lock_alpha, "Lock shape", vec2(half, 48.0));
             rects.insert("lock shape", lock.rect);
@@ -1580,7 +1872,7 @@ pub(crate) fn layer_settings(
             }
         });
         ui.label(
-            egui::RichText::new("Clip: only above paint below. Lock: only on its own paint.")
+            egui::RichText::new(settings_hint(&edited))
                 .size(12.5)
                 .color(DIM),
         );
@@ -1592,9 +1884,10 @@ pub(crate) fn layer_settings(
             {
                 edited.clip = !edited.clip;
             }
-            if toggle_button(ui, edited.lock_alpha, "Lock shape", egui::Vec2::ZERO)
-                .on_hover_text("Paint only where this layer already has paint")
-                .clicked()
+            if can_lock
+                && toggle_button(ui, edited.lock_alpha, "Lock shape", egui::Vec2::ZERO)
+                    .on_hover_text("Paint only where this layer already has paint")
+                    .clicked()
             {
                 edited.lock_alpha = !edited.lock_alpha;
             }
@@ -1607,138 +1900,8 @@ pub(crate) fn layer_settings(
     finished
 }
 
-pub(crate) fn layer_list(
-    ui: &mut Ui,
-    app: &mut App,
-    stack: &LayerStack,
-    height: f32,
-    pictures: &mut LayerPictures,
-    rects: &mut HashMap<&'static str, Rect>,
-) -> bool {
-    let look = look(ui);
-    let active = stack.active();
-    let canvas = app.canvas_size();
-    let mut finished = false;
-    // By default only once a touch has been seen, which would be too late for the first swipe.
-    let mut scroll = egui::ScrollArea::vertical()
-        .scroll_source(egui::scroll_area::ScrollSource::ALL)
-        .max_height(height)
-        // Otherwise the panel stays as low as it was with fewer layers.
-        .min_scrolled_height(height);
-    if look.tablet {
-        scroll = scroll.auto_shrink(false);
-    }
-    scroll.show(ui, |ui| {
-        // On low screens there is hardly room for one layer, which matters more.
-        let first = height >= 3.0 * look.row;
-        if first {
-            picture_button(ui, app, rects);
-        }
-        for layer in stack.layers().iter().rev() {
-            let selected = layer.id == active.id;
-            let (eye, row) = layer_row(ui, layer, selected, canvas, pictures);
-            if selected {
-                rects.insert("layer eye", eye.rect);
-                rects.insert("layer row", row.rect);
-            }
-            let (eye, row) = (eye.clicked(), row.clicked());
-            if eye {
-                let visible = !layer.visible;
-                app.layer(LayerOp::Update(Layer {
-                    visible,
-                    ..layer.clone()
-                }));
-                finished = true;
-            } else if row && !selected {
-                app.layer(LayerOp::Select(layer.id));
-            }
-        }
-        finished |= background(ui, app, stack.background, rects);
-        if !first {
-            picture_button(ui, app, rects);
-        }
-    });
-    finished
-}
-
-fn picture_button(ui: &mut Ui, app: &mut App, rects: &mut HashMap<&'static str, Rect>) {
-    let size = vec2(ui.available_width(), look(ui).touch);
-    let button = egui::Button::new("Add a picture...").min_size(size);
-    let response = ui.add(button).on_hover_text("On a layer of its own");
-    rects.insert("picture layer", response.rect);
-    if response.clicked() {
-        app.file(FileRequest::AddPicture);
-    }
-}
-
-/// Returns the eye and the whole row, both of which can be clicked.
-fn layer_row(
-    ui: &mut Ui,
-    layer: &Layer,
-    selected: bool,
-    canvas: CanvasSize,
-    pictures: &mut LayerPictures,
-) -> (Response, Response) {
-    let look = look(ui);
-    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), look.row), Sense::click());
-    let eye_rect = Rect::from_min_size(rect.min, vec2(look.row, look.row));
-    let eye = ui.interact(eye_rect, row.id.with("eye"), Sense::click());
-    let painter = ui.painter();
-    if selected || row.hovered() {
-        let fill = if selected {
-            ACCENT.gamma_multiply(0.28)
-        } else {
-            RAISED
-        };
-        painter.rect_filled(rect, CornerRadius::same(8), fill);
-    }
-    let (icon, color) = if layer.visible {
-        (Icon::Shown, TEXT)
-    } else {
-        (Icon::Hidden, TEXT.gamma_multiply(0.45))
-    };
-    let eye_margin = if look.tablet { 17.0 } else { 11.0 };
-    icons::paint(painter, eye_rect.shrink(eye_margin), icon, color);
-    let mut x = eye_rect.right() + 4.0;
-    if layer.clip {
-        // A hook towards the layer it is clipped to.
-        let y = rect.center().y;
-        let hook = [(x, y - 5.0), (x, y + 4.0), (x + 7.0, y + 4.0)];
-        let hook = hook.map(|(x, y)| egui::pos2(x, y)).to_vec();
-        painter.add(egui::Shape::line(hook, Stroke::new(1.5, ACCENT)));
-        x += 14.0;
-    }
-    let side = if look.tablet { 48.0 } else { 36.0 };
-    let picture = egui::pos2(x + side * 0.5, rect.center().y);
-    let picture = Rect::from_center_size(picture, vec2(side, side));
-    pictures.show(ui, rect, picture, layer.id, canvas);
-    x = picture.right() + 8.0;
-    let room = rect.right() - 8.0 - x;
-    let name = shortened(&layer.name, if look.tablet { 15.0 } else { 14.0 }, room);
-    let name = painter.layout_job(name);
-    let mut details = Vec::new();
-    if layer.lock_alpha {
-        details.push("locked".to_string());
-    }
-    if layer.blend != BlendMode::Normal {
-        details.push(blend_name(layer.blend).to_string());
-    }
-    if layer.opacity < 1.0 {
-        details.push(percent(layer.opacity));
-    }
-    // Below the name, so that both have room next to the picture.
-    let two_lines = !details.is_empty();
-    let details = painter.layout_job(shortened(&details.join(", "), 12.0, room));
-    let below = if two_lines { details.size().y } else { 0.0 };
-    let top = rect.center().y - (name.size().y + below) * 0.5;
-    let at = egui::pos2(x, top + name.size().y);
-    painter.galley_with_override_text_color(egui::pos2(x, top), name, color);
-    painter.galley_with_override_text_color(at, details, color.gamma_multiply(0.7));
-    (eye, row)
-}
-
 /// Returns whether anything changed.
-fn background(
+pub(crate) fn background(
     ui: &mut Ui,
     app: &mut App,
     background: Background,
@@ -1937,7 +2100,7 @@ pub(crate) fn toggle_button(
     )
 }
 
-fn swatch(ui: &mut Ui, color: [f32; 3], size: egui::Vec2, selected: bool) -> Response {
+pub(crate) fn swatch(ui: &mut Ui, color: [f32; 3], size: egui::Vec2, selected: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let outline = if selected || response.hovered() {
         ACCENT
@@ -2143,7 +2306,7 @@ pub(crate) fn percent(value: f32) -> String {
     format!("{:.0}%", value * 100.0)
 }
 
-fn blend_name(mode: BlendMode) -> &'static str {
+pub(crate) fn blend_name(mode: BlendMode) -> &'static str {
     match mode {
         BlendMode::Normal => "Normal",
         BlendMode::Darken => "Darken",

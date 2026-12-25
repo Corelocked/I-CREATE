@@ -28,6 +28,8 @@ pub struct LayerPictures {
     near: Vec<LayerId>,
     /// In pixels, as the panel shows them.
     size: (u32, u32),
+    /// The layer that is on its way to another place in the list.
+    pub(crate) dragged: Option<LayerId>,
 }
 
 impl LayerPictures {
@@ -43,17 +45,27 @@ impl LayerPictures {
     }
 
     /// The whole canvas, as large as it fits into `room`. `row` is what can be scrolled away.
-    pub fn show(&mut self, ui: &Ui, row: Rect, room: Rect, layer: LayerId, canvas: CanvasSize) {
+    /// Masks are dark where they hide something. Returns where it is, if it can be seen.
+    pub fn show(
+        &mut self,
+        ui: &Ui,
+        row: Rect,
+        room: Rect,
+        layer: LayerId,
+        canvas: CanvasSize,
+        is_mask: bool,
+    ) -> Option<Rect> {
+        // Folders have none, so there may only be some close to what can be seen.
+        let scale = ui.ctx().pixels_per_point();
+        self.size = fitted(canvas, room.width() * scale, LEAST_SIDE * scale);
         let clip = ui.clip_rect();
         if !row.intersects(clip) {
             if row.intersects(clip.expand2(vec2(0.0, AHEAD * row.height()))) {
                 self.near.push(layer);
             }
-            return;
+            return None;
         }
         self.visible.push(layer);
-        let scale = ui.ctx().pixels_per_point();
-        self.size = fitted(canvas, room.width() * scale, LEAST_SIDE * scale);
         let size = vec2(self.size.0 as f32, self.size.1 as f32) / scale;
         let min = (room.center() - size * 0.5).round_to_pixels(scale);
         let rect = Rect::from_min_size(min, size);
@@ -68,12 +80,18 @@ impl LayerPictures {
         let painter = ui.painter();
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let cells = Rect::from_min_max(pos2(0.0, 0.0), repeats);
-        painter.image(checks.id(), rect, cells, Color32::WHITE);
+        if is_mask {
+            // They are black paint, on white.
+            painter.rect_filled(rect, CornerRadius::ZERO, Color32::WHITE);
+        } else {
+            painter.image(checks.id(), rect, cells, Color32::WHITE);
+        }
         if let Some(&texture) = self.textures.get(&layer) {
             painter.image(texture, rect, whole, Color32::WHITE);
         }
         let line = Stroke::new(1.0, Color32::from_gray(110));
         painter.rect_stroke(rect, CornerRadius::ZERO, line, StrokeKind::Outside);
+        Some(rect)
     }
 }
 

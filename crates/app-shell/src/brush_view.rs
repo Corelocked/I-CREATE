@@ -1,8 +1,12 @@
+use crate::brush_list::{
+    Place, folder_choice, has_headings, heading, heading_height, is_renaming, move_menu,
+    new_folder, paint_star,
+};
 use crate::brush_preview::{STROKE_SIZE, STROKES_PER_FRAME, for_preview};
 use crate::gallery_view::{DIM, EDGE, GAP, PAGE, fill, fit, main_button};
 use crate::ui::{ACCENT, RAISED, SURFACE, TEXT, brush_settings, list, look, remove_button};
-use crate::ui::{percent, swipeable_setting, tip_settings};
-use crate::{App, FileRequest};
+use crate::ui::{percent, swipeable_setting, tip_settings, toggle_button};
+use crate::{App, FileRequest, Group};
 use brush_engine::Brush;
 use brush_io::BrushId;
 use document_io::Picture;
@@ -105,6 +109,12 @@ impl Filter {
     }
 }
 
+/// What was pressed on a card.
+enum Press {
+    Card,
+    Star,
+}
+
 /// The page with all brushes.
 #[derive(Default)]
 pub struct BrushView {
@@ -115,6 +125,8 @@ pub struct BrushView {
     shown: Option<BrushId>,
     /// On narrow tablet screens, whether the bottom sheet is expanded to show settings.
     raised: bool,
+    /// Several are chosen, to do something with all of them.
+    several: Option<Vec<BrushId>>,
     /// Where things are, for tests.
     rects: HashMap<String, Rect>,
 }
@@ -137,6 +149,7 @@ impl BrushView {
 
     pub fn hide(&mut self) {
         self.raised = false;
+        self.several = None;
         self.rects.clear();
     }
 
@@ -228,6 +241,11 @@ impl BrushView {
         if look.tablet {
             ui.label(RichText::new(IMPORT_HINT).size(13.0).color(DIM));
         }
+        if self.several.is_some() {
+            self.with_several(ui, app);
+            ui.separator();
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             let search = egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Search")
@@ -260,8 +278,82 @@ impl BrushView {
                     self.filter = filter;
                 }
             }
+            for (text, hint) in [
+                ("New folder", "To sort brushes into"),
+                ("Select", "Move or delete several brushes at once"),
+            ] {
+                let response = ui
+                    .add(egui::Button::new(text).min_size(vec2(48.0, look.touch)))
+                    .on_hover_text(hint);
+                self.mark(text, response.rect);
+                if response.clicked() && text == "Select" {
+                    self.several = Some(Vec::new());
+                } else if response.clicked() {
+                    self.reveal();
+                    new_folder(ui, app, Place::Heading);
+                }
+            }
         });
         ui.separator();
+    }
+
+    /// What can be done with several brushes, instead of the filters.
+    fn with_several(&mut self, ui: &mut Ui, app: &mut App) {
+        let look = look(ui);
+        let mut ids = self.several.clone().unwrap_or_default();
+        // Some may have been deleted with their folder.
+        ids.retain(|id| app.shelf.brushes().iter().any(|(other, _)| other == id));
+        let mut rects = HashMap::new();
+        let mut done = false;
+        ui.horizontal_wrapped(|ui| {
+            let text = match ids.len() {
+                0 => "Tap the brushes".into(),
+                count => format!("{count} selected"),
+            };
+            ui.label(RichText::new(text).strong());
+            ui.add_enabled_ui(!ids.is_empty(), |ui| {
+                let size = vec2(48.0, look.touch);
+                let mut button = |ui: &mut Ui, name, text| {
+                    let response = ui.add(egui::Button::new(text).min_size(size));
+                    rects.insert(name, response.rect);
+                    response
+                };
+                let to_folder = button(ui, "move several", "Move to...");
+                let all_on = ids.iter().all(|id| app.shelf.is_favourite(*id));
+                let text = if all_on && !ids.is_empty() {
+                    "No favourites"
+                } else {
+                    "Favourites"
+                };
+                if button(ui, "several favourites", text).clicked() {
+                    for id in &ids {
+                        app.shelf.set_favourite(*id, !all_on);
+                    }
+                }
+                for (name, text, up) in
+                    [("several up", "Up", true), ("several down", "Down", false)]
+                {
+                    if button(ui, name, text).clicked() {
+                        app.shelf.shift(&ids, up);
+                    }
+                }
+                done |= move_menu(app, &look, &ids, &to_folder, Place::Heading, &mut rects);
+                ui.spacing_mut().interact_size.y = look.touch;
+                let (response, confirmed) = remove_button(ui, "several brushes");
+                rects.insert("remove several", response.rect);
+                if confirmed {
+                    app.shelf.remove_all(&ids);
+                    ids.clear();
+                }
+            });
+            let response = toggle_button(ui, true, "Done", vec2(56.0, look.touch));
+            rects.insert("done with several", response.rect);
+            done |= response.clicked();
+        });
+        self.several = (!done).then_some(ids);
+        for (name, rect) in rects {
+            self.mark(name, rect);
+        }
     }
 
     fn includes(&self, brush: &Brush) -> bool {
@@ -280,56 +372,136 @@ impl BrushView {
         }
     }
 
-    fn cards(&mut self, ui: &mut Ui, app: &mut App) {
+    /// What to show, below headings if there is more than one group.
+    fn sections(&self, app: &App) -> Vec<(Group, Vec<usize>)> {
+        if self.search.trim().is_empty() && self.filter == Filter::All {
+            return app.shelf.grouped();
+        }
         let brushes = app.shelf.brushes().iter().enumerate();
-        let found: Vec<usize> = brushes
-            .filter(|(_, (_, brush))| self.includes(brush))
-            .map(|(index, _)| index)
-            .collect();
-        if found.is_empty() {
+        let found = brushes.filter(|(_, (_, brush))| self.includes(brush));
+        vec![(Group::Loose, found.map(|(index, _)| index).collect())]
+    }
+
+    fn cards(&mut self, ui: &mut Ui, app: &mut App) {
+        let chosen = app.shelf.id();
+        let is_new = self.shown.replace(chosen) != Some(chosen);
+        if is_new {
+            app.shelf.unfold_to(chosen);
+        }
+        let sections = self.sections(app);
+        if sections.iter().all(|(_, found)| found.is_empty()) {
             ui.label("There is no brush like that.");
             return;
         }
-        let chosen = app.shelf.id();
-        let is_new = self.shown.replace(chosen) != Some(chosen);
-        let mut clicked = None;
+        let headings = has_headings(&sections);
+        let mut pressed = None;
+        let mut rects = HashMap::new();
         egui::ScrollArea::vertical()
             .id_salt("brush cards")
             .scroll_source(egui::scroll_area::ScrollSource::ALL)
             .auto_shrink(false)
             .show(ui, |ui| {
-                let width = ui.available_width() - 14.0;
-                let columns = ((width + GAP) / (CARD + GAP)).round().max(1.0);
-                let width = (width - GAP * (columns - 1.0)) / columns;
+                let full = ui.available_width() - 14.0;
+                let columns = ((full + GAP) / (CARD + GAP)).round().max(1.0);
+                let width = (full - GAP * (columns - 1.0)) / columns;
                 let (sample_width, sample_height) = STROKE_SIZE;
                 let height = width * sample_height as f32 / sample_width as f32 + 34.0;
                 let columns = columns as usize;
-                let rows = found.len().div_ceil(columns);
-                let all = vec2(ui.available_width(), rows as f32 * (height + GAP) + EDGE);
+                let title = if headings {
+                    heading_height(&look(ui)) + GAP
+                } else {
+                    0.0
+                };
+                let shown = |app: &App, group, count: usize| {
+                    let open = !headings || app.shelf.is_open(group);
+                    if open { count } else { 0 }
+                };
+                let rows = |count: usize| count.div_ceil(columns) as f32 * (height + GAP);
+                let all: f32 = (sections.iter())
+                    .map(|(group, found)| title + rows(shown(app, *group, found.len())))
+                    .sum();
+                let all = vec2(ui.available_width(), all + EDGE);
                 let (all, _) = ui.allocate_exact_size(all, Sense::hover());
-                for (place, &index) in found.iter().enumerate() {
-                    let (row, column) = (place / columns, place % columns);
-                    let at = vec2(column as f32 * (width + GAP), row as f32 * (height + GAP));
-                    let rect = Rect::from_min_size(all.min + at, vec2(width, height));
-                    let (id, brush) = &app.shelf.brushes()[index];
-                    if *id == chosen && is_new {
-                        let at_once = egui::style::ScrollAnimation::none();
-                        ui.scroll_to_rect_animation(rect.expand(GAP), None, at_once);
+                let mut top = all.top();
+                for (section, (group, found)) in sections.iter().enumerate() {
+                    let shown = shown(app, *group, found.len());
+                    if headings {
+                        let size = vec2(full, title - GAP);
+                        let rect = Rect::from_min_size(pos2(all.left(), top), size);
+                        if ui.is_rect_visible(rect) || is_renaming(ui, *group) {
+                            heading(ui, app, *group, found.len(), rect, &mut rects);
+                        }
+                        top += title;
                     }
-                    // The others are not drawn, so that hundreds of them take no time.
-                    if ui.is_rect_visible(rect) && self.card(ui, rect, *id, brush, *id == chosen) {
-                        clicked = Some(index);
+                    let is_home = !matches!(group, Group::Favourites | Group::Recent);
+                    for (place, &index) in found.iter().take(shown).enumerate() {
+                        let (row, column) = (place / columns, place % columns);
+                        let at = vec2(column as f32 * (width + GAP), row as f32 * (height + GAP));
+                        let min = pos2(all.left(), top) + at;
+                        let rect = Rect::from_min_size(min, vec2(width, height));
+                        // The menu of a folder may just have deleted some.
+                        let Some((id, _)) = app.shelf.brushes().get(index) else {
+                            continue;
+                        };
+                        let id = *id;
+                        if id == chosen && is_new && is_home {
+                            let at_once = egui::style::ScrollAnimation::none();
+                            ui.scroll_to_rect_animation(rect.expand(GAP), None, at_once);
+                        }
+                        // The others are not drawn, so that hundreds of them take no time.
+                        if ui.is_rect_visible(rect)
+                            && let Some(press) = self.card(ui, rect, section, index, app)
+                        {
+                            pressed = Some((id, press));
+                        }
                     }
+                    top += rows(shown);
                 }
             });
-        if let Some(index) = clicked {
-            app.choose_brush(index);
-            self.shown = Some(app.shelf.id());
+        for (name, rect) in rects {
+            self.mark(name, rect);
+        }
+        match pressed {
+            Some((id, Press::Star)) => {
+                app.shelf.set_favourite(id, !app.shelf.is_favourite(id));
+                ui.ctx().request_repaint();
+            }
+            Some((id, Press::Card)) => match &mut self.several {
+                Some(ids) if ids.contains(&id) => ids.retain(|other| *other != id),
+                Some(ids) => ids.push(id),
+                None => {
+                    let index = (app.shelf.brushes().iter()).position(|(other, _)| *other == id);
+                    app.choose_brush(index.unwrap_or(0));
+                    self.shown = Some(app.shelf.id());
+                }
+            },
+            None => {}
         }
     }
 
-    fn card(&mut self, ui: &Ui, rect: Rect, id: BrushId, brush: &Brush, chosen: bool) -> bool {
-        let response = ui.interact(rect, egui::Id::unique(("brush card", id.0)), Sense::click());
+    fn card(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        section: usize,
+        index: usize,
+        app: &App,
+    ) -> Option<Press> {
+        let (id, brush) = &app.shelf.brushes()[index];
+        let id = *id;
+        let chosen = match &self.several {
+            Some(ids) => ids.contains(&id),
+            None => id == app.shelf.id(),
+        };
+        // The same brush can be in several groups.
+        let card = egui::Id::unique(("brush card", section, id.0));
+        let response = ui.interact(rect, card, Sense::click());
+        let side = look(ui).touch;
+        let star = Rect::from_min_size(rect.right_top() - vec2(side, 0.0), vec2(side, side));
+        let star = ui.interact(star, card.with("star"), Sense::click());
+        if id == app.shelf.id() {
+            self.mark("star on page", star.rect);
+        }
         self.mark(brush.name.clone(), rect);
         let painter = ui.painter();
         let color = if response.hovered() && !chosen {
@@ -371,7 +543,12 @@ impl BrushView {
             Stroke::new(1.0, RAISED)
         };
         painter.rect_stroke(rect, CornerRadius::same(12), line, StrokeKind::Inside);
-        response.clicked()
+        paint_star(ui, star.rect, app.shelf.is_favourite(id), star.hovered());
+        if star.clicked() {
+            Some(Press::Star)
+        } else {
+            response.clicked().then_some(Press::Card)
+        }
     }
 
     /// The large sample of the chosen brush.
@@ -473,6 +650,7 @@ impl BrushView {
             let height = rest.bottom() - ui.cursor().top();
             let mut rects = HashMap::new();
             list(ui, "settings on page", height, |ui| {
+                folder_choice(ui, app, &mut rects);
                 tip_settings(ui, app, &mut rects);
                 let brush = app.shelf.brush_mut();
                 // Every step of the slider makes it larger by the same share.
@@ -484,6 +662,7 @@ impl BrushView {
                 }
                 swipeable_setting(ui, "Opacity", &mut brush.opacity, 0.01..=1.0, percent);
                 brush_settings(ui, brush, &mut rects);
+                crate::maker::page_settings(ui, brush, &mut rects);
             });
             for (name, rect) in rects {
                 self.mark(name, rect);

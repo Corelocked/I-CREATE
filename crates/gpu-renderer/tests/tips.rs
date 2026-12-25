@@ -54,6 +54,7 @@ fn tap(size: f32, angle: f32, tip: &Arc<TipImage>) -> Vec<u8> {
         tip: Some(tip.clone()),
         grain: None,
         sheet: None,
+        effects: Default::default(),
     };
     r.canvas.begin_stroke(&r.gpu, paint);
     r.canvas.add_dabs(&dabs);

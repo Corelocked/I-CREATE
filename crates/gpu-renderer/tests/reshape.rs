@@ -1,6 +1,6 @@
 //! Cropping and resizing the whole canvas.
 
-use brush_engine::{Brush, Paint, Stroke, StrokePoint};
+use brush_engine::{Brush, Effects, Paint, Stroke, StrokePoint};
 use core_engine::{CanvasSize, LayerId, Selection, TileCoord, TileId};
 use glam::{Affine2, IVec2, Vec2, ivec2, vec2};
 use gpu_renderer::{GpuContext, Renderer, TileBudget, wgpu};
@@ -17,6 +17,7 @@ const RED: Paint = Paint {
     tip: None,
     grain: None,
     sheet: None,
+    effects: Effects::NONE,
 };
 
 fn renderer_of(size: CanvasSize, gpu_tiles: u32, undo_gpu_tiles: usize) -> Renderer {
@@ -624,4 +625,27 @@ fn any_order_of_steps_can_be_undone() {
     }
     println!("{done} steps, {refused} refused");
     assert!(refused > 5 && done > 100);
+}
+
+#[test]
+fn mirroring_says_where_everything_went() {
+    let mut r = renderer(64);
+    let across = Affine2::from_scale_angle_translation(vec2(-1.0, 1.0), 0.0, vec2(600.0, 0.0));
+    let over = Affine2::from_scale_angle_translation(vec2(1.0, -1.0), 0.0, vec2(0.0, 300.0));
+    assert_eq!(SIZE, CanvasSize::new(600, 300));
+    for (vertical, change) in [(false, across), (true, over)] {
+        r.canvas.flip(&r.gpu, vertical).unwrap();
+        assert_eq!(r.canvas.take_reshaped(), Some(change));
+        assert!(r.canvas.undo(&r.gpu));
+        assert_eq!(r.canvas.take_reshaped(), Some(change));
+        assert!(r.canvas.redo(&r.gpu));
+        assert_eq!(r.canvas.take_reshaped(), Some(change));
+    }
+    // Several at once are one change.
+    r.canvas.flip(&r.gpu, false).unwrap();
+    r.canvas
+        .crop(&r.gpu, ivec2(10, 20), CanvasSize::new(100, 100))
+        .unwrap();
+    let both = Affine2::from_translation(vec2(-10.0, -20.0)) * across;
+    assert_eq!(r.canvas.take_reshaped(), Some(both));
 }

@@ -26,6 +26,10 @@ final class CanvasView extends SurfaceView implements SurfaceHolder.Callback {
     private final HashMap<Long, int[]> held = new HashMap<>();
     private RectF textField;
     private int keyboardHeight;
+    /** Whether the field has room for several lines. */
+    private boolean severalLines;
+    /** What the keyboard has written of a word that it may still change. */
+    private String announced = "";
 
     CanvasView(MainActivity context, long engine) {
         super(context);
@@ -119,6 +123,8 @@ final class CanvasView extends SurfaceView implements SurfaceHolder.Callback {
                 send(event, index, -1, palm ? NativeEngine.CANCEL : NativeEngine.UP);
                 held.remove(key(event, index));
                 if (textField != null) {
+                    // Something else may be written now, or somewhere else.
+                    leaveWord();
                     // It may have been put away while the field stayed active.
                     showKeyboard();
                 }
@@ -223,8 +229,25 @@ final class CanvasView extends SurfaceView implements SurfaceHolder.Callback {
             showKeyboard();
         } else if (field == null && had) {
             keyboard().hideSoftInputFromWindow(getWindowToken(), 0);
+            keyboard().restartInput(this);
         }
         stayVisible();
+    }
+
+    void setSeveralLines(boolean several) {
+        if (severalLines != several) {
+            severalLines = several;
+            announced = "";
+            keyboard().restartInput(this);
+        }
+    }
+
+    /** From now on the keyboard must not change what it wrote before. */
+    private void leaveWord() {
+        if (!announced.isEmpty()) {
+            announced = "";
+            keyboard().restartInput(this);
+        }
     }
 
     /** How much of the window it covers. */
@@ -249,31 +272,45 @@ final class CanvasView extends SurfaceView implements SurfaceHolder.Callback {
 
     private void showKeyboard() {
         requestFocus();
+        keyboard().restartInput(this);
         keyboard().showSoftInput(this, 0);
     }
 
     @Override
     public boolean onCheckIsTextEditor() {
-        return true;
+        // Otherwise the shortcuts of a real keyboard would bring up the one on the screen.
+        return textField != null;
     }
 
     @Override
     public InputConnection onCreateInputConnection(EditorInfo info) {
-        // Keyboards write finished letters into these, without suggestions.
-        info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
-        info.imeOptions = EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_FULLSCREEN
-                | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+        announced = "";
+        if (textField == null) {
+            return null;
+        }
+        info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        info.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+        if (severalLines) {
+            // With a key for new lines, emoji, and every language the keyboard knows.
+            info.inputType |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+            info.imeOptions |= EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_ENTER_ACTION;
+        } else {
+            // Keyboards write finished letters into these.
+            info.inputType |= InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            info.imeOptions |= EditorInfo.IME_ACTION_DONE;
+        }
         return new BaseInputConnection(this, false) {
             /** Some keyboards only announce a word before they finish it. */
-            private String announced = "";
-
             private void replace(CharSequence text) {
                 String now = text.toString();
                 int same = 0;
                 while (same < Math.min(now.length(), announced.length())
                         && now.charAt(same) == announced.charAt(same)) {
                     same++;
+                }
+                // Never half of an emoji.
+                if (same > 0 && Character.isHighSurrogate(now.charAt(same - 1))) {
+                    same--;
                 }
                 erase(announced.codePointCount(same, announced.length()));
                 now.substring(same).codePoints().forEach(c -> type(c));
@@ -302,8 +339,16 @@ final class CanvasView extends SurfaceView implements SurfaceHolder.Callback {
             @Override
             public boolean deleteSurroundingText(int before, int after) {
                 erase(before);
+                for (int i = 0; i < after; i++) {
+                    key(2, false);
+                }
                 announced = "";
                 return true;
+            }
+
+            @Override
+            public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+                return deleteSurroundingText(before, after);
             }
 
             @Override
@@ -341,6 +386,7 @@ final class CanvasView extends SurfaceView implements SurfaceHolder.Callback {
         if (event.isSystem() || (key == 0 && action == 0 && character == 0)) {
             return super.onKeyDown(code, event);
         }
+        leaveWord();
         // The engine uses the letter while something is being typed, and else the action.
         NativeEngine.nativeKey(engine, key == 0 ? character : 0, key, action, shift);
         return true;
@@ -357,6 +403,8 @@ final class CanvasView extends SurfaceView implements SurfaceHolder.Callback {
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER: return 7;
             case KeyEvent.KEYCODE_TAB: return 8;
+            case KeyEvent.KEYCODE_DPAD_UP: return 9;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return 10;
             default: return 0;
         }
     }
@@ -366,6 +414,9 @@ final class CanvasView extends SurfaceView implements SurfaceHolder.Callback {
             case KeyEvent.KEYCODE_Z: return shift ? 2 : 1;
             case KeyEvent.KEYCODE_Y: return 2;
             case KeyEvent.KEYCODE_S: return 3;
+            case KeyEvent.KEYCODE_C: return shift ? 11 : 8;
+            case KeyEvent.KEYCODE_X: return 9;
+            case KeyEvent.KEYCODE_V: return 10;
             default: return 0;
         }
     }

@@ -6,8 +6,8 @@
 mod video;
 
 use app_shell::{
-    Action, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent, KeyPress, ShellRequest,
-    SurfaceInfo,
+    Action, Copying, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent, KeyPress,
+    NOTHING_TO_PASTE, Pasted, ShellRequest, SurfaceInfo,
 };
 use core_engine::{InputSample, Phase, PointerButton, Tool};
 use glam::Vec2;
@@ -76,6 +76,12 @@ impl Java {
             ShellRequest::ShowFile(file) => ask(5, &path(&file)),
             ShellRequest::Quit => ask(6, ""),
             ShellRequest::ChoosePicture => ask(7, ""),
+            ShellRequest::CopyFile(file) => ask(8, &path(&file)),
+            ShellRequest::Paste => ask(9, ""),
+            ShellRequest::Share(file) => ask(10, &path(&file)),
+            ShellRequest::ChooseReference => ask(11, ""),
+            ShellRequest::ChooseFonts => ask(13, ""),
+            ShellRequest::KeyboardLines(lines) => ask(14, if lines { "several" } else { "" }),
             ShellRequest::Keyboard(field) => {
                 let [left, top, right, bottom] = field.unwrap_or_default();
                 let mut values = vec![JValue::Bool(field.is_some() as jboolean)];
@@ -85,8 +91,10 @@ impl Java {
             // The outbox is used for these.
             ShellRequest::ChooseFileToSave(_)
             | ShellRequest::ChooseFileToExport(_)
+            | ShellRequest::ChooseFileToExportPhotoshop(_)
             | ShellRequest::ChooseFileToSaveVideo(_)
-            | ShellRequest::ChooseFileToExportBrush(_) => {
+            | ShellRequest::ChooseFileToExportBrush(_)
+            | ShellRequest::Copy(_) => {
                 log::error!("not expected: {request:?}");
             }
         }
@@ -172,12 +180,12 @@ pub extern "system" fn Java_dev_icreate_NativeEngine_nativeCreate<'a>(
 fn report_panics(java: Arc<Java>) {
     std::panic::set_hook(Box::new(move |info| {
         log::error!("{info}");
-        // The search for QR codes gives up like this on odd pictures, and so may the thread that
-        // reads those for layers, which is taken care of.
+        // The search for QR codes gives up like this on odd pictures, and so may the threads that
+        // read those for layers, and fonts, which is taken care of.
         let expected = info
             .location()
             .is_some_and(|place| place.file().contains("rqrr"))
-            || std::thread::current().name() == Some("picture");
+            || matches!(std::thread::current().name(), Some("picture" | "fonts"));
         if !expected {
             java.failed(&info.to_string());
         }
@@ -421,6 +429,8 @@ pub unsafe extern "system" fn Java_dev_icreate_NativeEngine_nativeKey<'a>(
             6 => Some(EditKey::End),
             7 => Some(EditKey::Enter),
             8 => Some(EditKey::Tab),
+            9 => Some(EditKey::Up),
+            10 => Some(EditKey::Down),
             _ => None,
         },
         shift: shift != 0,
@@ -432,6 +442,10 @@ pub unsafe extern "system" fn Java_dev_icreate_NativeEngine_nativeKey<'a>(
             5 => Some(Action::NextBrush),
             6 => Some(Action::SmallerBrush),
             7 => Some(Action::BiggerBrush),
+            8 => Some(Action::Copy(Copying::Layer)),
+            9 => Some(Action::Copy(Copying::Cut)),
+            10 => Some(Action::Paste),
+            11 => Some(Action::Copy(Copying::All)),
             _ => None,
         },
     };
@@ -468,6 +482,12 @@ pub unsafe extern "system" fn Java_dev_icreate_NativeEngine_nativeFile<'a>(
         (3, Some(path)) => FileCommand::SetTip(path),
         (4, _) => FileCommand::Back,
         (7, Some(path)) => FileCommand::AddPicture(path),
+        (8, _) => FileCommand::Copied(Ok(())),
+        (9, Some(path)) => FileCommand::Pasted(Ok(Pasted::File(path))),
+        (9, None) => FileCommand::Pasted(Err(NOTHING_TO_PASTE.into())),
+        (11, Some(path)) => FileCommand::SetReference(path),
+        (12, Some(path)) => FileCommand::Shared(path),
+        (13, Some(_)) => FileCommand::ImportFonts(files),
         _ => FileCommand::Cancelled,
     };
     // SAFETY: guaranteed by the caller.

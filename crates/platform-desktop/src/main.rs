@@ -1,5 +1,12 @@
 //! Desktop shell: a winit window that forwards events to the shared engine.
 
+#[cfg(windows)]
+mod clipboard;
+#[cfg(not(windows))]
+#[path = "no_clipboard.rs"]
+mod clipboard;
+#[cfg(windows)]
+mod dib;
 mod files;
 mod options;
 #[cfg(windows)]
@@ -8,8 +15,8 @@ mod pen;
 mod video;
 
 use app_shell::{
-    Action, BenchReport, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent, Interface,
-    KeyPress, SelectionOp, ShellRequest, SurfaceInfo, ToolMode,
+    Action, BenchReport, Copying, EditKey, EngineConfig, EngineHandle, FileCommand, InputEvent,
+    Interface, KeyPress, SelectionOp, ShellRequest, SurfaceInfo, ToolMode,
 };
 use core_engine::{CanvasSize, InputSample, Phase, PointerButton, Tool};
 use glam::Vec2;
@@ -149,6 +156,15 @@ impl Running {
             (false, false) => {}
         }
         Ok(())
+    }
+
+    fn type_text(&self, text: &str) {
+        for letter in text.chars().filter(|c| !c.is_control()) {
+            self.engine.input(InputEvent::Key(KeyPress {
+                text: Some(letter),
+                ..KeyPress::default()
+            }));
+        }
     }
 
     fn destroy_surface(&mut self) -> Option<u64> {
@@ -384,6 +400,10 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else {
+                    // From the emoji panel, for example.
+                    if event.state.is_pressed() {
+                        running.type_text(event.text.as_deref().unwrap_or_default());
+                    }
                     return;
                 };
                 if code == KeyCode::Space {
@@ -393,7 +413,9 @@ impl ApplicationHandler<UserEvent> for Shell {
                     return;
                 }
                 let ctrl = self.modifiers.control_key();
-                let text = event.text.as_ref().and_then(|text| text.chars().next());
+                let text = event.text.as_deref().unwrap_or_default();
+                let mut letters = text.chars();
+                let text = letters.next();
                 let press = KeyPress {
                     text: text.filter(|c| !ctrl && !c.is_control()),
                     key: edit_key(code).filter(|_| !ctrl),
@@ -402,6 +424,10 @@ impl ApplicationHandler<UserEvent> for Shell {
                 };
                 if press != KeyPress::default() {
                     running.engine.input(InputEvent::Key(press));
+                }
+                if !ctrl {
+                    // Dead keys can write two at once.
+                    running.type_text(letters.as_str());
                 }
             }
             WindowEvent::CursorLeft { .. } => running.engine.input(InputEvent::PointerLeft),
@@ -486,6 +512,10 @@ fn shortcut(code: KeyCode, modifiers: ModifiersState, repeat: bool) -> Option<Ac
         _ if repeat => return None,
         KeyCode::KeyS if ctrl && shift => Action::SaveAs,
         KeyCode::KeyS if ctrl => Action::Save,
+        KeyCode::KeyC if ctrl && shift => Action::Copy(Copying::All),
+        KeyCode::KeyC if ctrl => Action::Copy(Copying::Layer),
+        KeyCode::KeyX if ctrl => Action::Copy(Copying::Cut),
+        KeyCode::KeyV if ctrl => Action::Paste,
         KeyCode::KeyO if ctrl => Action::OpenFile,
         KeyCode::KeyE if ctrl => Action::Export,
         KeyCode::KeyA if ctrl => Action::Selection(SelectionOp::All),
@@ -497,6 +527,7 @@ fn shortcut(code: KeyCode, modifiers: ModifiersState, repeat: bool) -> Option<Ac
         KeyCode::Enter => Action::Confirm,
         KeyCode::KeyL => Action::UseTool(ToolMode::Lasso),
         KeyCode::KeyW => Action::UseTool(ToolMode::Wand),
+        KeyCode::KeyG if shift => Action::UseTool(ToolMode::Gradient),
         KeyCode::KeyG => Action::UseTool(ToolMode::Fill),
         KeyCode::KeyV => Action::UseTool(ToolMode::Move),
         KeyCode::KeyM => Action::MirrorView,
@@ -519,6 +550,8 @@ fn edit_key(code: KeyCode) -> Option<EditKey> {
         KeyCode::Delete => EditKey::Delete,
         KeyCode::ArrowLeft => EditKey::Left,
         KeyCode::ArrowRight => EditKey::Right,
+        KeyCode::ArrowUp => EditKey::Up,
+        KeyCode::ArrowDown => EditKey::Down,
         KeyCode::Home => EditKey::Home,
         KeyCode::End => EditKey::End,
         KeyCode::Enter | KeyCode::NumpadEnter => EditKey::Enter,

@@ -136,6 +136,9 @@ pub fn read(bytes: &[u8], room: Room, stop: &AtomicBool) -> Result<Photo, String
         Some(Kind::Png) => read_png(bytes, room, stop),
         Some(Kind::Jpeg) => read_jpeg(bytes, room, stop),
         Some(Kind::Webp) => read_webp(bytes, room, stop),
+        Some(Kind::Other("Photoshop")) => Err(
+            "it is a Photoshop file. Choose Open to get an artwork with all of its layers".into(),
+        ),
         Some(Kind::Other(name)) => Err(format!(
             "{name} pictures cannot be read here. Save it as a PNG or JPEG first"
         )),

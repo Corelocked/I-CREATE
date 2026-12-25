@@ -1,13 +1,15 @@
 use crate::palette::read_palettes;
-use crate::{EXTENSION, Error, Palette, read_brushes, write_brushes};
+use crate::{EXTENSION, Error, Gradients, Groups, Palette, read_brushes, write_brushes};
 use brush_engine::Brush;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Also the name of the brush's file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BrushId(pub u64);
 
 /// A folder with one file per brush, so that a damaged file costs one brush, with their order
@@ -24,6 +26,11 @@ pub struct Opened {
     /// For the next brush. Not used by any file, readable or not.
     pub next: u64,
     pub palettes: Vec<Palette>,
+    /// How the brushes are sorted. Only about those that are there.
+    pub groups: Groups,
+    pub gradients: Gradients,
+    /// How many of the built-in brushes were put here so far, or none of them if it is new.
+    pub presets: usize,
     /// The brushes of the [`TOOLS`]. `None` if there was never another than the plain one.
     pub tools: [Option<Brush>; TOOLS.len()],
     /// One for each file that could not be read. Those files are left alone.
@@ -31,7 +38,11 @@ pub struct Opened {
 }
 
 const ORDER: &str = "order.json";
+/// How many of the built-in brushes there were, as new versions of the app add some.
+const PRESETS: &str = "presets.json";
 const PALETTES: &str = "palettes.json";
+const GROUPS: &str = "folders.json";
+const GRADIENTS: &str = "gradients.json";
 /// What has a brush of its own, in a file with this name instead of a number.
 pub const TOOLS: [&str; 4] = ["eraser", "smudge", "blur", "liquify"];
 
@@ -70,17 +81,34 @@ impl Library {
             }),
             Err(_) => Vec::new(),
         };
+        let mut groups: Groups = read_json(folder, GROUPS, &mut problems);
+        groups.tidy(&found.keys().copied().collect());
+        let mut gradients: Gradients = read_json(folder, GRADIENTS, &mut problems);
+        gradients.tidy();
         let tools = TOOLS.map(|tool| {
             let path = folder.join(format!("{tool}.{EXTENSION}"));
             let brush = path.exists().then(|| read_one(&path))?;
             brush.map_err(|e| problems.push(e)).ok()
         });
-        if order.is_none() && next == 1 {
+        let is_new = order.is_none() && next == 1;
+        // Libraries without the file are from before there were more of them.
+        let presets = match std::fs::read(folder.join(PRESETS)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(usize::MAX),
+            Err(_) if is_new => 0,
+            // The first start of one without an order was cut short.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && order.is_none() => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Brush::FIRST_PRESETS,
+            Err(_) => usize::MAX,
+        };
+        if is_new {
             return Ok(Opened {
                 library,
                 brushes: None,
                 next,
                 palettes,
+                groups,
+                gradients,
+                presets,
                 tools,
                 problems,
             });
@@ -97,6 +125,9 @@ impl Library {
             brushes: Some(brushes),
             next,
             palettes,
+            groups,
+            gradients,
+            presets,
             tools,
             problems,
         })
@@ -127,8 +158,21 @@ impl Library {
         self.replace(ORDER, &serde_json::to_vec(&ids)?)
     }
 
+    /// See [`Opened::presets`].
+    pub fn save_presets(&self, count: usize) -> Result<(), Error> {
+        self.replace(PRESETS, &serde_json::to_vec(&count)?)
+    }
+
     pub fn save_palettes(&self, palettes: &[Palette]) -> Result<(), Error> {
         self.replace(PALETTES, &serde_json::to_vec(palettes)?)
+    }
+
+    pub fn save_groups(&self, groups: &Groups) -> Result<(), Error> {
+        self.replace(GROUPS, &serde_json::to_vec(groups)?)
+    }
+
+    pub fn save_gradients(&self, gradients: &Gradients) -> Result<(), Error> {
+        self.replace(GRADIENTS, &serde_json::to_vec(gradients)?)
     }
 
     /// The old file stays until the new one is complete.
@@ -146,6 +190,23 @@ impl Library {
         }
         Ok(saved?)
     }
+}
+
+/// Nothing special if there is none, or if it is damaged.
+fn read_json<T: DeserializeOwned + Default>(
+    folder: &Path,
+    name: &str,
+    problems: &mut Vec<Error>,
+) -> T {
+    let Ok(bytes) = std::fs::read(folder.join(name)) else {
+        return T::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        problems.push(e.into());
+        // It is written anew with the next change, so keep what someone may still want.
+        let _ = std::fs::write(folder.join(format!("{name}.damaged")), &bytes);
+        T::default()
+    })
 }
 
 fn read_one(path: &Path) -> Result<Brush, Error> {
@@ -177,9 +238,10 @@ mod tests {
         let opened = Library::open(&folder.0).unwrap();
         assert!(opened.brushes.is_none());
         let library = opened.library;
-        assert_eq!(opened.next, 1);
+        assert_eq!((opened.next, opened.presets), (1, 0));
         let mut brushes: Vec<_> = Brush::presets()
             .into_iter()
+            .take(6)
             .zip(1..)
             .map(|(brush, id)| (BrushId(id), brush))
             .collect();
@@ -211,6 +273,9 @@ mod tests {
         assert_eq!(read.last().unwrap(), &(late, Brush::default()));
         assert_eq!((again.problems.len(), again.next), (1, 10));
         assert_eq!(again.palettes, palettes);
+        assert_eq!(again.presets, Brush::FIRST_PRESETS);
+        library.save_presets(9).unwrap();
+        assert_eq!(Library::open(&folder.0).unwrap().presets, 9);
         assert!(damaged.exists());
 
         for (id, _) in read {
@@ -219,5 +284,55 @@ mod tests {
         std::fs::remove_file(&damaged).unwrap();
         let emptied = Library::open(&folder.0).unwrap().brushes.unwrap();
         assert!(emptied.is_empty(), "an emptied library is not a new one");
+    }
+
+    #[test]
+    fn folders_survive_older_versions_and_damaged_files() {
+        let name = format!("i-create-{}-folders", std::process::id());
+        let folder = Folder(std::env::temp_dir().join(name));
+        // As older versions left it: neither folders nor gradients.
+        let library = Library::open(&folder.0).unwrap().library;
+        let ids: Vec<_> = (1..=4).map(BrushId).collect();
+        for id in &ids {
+            library.save(*id, &Brush::default()).unwrap();
+        }
+        library.save_order(&ids).unwrap();
+        let old = Library::open(&folder.0).unwrap();
+        assert_eq!((old.groups, old.problems.len()), (Groups::default(), 0));
+        assert_eq!(old.gradients, Gradients::default());
+
+        let mut groups = Groups::default();
+        groups.folders.push(crate::BrushFolder {
+            name: "Ink".into(),
+            brushes: vec![ids[2], ids[3]],
+            open: true,
+        });
+        groups.favourites.push(ids[3]);
+        library.save_groups(&groups).unwrap();
+        let gradients = Gradients {
+            second: [0.5; 3],
+            ..Gradients::default()
+        };
+        library.save_gradients(&gradients).unwrap();
+        // An older version deletes one, adds one, and only knows the order.
+        library.remove(ids[2]).unwrap();
+        library.save(BrushId(5), &Brush::default()).unwrap();
+        library.save_order(&[5, 4, 1, 2].map(BrushId)).unwrap();
+        let again = Library::open(&folder.0).unwrap();
+        assert_eq!(again.brushes.unwrap().len(), 4);
+        assert_eq!(again.groups.folders[0].brushes, [ids[3]]);
+        assert_eq!(again.groups.favourites, [ids[3]]);
+        assert_eq!(again.gradients, gradients);
+
+        // Half a file, as after a crash of the system.
+        std::fs::write(folder.0.join(GROUPS), b"{\"folders\": [{\"na").unwrap();
+        std::fs::write(folder.0.join(GRADIENTS), b"").unwrap();
+        // Never finished.
+        std::fs::write(folder.0.join("folders.json.saving"), b"{").unwrap();
+        let damaged = Library::open(&folder.0).unwrap();
+        assert_eq!(damaged.brushes.unwrap().len(), 4, "no brush gets lost");
+        assert_eq!(damaged.groups, Groups::default());
+        assert_eq!(damaged.problems.len(), 2);
+        assert!(folder.0.join("folders.json.damaged").exists());
     }
 }

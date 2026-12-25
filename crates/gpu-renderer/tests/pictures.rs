@@ -242,3 +242,46 @@ fn nothing_changes_without_room() {
     assert_eq!(result, Err(PictureError::TooManyLayers));
     assert_eq!(r.canvas.layers(), &layers);
 }
+
+#[test]
+fn a_cutout_is_as_small_as_its_paint_and_goes_back_exactly() {
+    let mut r = renderer(64);
+    assert_eq!(r.canvas.cutout(&r.gpu), None);
+    // Over the edge of the canvas and across tiles, with all kinds of transparency.
+    let noise = |x: u32, y: u32| {
+        let a = (x * 3 % 256).max(1);
+        [x * 7 % (a + 1), y * 5 % (a + 1), (x + y) % (a + 1), a].map(|v| v as u8)
+    };
+    let p = picture(&r, 200, 150, noise);
+    let place = Affine2::from_translation(vec2(430.0, 170.0));
+    r.canvas.begin_picture(&r.gpu, &p, "Cat", place).unwrap();
+    let whole = r.canvas.cutout(&r.gpu).unwrap();
+    assert_eq!((whole.origin.x, whole.origin.y), (430, 170));
+    assert_eq!((whole.width, whole.height), (170, 130));
+    for (i, pixel) in whole.rgba.as_chunks::<4>().0.iter().enumerate() {
+        let i = i as u32;
+        assert_eq!(*pixel, noise(i % 170, i / 170), "{i}");
+    }
+
+    let half = Selection::rectangle(SIZE, vec2(500.0, 200.0), vec2(520.5, 600.0));
+    r.canvas.select(&r.gpu, half);
+    let steps = r.canvas.memory_use().undo_steps;
+    let part = r.canvas.cutout(&r.gpu).unwrap();
+    assert_eq!((part.origin.x, part.origin.y), (500, 200));
+    assert_eq!((part.width, part.height), (21, 100));
+    // The last column is only half selected.
+    let [soft, full] = [(20, 128), (3, 255)].map(|(x, inside): (u32, u32)| {
+        let wanted = noise(70 + x, 30).map(|v| (v as u32 * inside / 255) as u8);
+        let seen = part.rgba.as_chunks::<4>().0[x as usize];
+        seen.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) <= 1)
+    });
+    assert!(soft && full);
+    assert_eq!(r.canvas.memory_use().undo_steps, steps, "nothing changed");
+
+    r.canvas.select(&r.gpu, None);
+    let p = LoadedPicture::new(&r.gpu, whole.width, whole.height, &whole.rgba).unwrap();
+    let place = Affine2::from_translation(whole.origin.as_vec2());
+    r.canvas.begin_picture(&r.gpu, &p, "Again", place).unwrap();
+    r.canvas.end_move(&r.gpu, true);
+    assert_eq!(r.canvas.cutout(&r.gpu), Some(whole));
+}

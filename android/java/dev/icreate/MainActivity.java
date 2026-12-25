@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.Insets;
 import android.graphics.RectF;
@@ -17,12 +18,15 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.webkit.MimeTypeMap;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 import android.window.OnBackInvokedDispatcher;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -31,6 +35,9 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity implements NativeEngine.Listener {
     /** What the user is choosing a place for. Comes after the engine's own requests. */
     private static final int DELIVER = 100;
+    /** Those that need a picture which the engine can read. */
+    private static final List<Integer> PICTURES = Arrays.asList(NativeEngine.ADD_PICTURE,
+            NativeEngine.PASTE, NativeEngine.REFERENCE, NativeEngine.SHARED);
     private static final ExecutorService COPIES = Executors.newSingleThreadExecutor();
     /** Outlives the activity, like the dialog it belongs to. */
     private static File outgoing;
@@ -155,6 +162,8 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
                 choose(kind, "*/*", false);
                 break;
             case NativeEngine.IMPORT:
+            // Few file managers know what kind of file a font is.
+            case NativeEngine.FONTS:
                 choose(kind, "*/*", true);
                 break;
             case NativeEngine.IMPORT_CODES:
@@ -164,7 +173,20 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
                 choose(kind, "image/png", false);
                 break;
             case NativeEngine.ADD_PICTURE:
+            case NativeEngine.REFERENCE:
                 choose(kind, "image/*", false);
+                break;
+            case NativeEngine.KEYBOARD_LINES:
+                canvas.setSeveralLines(!text.isEmpty());
+                break;
+            case NativeEngine.COPY:
+                copy(new File(text));
+                break;
+            case NativeEngine.PASTE:
+                paste();
+                break;
+            case NativeEngine.SHARE:
+                share(new File(text));
                 break;
             case NativeEngine.HAND_OVER:
             case NativeEngine.SHOW_FILE:
@@ -224,15 +246,82 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
                 .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, several), code);
     }
 
+    private void copy(File file) {
+        try {
+            Uri uri = PictureProvider.keep(this, file, PictureProvider.CLIPBOARD);
+            // Whoever pastes it may read this one file.
+            getSystemService(ClipboardManager.class)
+                    .setPrimaryClip(ClipData.newUri(getContentResolver(), "Picture", uri));
+            tell(NativeEngine.COPY);
+        } catch (IOException | RuntimeException e) {
+            Log.e("iCreate", "could not copy", e);
+            say("Could not copy: " + e.getMessage());
+        }
+    }
+
+    /** Only when asked to, as Android tells the user that the clipboard was read. */
+    private void paste() {
+        Uri picture = null;
+        try {
+            ClipData clip = getSystemService(ClipboardManager.class).getPrimaryClip();
+            for (int i = 0; clip != null && picture == null && i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null && "content".equals(uri.getScheme()) && isPicture(clip, uri)) {
+                    picture = uri;
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.e("iCreate", "could not read the clipboard", e);
+        }
+        if (picture == null) {
+            tell(NativeEngine.PASTE);
+        } else {
+            fetch(Collections.singletonList(picture), NativeEngine.PASTE);
+        }
+    }
+
+    private boolean isPicture(ClipData clip, Uri uri) {
+        String type = getContentResolver().getType(uri);
+        return type == null
+                ? clip.getDescription().hasMimeType("image/*")
+                : type.startsWith("image/");
+    }
+
+    private void share(File file) {
+        try {
+            Uri uri = PictureProvider.keep(this, file, PictureProvider.SHARED);
+            Intent send = new Intent(Intent.ACTION_SEND)
+                    .setType("image/png")
+                    .putExtra(Intent.EXTRA_STREAM, uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            // The apps to choose from may look at it as well.
+            send.setClipData(ClipData.newUri(getContentResolver(), "Picture", uri));
+            Intent choose = Intent.createChooser(send, null);
+            choose.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+                    new ComponentName[] {getComponentName()});
+            startActivity(choose);
+        } catch (IOException | RuntimeException e) {
+            Log.e("iCreate", "could not share", e);
+            say("Could not share the picture: " + e.getMessage());
+        }
+    }
+
     private void handOver(File file) {
         outgoing = file;
         String name = file.getName();
         String type = name.endsWith(".png") ? "image/png"
-                : name.endsWith(".mp4") ? "video/mp4" : "application/octet-stream";
+                : name.endsWith(".mp4") ? "video/mp4"
+                : name.endsWith(".psd") ? photoshop() : "application/octet-stream";
         ask(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(type)
                 .putExtra(Intent.EXTRA_TITLE, name), DELIVER);
+    }
+
+    /** As this version of Android calls it. Otherwise it would add another ending to the name. */
+    private static String photoshop() {
+        String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension("psd");
+        return type == null ? "application/octet-stream" : type;
     }
 
     @Override
@@ -271,14 +360,21 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
     /** From another app that shares something with this one. */
     @SuppressWarnings("deprecation")
     private void receive(Intent intent) {
-        if (engine == 0 || intent == null) {
+        // Coming back to it from the list of recent apps does not send anything again.
+        if (engine == 0 || intent == null
+                || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
             return;
         }
         List<Uri> shared = new ArrayList<>();
+        int how = NativeEngine.IMPORT;
         if (Intent.ACTION_SEND.equals(intent.getAction())) {
             Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
             if (uri != null) {
                 shared.add(uri);
+                String type = intent.getType();
+                if (type != null && type.startsWith("image/")) {
+                    how = NativeEngine.SHARED;
+                }
             }
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
             List<Uri> uris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
@@ -289,7 +385,7 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
         // Another app must not make this one read its own files.
         shared.removeIf(uri -> uri == null || !"content".equals(uri.getScheme()));
         if (!shared.isEmpty()) {
-            fetch(shared, NativeEngine.IMPORT);
+            fetch(shared, how);
         }
     }
 
@@ -300,7 +396,7 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
             String problem = null;
             for (Uri uri : from) {
                 try {
-                    File file = command == NativeEngine.ADD_PICTURE
+                    File file = PICTURES.contains(command)
                             ? Files.fetchPicture(getApplicationContext(), uri)
                             : Files.fetch(getApplicationContext(), uri);
                     String path = file.getPath();

@@ -1,6 +1,6 @@
 //! Changing the colours of a layer.
 
-use brush_engine::{Dab, Paint, Warp, WarpKind};
+use brush_engine::{Dab, Effects, Paint, Warp, WarpKind};
 use core_engine::{Adjustment, CanvasSize, Selection, TILE_SIZE, TileCoord, TileId, ViewTransform};
 use glam::{Vec2, vec2};
 use gpu_renderer::{AdjustError, GpuContext, Renderer, TileBudget, wgpu};
@@ -18,6 +18,7 @@ const RED: Paint = Paint {
     tip: None,
     grain: None,
     sheet: None,
+    effects: Effects::NONE,
 };
 const NEUTRAL: Adjustment = Adjustment {
     hue: 0.0,

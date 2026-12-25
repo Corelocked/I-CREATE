@@ -1,9 +1,15 @@
 //! All that changes a canvas, in any order.
 
-use brush_engine::{Dab, Paint, Smear, SmearKind, Warp, WarpKind};
-use core_engine::{Adjustment, CanvasSize, LayerId, LayerStack, Selection, TileId, ViewTransform};
+use brush_engine::{
+    Brush, Dab, Effects, Paint, Second, Smear, SmearKind, Stroke, StrokePoint, Warp, WarpKind,
+};
+use core_engine::{
+    Adjustment, CanvasSize, Change, Distortion, Gradient, GradientKind, GradientStop, LayerId,
+    LayerKind, LayerNode, LayerStack, Selection, Spot, TextBlock, TileCoord, TileId, ViewTransform,
+};
 use glam::{Affine2, Vec2, ivec2, vec2};
 use gpu_renderer::{GpuContext, LoadedPicture, Renderer, Snapshot, TileBudget, wgpu};
+use std::sync::Arc;
 
 /// Not a whole number of tiles, on purpose.
 const SIZE: CanvasSize = CanvasSize {
@@ -17,6 +23,7 @@ const RED: Paint = Paint {
     tip: None,
     grain: None,
     sheet: None,
+    effects: Effects::NONE,
 };
 
 fn renderer(gpu_tiles: u32, undo_gpu_tiles: usize) -> Renderer {
@@ -73,12 +80,30 @@ fn dabs(from: Vec2, to: Vec2, count: usize) -> Vec<Dab> {
     (0..count).map(dab).collect()
 }
 
+/// The same with a real brush, which does more than leaving dabs.
+fn strokes(brush: Brush, from: Vec2, to: Vec2) -> Vec<Dab> {
+    let (mut stroke, mut dabs) = (Stroke::new(brush, 1), Vec::new());
+    for i in 0..=5 {
+        let point = StrokePoint {
+            pos: from.lerp(to, i as f32 / 5.0),
+            pressure: 1.0,
+            tilt: 0.0,
+            azimuth: 0.0,
+            time: i as f64 * 0.01,
+            speed: 0.0,
+        };
+        stroke.push(point, &mut dabs);
+    }
+    stroke.finish(&mut dabs);
+    dabs
+}
+
 /// Everything that undo has to bring back.
 #[derive(Clone, PartialEq)]
 struct Whole {
     size: CanvasSize,
     selection: Option<Selection>,
-    /// Pixels of all layers on the canvas, premultiplied and row by row.
+    /// Pixels of all layers and masks on the canvas, premultiplied and row by row.
     layers: Vec<(LayerId, Vec<[u8; 4]>)>,
     stack: LayerStack,
 }
@@ -104,18 +129,51 @@ impl Whole {
         None
     }
 
-    /// All layers on white paper, as nothing but their opacity is ever changed.
+    /// All layers on white paper, as blend modes are never used.
     fn flat(&self) -> Vec<[f32; 4]> {
         let mut out = vec![[255.0; 4]; (self.size.width * self.size.height) as usize];
-        for (layer, (_, pixels)) in self.stack.layers().iter().zip(&self.layers) {
-            for (out, p) in out.iter_mut().zip(pixels) {
-                let clear = 1.0 - p[3] as f32 / 255.0 * layer.opacity;
+        self.draw(&self.stack.visible_nodes(None), &mut out);
+        out
+    }
+
+    fn draw(&self, nodes: &[LayerNode], out: &mut [[f32; 4]]) {
+        let pixels = |id| {
+            let found = self.layers.iter().find(|(layer, _)| *layer == id);
+            &found.expect("all of them are there").1
+        };
+        for node in nodes {
+            let layer = &self.stack.layers()[node.index];
+            let mut inside = vec![[0.0; 4]; out.len()];
+            if layer.is_folder() {
+                self.draw(&node.children, &mut inside);
+            } else {
+                for (inside, p) in inside.iter_mut().zip(pixels(layer.id)) {
+                    *inside = p.map(f32::from);
+                }
+            }
+            if !node.clipped.is_empty() {
+                // As if it was opaque, and then only as much of it as there was.
+                let alpha: Vec<_> = inside.iter().map(|p| p[3] / 255.0).collect();
+                for p in &mut inside {
+                    let a = (p[3] / 255.0).max(1e-6);
+                    *p = p.map(|v| v / a);
+                }
+                self.draw(&node.clipped, &mut inside);
+                for (p, a) in inside.iter_mut().zip(alpha) {
+                    *p = p.map(|v| v * a);
+                }
+            }
+            let mask = layer.active_mask().map(pixels);
+            for (i, out) in out.iter_mut().enumerate() {
+                let shown = mask.map_or(1.0, |mask| 1.0 - mask[i][3] as f32 / 255.0);
+                let share = layer.opacity * shown;
+                let p = inside[i];
+                let clear = 1.0 - p[3] / 255.0 * share;
                 for (out, p) in out.iter_mut().zip(p) {
-                    *out = *out * clear + *p as f32 * layer.opacity;
+                    *out = *out * clear + p * share;
                 }
             }
         }
-        out
     }
 }
 
@@ -125,8 +183,8 @@ fn read(
     size: CanvasSize,
 ) -> Vec<(LayerId, Vec<[u8; 4]>)> {
     let empty = vec![[0; 4]; (size.width * size.height) as usize];
-    let layers = snapshot.layers.layers().iter();
-    let mut out: Vec<_> = layers.map(|l| (l.id, empty.clone())).collect();
+    let owners = snapshot.layers.tile_owners().into_iter();
+    let mut out: Vec<_> = owners.map(|id| (id, empty.clone())).collect();
     while snapshot.tiles_left() > 0 {
         for (id, pixels) in r.canvas.read_snapshot(&r.gpu, &mut snapshot, true) {
             let [left, top] = id.coord.origin();
@@ -200,14 +258,21 @@ fn expect_shown(r: &mut Renderer, whole: &Whole, what: &str) {
     }
 }
 
-struct Random(u64);
+/// With texts that are being drawn anew, as that takes a while.
+#[derive(Default)]
+struct Random {
+    seed: u64,
+    waiting: Vec<(LayerId, Arc<TextBlock>)>,
+    /// The steps that such texts became part of.
+    redrawn: Vec<usize>,
+}
 
 impl Random {
     fn below(&mut self, below: i32) -> i32 {
-        self.0 = (self.0)
+        self.seed = (self.seed)
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        ((self.0 >> 33) % below as u64) as i32
+        ((self.seed >> 33) % below as u64) as i32
     }
 
     fn on(&mut self, size: CanvasSize) -> Vec2 {
@@ -221,10 +286,54 @@ impl Random {
         let shift = vec2(self.below(500) as f32, self.below(300) as f32) - 150.0;
         Affine2::from_scale_angle_translation(scale, angle, shift)
     }
+
+    fn gradient(&mut self, size: CanvasSize) -> Gradient {
+        let kinds = [
+            GradientKind::Straight,
+            GradientKind::Round,
+            GradientKind::Mirrored,
+            GradientKind::Around,
+        ];
+        let stop = |at, strength| GradientStop {
+            at,
+            color: [0.1, 0.8, 0.5],
+            strength,
+        };
+        Gradient {
+            kind: kinds[self.below(4) as usize],
+            from: self.on(size),
+            to: self.on(size),
+            stops: vec![stop(0.0, 1.0), stop(1.0, self.below(2) as f32)],
+            strength: 0.7,
+        }
+    }
+
+    /// Moved, in perspective, or pulled like cloth.
+    fn placed(&mut self) -> Change {
+        let change = self.change();
+        if self.below(3) == 0 {
+            return change.into();
+        }
+        let corners = Distortion::CORNERS.map(|c| {
+            let off = vec2(self.below(120) as f32, self.below(120) as f32) - 60.0;
+            change.transform_point2(c * vec2(500.0, 250.0) + off)
+        });
+        let Some(mut distortion) = Distortion::new(corners) else {
+            return change.into();
+        };
+        for _ in 0..self.below(3) {
+            let by = vec2(self.below(300) as f32, self.below(300) as f32) - 150.0;
+            distortion.pull(self.below(16) as usize, by);
+        }
+        Change::Distorted(distortion)
+    }
 }
 
 /// Look at it from anywhere, as the app does between any two steps.
 fn frame(r: &mut Renderer, random: &mut Random) {
+    if random.below(3) == 0 {
+        redraw_waiting(r, random);
+    }
     let view = ViewTransform {
         pan: vec2(-random.below(500) as f32, -random.below(200) as f32),
         zoom: [0.4, 1.0, 1.5][random.below(3) as usize],
@@ -235,8 +344,50 @@ fn frame(r: &mut Renderer, random: &mut Random) {
     r.canvas.flush_stroke(&r.gpu);
     r.canvas.maintain(&r.gpu);
     r.render_to_pixels((300, 200), &view, false);
-    let ids: Vec<_> = r.canvas.layers().layers().iter().map(|l| l.id).collect();
+    let ids = r.canvas.layers().tile_owners();
     r.update_previews((60, 30), &ids);
+}
+
+/// Something to stand for letters: a box where the text is.
+fn letters(text: &TextBlock, size: CanvasSize) -> Vec<(TileCoord, Vec<u8>)> {
+    let place = text.place();
+    let [lo, hi] = text.frame();
+    let corners = [lo, vec2(hi.x, lo.y), hi, vec2(lo.x, hi.y)].map(|p| place.transform_point2(p));
+    let lo = corners.into_iter().fold(Vec2::MAX, Vec2::min);
+    let hi = corners.into_iter().fold(Vec2::MIN, Vec2::max);
+    let (w, h) = (size.width as f32, size.height as f32);
+    let tiles = size.tiles().filter_map(|coord| {
+        let [left, top] = coord.origin().map(|v| v as f32);
+        let mut any = false;
+        let pixels = (0..256 * 256).flat_map(|i| {
+            let p = vec2(left + (i % 256) as f32, top + (i / 256) as f32) + 0.5;
+            let inside = p.cmpgt(lo).all() && p.cmplt(hi).all() && p.x < w && p.y < h;
+            any |= inside;
+            if inside { [0, 90, 200, 255] } else { [0; 4] }
+        });
+        let pixels: Vec<u8> = pixels.collect();
+        any.then_some((coord, pixels))
+    });
+    tiles.collect()
+}
+
+/// Texts that were scaled or turned are drawn anew, as the app does. They may be ready at once,
+/// or in the middle of something else.
+fn redraw_texts(r: &mut Renderer, random: &mut Random) {
+    random.waiting = r.canvas.take_blurred_texts();
+    if random.below(2) == 0 {
+        redraw_waiting(r, random);
+    }
+}
+
+fn redraw_waiting(r: &mut Renderer, random: &mut Random) {
+    let size = r.canvas.size();
+    for (id, text) in std::mem::take(&mut random.waiting) {
+        let tiles = letters(&text, size);
+        if r.canvas.redraw_text(&r.gpu, id, &text, &tiles) {
+            random.redrawn.push(r.canvas.memory_use().undo_steps);
+        }
+    }
 }
 
 /// Returns whether it worked, and says what it was. It may still be going on.
@@ -246,15 +397,19 @@ fn step(r: &mut Renderer, picture: &LoadedPicture, random: &mut Random) -> (bool
     let new_size = |random: &mut Random| {
         CanvasSize::new(1 + random.below(800) as u32, 1 + random.below(500) as u32)
     };
-    match random.below(25) {
+    match random.below(49) {
         0 => {
             let origin = random.on(size).as_ivec2() - ivec2(150, 150);
             let size = new_size(random);
-            (r.canvas.crop(&r.gpu, origin, size).is_ok(), "crop")
+            let done = r.canvas.crop(&r.gpu, origin, size).is_ok();
+            redraw_texts(r, random);
+            (done, "crop")
         }
         1 => {
             let size = new_size(random);
-            (r.canvas.resize(&r.gpu, size).is_ok(), "resize")
+            let done = r.canvas.resize(&r.gpu, size).is_ok();
+            redraw_texts(r, random);
+            (done, "resize")
         }
         2 | 3 => (r.canvas.flip(&r.gpu, random.below(2) == 0).is_ok(), "flip"),
         4 => (r.canvas.add_layer(&r.gpu).is_some(), "add"),
@@ -296,7 +451,7 @@ fn step(r: &mut Renderer, picture: &LoadedPicture, random: &mut Random) -> (bool
             let change = random.change();
             let added = r.canvas.begin_picture(&r.gpu, picture, "Photo", change);
             for _ in 0..random.below(3) {
-                r.canvas.set_move(random.change());
+                r.canvas.set_move(random.placed());
                 frame(r, random);
             }
             if added.is_ok() && random.below(4) == 0 {
@@ -307,11 +462,14 @@ fn step(r: &mut Renderer, picture: &LoadedPicture, random: &mut Random) -> (bool
         17 | 18 => {
             let lifted = r.canvas.begin_move(&r.gpu);
             for _ in 0..random.below(3) {
-                r.canvas.set_move(random.change());
+                r.canvas.set_move(random.placed());
                 frame(r, random);
             }
             if lifted.is_ok() && random.below(4) == 0 {
                 r.canvas.end_move(&r.gpu, false);
+            } else if random.below(2) == 0 {
+                r.canvas.end_move(&r.gpu, true);
+                redraw_texts(r, random);
             }
             (true, "move")
         }
@@ -331,7 +489,113 @@ fn step(r: &mut Renderer, picture: &LoadedPicture, random: &mut Random) -> (bool
             }
             (true, "adjust")
         }
+        25 | 26 => (r.canvas.add_folder(&r.gpu).is_some(), "folder"),
+        27..=30 => {
+            // Most places are not possible.
+            for _ in 0..8 {
+                let layers = r.canvas.layers().layers();
+                let any = |random: &mut Random| random.below(layers.len() as i32) as usize;
+                let (id, folder) = (layers[any(random)].id, &layers[any(random)]);
+                let parent = folder.is_folder().then_some(folder.id);
+                let at = random.below(layers.len() as i32 + 1) as usize;
+                if r.canvas.move_layer(&r.gpu, id, Spot { parent, at }) {
+                    return (true, "arrange");
+                }
+            }
+            (true, "arrange nothing")
+        }
+        31 => {
+            let clip = random.below(2) == 0;
+            r.canvas.edit_layers(&r.gpu, |layers| {
+                let layer = layers.get_mut(id).unwrap();
+                if let LayerKind::Folder { through, .. } = &mut layer.kind {
+                    *through = !*through;
+                }
+                if let Some(mask) = &mut layer.mask {
+                    mask.on = !mask.on;
+                }
+                layer.clip = clip;
+                layer.lock_alpha = !layer.lock_alpha;
+            });
+            r.canvas.commit_edit();
+            r.canvas.open_folder(id, random.below(2) == 0);
+            (true, "settings")
+        }
+        32 | 33 => (r.canvas.add_mask(&r.gpu, id).is_ok(), "mask"),
+        34 => (r.canvas.invert_mask(&r.gpu, id).is_ok(), "invert mask"),
+        35 => {
+            if random.below(2) == 0 {
+                (r.canvas.apply_mask(&r.gpu, id).is_ok(), "apply mask")
+            } else {
+                (r.canvas.remove_mask(&r.gpu, id), "remove mask")
+            }
+        }
+        36 => {
+            r.canvas.select_mask(&r.gpu, id);
+            (true, "choose mask")
+        }
+        37 | 38 => {
+            // Copied, taken away or not, and pasted at the same place.
+            let Some(cutout) = r.canvas.cutout(&r.gpu) else {
+                return (true, "nothing to copy");
+            };
+            let cut = random.below(2) == 0;
+            if cut && r.canvas.erase_selected(&r.gpu).is_err() {
+                return (false, "cut");
+            }
+            let (w, h) = (cutout.width, cutout.height);
+            let copy = LoadedPicture::new(&r.gpu, w, h, &cutout.rgba).unwrap();
+            let place = Affine2::from_translation(cutout.origin.as_vec2());
+            let pasted = r.canvas.begin_picture(&r.gpu, &copy, "Pasted", place);
+            if pasted.is_ok() && r.canvas.selection().is_none() {
+                r.canvas.end_move(&r.gpu, true);
+                if !r.canvas.take_ran_out() {
+                    assert!(r.canvas.cutout(&r.gpu) == Some(cutout), "not the same");
+                }
+            }
+            (true, "paste")
+        }
+        39 | 40 => {
+            let ready = r.canvas.begin_gradient(&r.gpu);
+            for _ in 0..random.below(4) {
+                r.canvas.set_gradient(random.gradient(size));
+                frame(r, random);
+            }
+            if ready.is_ok() && random.below(4) == 0 {
+                r.canvas.end_gradient(&r.gpu, false);
+            }
+            (true, "gradient")
+        }
+        45..=48 => {
+            let old = r.canvas.layers().active().text.clone();
+            let layer = old.is_some().then_some(id);
+            let mut text = old.map(|old| (*old).clone()).unwrap_or_default();
+            text.bounds = [Vec2::ZERO, vec2(3.0, 1.0)];
+            for _ in 0..random.below(4) {
+                text.content.push('a');
+                text.size = 20.0 + random.below(100) as f32;
+                text.pos = random.on(size) - 50.0;
+                let text = Arc::new(text.clone());
+                let tiles = letters(&text, size);
+                let shown = r
+                    .canvas
+                    .set_text(&r.gpu, layer, Some("Text"), Some(text), &tiles);
+                if shown.is_err() {
+                    r.canvas.end_text(&r.gpu, false);
+                    return (false, "text");
+                }
+                frame(r, random);
+            }
+            if random.below(4) == 0 {
+                r.canvas.end_text(&r.gpu, false);
+            }
+            if random.below(6) == 0 {
+                r.canvas.text_to_paint(&r.gpu, id);
+            }
+            (true, "text")
+        }
         what => {
+            let mut rich = None;
             let name = match what {
                 21..=22 => {
                     let kind = [WarpKind::Push, WarpKind::Grow, WarpKind::PutBack];
@@ -355,13 +619,46 @@ fn step(r: &mut Renderer, picture: &LoadedPicture, random: &mut Random) -> (bool
                     r.canvas.begin_smear(&r.gpu, smear);
                     "smear"
                 }
+                _ if random.below(2) == 0 => {
+                    // Wet, textured, or both.
+                    let brush = Brush {
+                        size: 60.0,
+                        mixing: [0.0, 0.7][random.below(2) as usize],
+                        wet_edges: [0.0, 0.7][random.below(2) as usize],
+                        second: (random.below(2) == 0).then(Second::default),
+                        ..Brush::default()
+                    };
+                    r.canvas
+                        .begin_stroke(&r.gpu, brush.paint(RED.color, random.below(4) == 0));
+                    rich = Some(brush);
+                    "rich stroke"
+                }
                 _ => {
                     r.canvas.begin_stroke(&r.gpu, RED);
                     "stroke"
                 }
             };
-            let all = dabs(random.on(size), random.on(size), 20);
-            for part in all.chunks(10) {
+            let (from, to) = (random.on(size), random.on(size));
+            let mut all = match rich {
+                Some(brush) => strokes(brush, from, to),
+                None => dabs(from, to, 20),
+            };
+            if random.below(3) == 0 {
+                // With a copy on the other side.
+                let x = size.width as f32;
+                let other = Affine2::from_cols_array(&[-1.0, 0.0, 0.0, 1.0, x, 0.0]);
+                let both = |dab: Dab| {
+                    let copy = 1;
+                    let there = dab.moved(&other);
+                    [dab, Dab { copy, ..there }]
+                };
+                all = all.into_iter().flat_map(both).collect();
+            }
+            for part in all.chunks((all.len() / 2).max(1)) {
+                if random.below(2) == 0 {
+                    r.canvas.set_tail(part.to_vec());
+                    frame(r, random);
+                }
                 r.canvas.add_dabs(part);
                 if random.below(2) == 0 {
                     frame(r, random);
@@ -378,8 +675,14 @@ fn step(r: &mut Renderer, picture: &LoadedPicture, random: &mut Random) -> (bool
 #[test]
 fn all_steps_together_can_be_undone() {
     let (mut done, mut refused, mut ended) = (0, 0, 0);
-    for seed in 0..12u64 {
-        let mut random = Random(seed * 7919 + 1);
+    // More of them can be tried by hand, from any seed on.
+    let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let first = number("FIRST_SEED").unwrap_or(0);
+    for seed in first..first + number("SEEDS").unwrap_or(12) {
+        let mut random = Random {
+            seed: seed * 7919 + 1,
+            ..Default::default()
+        };
         // Some have hardly any room.
         let room = [30, 44, 70, 400][seed as usize % 4];
         let mut r = renderer(room, [4, 64][seed as usize / 4 % 2]);
@@ -430,6 +733,11 @@ fn all_steps_together_can_be_undone() {
                 }
             }
             log.push(names.join("+"));
+            for step in random.redrawn.drain(..) {
+                if let Some(state) = states.get_mut(step) {
+                    *state = None;
+                }
+            }
             let at = format!("seed {seed}, {room} tiles, {log:?}");
             // This ends what is going on.
             let here = whole(&mut r);
@@ -575,4 +883,54 @@ fn liquify_leaves_room_to_undo_flipping() {
     assert!(r.canvas.undo(&r.gpu), "the stroke");
     assert!(r.canvas.undo(&r.gpu), "flipping");
     assert_eq!(whole(&mut r).unlike(&before), None);
+}
+
+/// What liquify remembers is only for convenience, so nothing may fail because of it.
+#[test]
+fn liquify_leaves_room_for_everything_else() {
+    type Act = fn(&mut Renderer) -> bool;
+    let acts: [(&str, Act); 6] = [
+        ("moving", |r| {
+            if r.canvas.begin_move(&r.gpu).is_err() {
+                return false;
+            }
+            r.canvas.set_move(Affine2::from_translation(vec2(9.0, 5.0)));
+            r.canvas.end_move(&r.gpu, true);
+            true
+        }),
+        ("mask", |r| {
+            let id = active(r);
+            r.canvas.add_mask(&r.gpu, id).is_ok() && r.canvas.invert_mask(&r.gpu, id).is_ok()
+        }),
+        ("copy", |r| {
+            r.canvas.select(&r.gpu, Some(Selection::all(SIZE)));
+            r.canvas.copy_selected(&r.gpu, true) == Ok(true)
+        }),
+        ("erase", |r| {
+            r.canvas.select(&r.gpu, Some(Selection::all(SIZE)));
+            r.canvas.erase_selected(&r.gpu).is_ok()
+        }),
+        ("merge", |r| r.canvas.merge_down(&r.gpu, active(r)).is_ok()),
+        ("stroke", |r| {
+            r.canvas.begin_stroke(&r.gpu, RED);
+            r.canvas
+                .add_dabs(&dabs(vec2(20.0, 40.0), vec2(580.0, 280.0), 60));
+            r.canvas.end_stroke(&r.gpu);
+            true
+        }),
+    ];
+    for (what, act) in acts {
+        let works = |tiles: u32, forgets: bool| {
+            let mut r = renderer(tiles, 64);
+            paint_layers(&mut r, 2);
+            liquify(&mut r);
+            if forgets {
+                r.canvas.end_warp();
+            }
+            act(&mut r) && !r.canvas.take_ran_out()
+        };
+        let least = (13..60).find(|&tiles| works(tiles, true));
+        let least = least.expect("possible at some point");
+        assert!(works(least, false), "{what} with {least} tiles");
+    }
 }

@@ -1,12 +1,12 @@
 use crate::GpuContext;
-use crate::layer_tiles::LayerTiles;
+use crate::layer_tiles::{LayerTiles, Target};
 use crate::masks::Masks;
 use crate::stroke::{begin_pass, pipeline, touched_tiles, view_entry};
 use crate::tile_pool::{TILE_FORMAT, TilePool, TileSlot};
 use crate::tips::{DabInstance, IMAGE, Tips};
 use brush_engine::{Dab, Smear, SmearKind};
 use bytemuck::{Pod, Zeroable};
-use core_engine::{CanvasSize, Layer, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
+use core_engine::{CanvasSize, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
 use glam::{IVec2, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -134,13 +134,13 @@ impl SmearPass {
         gpu: &GpuContext,
         smear: &Smear,
         tips: &mut Tips,
-        layer: &Layer,
+        target: Target,
         selection: Option<Arc<Selection>>,
     ) {
         debug_assert!(self.active.is_none());
         self.active = Some(Active {
-            layer: layer.id,
-            lock_alpha: layer.lock_alpha,
+            layer: target.id,
+            lock_alpha: target.lock_alpha,
             kind: smear.kind,
             strength: smear.strength.clamp(0.0, 1.0),
             tip: tips.group(gpu, smear.tip.as_ref(), smear.grain.as_ref()).0,

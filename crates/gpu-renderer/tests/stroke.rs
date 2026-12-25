@@ -1,6 +1,6 @@
 //! Strokes, the provisional tail, and undo, checked pixel by pixel.
 
-use brush_engine::{Brush, Dab, Paint, Stroke, StrokePoint};
+use brush_engine::{Brush, Dab, Effects, Paint, Stroke, StrokePoint};
 use core_engine::{CanvasSize, ViewTransform};
 use glam::Vec2;
 use gpu_renderer::{GpuContext, Renderer, TileBudget, wgpu};
@@ -18,6 +18,7 @@ const INK: Paint = Paint {
     tip: None,
     grain: None,
     sheet: None,
+    effects: Effects::NONE,
 };
 
 fn renderer(gpu_tiles: u32, undo_gpu_tiles: usize, undo_ram_bytes: usize) -> Renderer {
@@ -109,6 +110,7 @@ fn opacity_caps_the_whole_stroke_not_each_dab() {
         tip: None,
         grain: None,
         sheet: None,
+        effects: Default::default(),
     };
     let there = line(
         preset("Ink"),
@@ -237,6 +239,7 @@ fn two_hundred_undo_steps_within_budget() {
             tip: None,
             grain: None,
             sheet: None,
+            effects: Default::default(),
         };
         draw(&mut r, paint, &line(brush, from, to));
         // The background path in most steps, the forced one whenever that falls behind.

@@ -183,6 +183,7 @@ fn paint_can_be_put_back_after_many_strokes() {
         tip: None,
         grain: None,
         sheet: None,
+        effects: Default::default(),
     };
     let area = Selection::rectangle(SIZE, vec2(0.0, 0.0), vec2(50.0, 50.0)).unwrap();
     r.canvas.fill(&r.gpu, &paint, area).unwrap();

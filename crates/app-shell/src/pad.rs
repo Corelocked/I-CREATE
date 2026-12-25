@@ -66,6 +66,9 @@ impl Pad {
             let mut brush = app.shelf.brush().clone();
             brush.stabilizer = brush.stabilizer.max(app.stabilizer);
             let color = app.varied_color(&brush, self.strokes);
+            if s.tool == Tool::Eraser {
+                brush = brush.for_erasing();
+            }
             let paint = brush.paint(color, s.tool == Tool::Eraser);
             self.ops.push(CanvasOp::Begin(paint));
             self.held = Some(Held {

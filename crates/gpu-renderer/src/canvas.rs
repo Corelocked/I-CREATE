@@ -1,10 +1,16 @@
+mod cutout;
+mod folders;
+mod gradients;
+mod layer_masks;
 mod reshape;
+mod texts;
 
 use crate::GpuContext;
 use crate::adjust::{AdjustError, AdjustPass};
-use crate::compositor::{Compositor, MAX_CACHED};
+use crate::compositor::{Compositor, MAX_CACHED, Masked};
+use crate::gradient::GradientPass;
 use crate::history::{BATCH, Before, History, mapped_tiles, read_out};
-use crate::layer_tiles::LayerTiles;
+use crate::layer_tiles::{LayerTiles, Target};
 use crate::marks::{Mark, MarkPass};
 use crate::masks::Masks;
 use crate::picture::LoadedPicture;
@@ -15,16 +21,18 @@ use crate::tile_pool::{MIP_LEVELS, PoolFull, TILE_BYTES, TilePool, TileSlot};
 use crate::tips::Tips;
 use crate::transform::{LiftError, TransformPass, flip_sources, painted_bounds};
 use crate::warp::WarpPass;
-use brush_engine::{Dab, Paint, Smear, Warp};
+use brush_engine::{Dab, Effects, Paint, Smear, Warp};
 use bytemuck::{Pod, Zeroable};
 use core_engine::{
-    Adjustment, CanvasSize, Coverage, LayerId, LayerStack, Selection, TILE_SIZE, TileCoord, TileId,
-    ViewTransform, flood,
+    Adjustment, CanvasSize, Change, Coverage, Layer, LayerId, LayerStack, Selection, Surface,
+    TILE_SIZE, TileCoord, TileId, ViewTransform, flood,
 };
 use glam::{Affine2, Vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wgpu::*;
+
+pub use cutout::Cutout;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -108,9 +116,17 @@ pub struct GpuCanvas {
     outline_width: f32,
     masks: Masks,
     transform: TransformPass,
+    /// For everything that moves along with that: the mask of the layer, or all of a folder.
+    followers: Vec<TransformPass>,
     adjust: AdjustPass,
+    gradient: GradientPass,
     /// The layers before the picture that is being placed got one.
     before_picture: Option<LayerStack>,
+    /// A text that is being written.
+    texting: Option<texts::Texting>,
+    /// The words of a layer are gone, as something was done to its paint.
+    text_lost: bool,
+    blurred: texts::Blurred,
     marks: MarkPass,
     pub(crate) look: Look,
     history: History,
@@ -154,6 +170,7 @@ const ERASER: Paint = Paint {
     tip: None,
     grain: None,
     sheet: None,
+    effects: Effects::NONE,
 };
 
 impl GpuCanvas {
@@ -201,8 +218,13 @@ impl GpuCanvas {
             outline_width: 1.5,
             masks: Masks::new(gpu),
             transform: TransformPass::new(gpu),
+            followers: Vec::new(),
             adjust: AdjustPass::new(gpu),
+            gradient: GradientPass::new(gpu),
             before_picture: None,
+            texting: None,
+            text_lost: false,
+            blurred: texts::Blurred::default(),
             marks: MarkPass::new(device),
             look: Look::Screen,
             history: History::new(budget.undo_gpu_tiles, budget.undo_ram_bytes),
@@ -265,11 +287,13 @@ impl GpuCanvas {
         }
     }
 
-    /// End a stroke, put down what is being moved, or keep adjusted colours.
+    /// End a stroke, put down what is being moved, or keep adjusted colours or a gradient.
     fn finish(&mut self, gpu: &GpuContext) {
         self.end_stroke(gpu);
         self.end_move(gpu, true);
         self.end_adjust(gpu, true);
+        self.end_gradient(gpu, true);
+        self.end_text(gpu, true);
     }
 
     /// Finish whatever is in progress, so that a new undo step can start.
@@ -286,40 +310,53 @@ impl GpuCanvas {
         id
     }
 
-    /// Takes no extra memory until one of the two is painted on.
+    /// Takes no extra memory until one of the two is painted on. A folder is copied with
+    /// everything in it.
     pub fn duplicate_layer(&mut self, gpu: &GpuContext, id: LayerId) -> Option<LayerId> {
         self.settle(gpu);
         let before = self.layers.clone();
-        let copy = self.layers.duplicate(id)?;
+        let pairs = self.layers.duplicate(id)?;
         let mut added = Vec::new();
-        for (tile, slot) in self.layer_tiles(id) {
-            let slot = self.pool.share(slot);
-            let tile = TileId {
-                layer: copy,
-                ..tile
-            };
-            self.tiles.set(tile, Some(slot));
-            added.push((tile, None));
+        for (from, to) in pairs {
+            for (tile, slot) in self.layer_tiles(from) {
+                let slot = self.pool.share(slot);
+                let tile = TileId { layer: to, ..tile };
+                self.tiles.set(tile, Some(slot));
+                added.push((tile, None));
+            }
         }
-        self.record(added, Some(before));
-        Some(copy)
+        // Texts can still be changed in both.
+        self.record_as_it_is(
+            added,
+            Before {
+                stack: Some(before),
+                ..Default::default()
+            },
+        );
+        Some(self.layers.active().id)
     }
 
-    /// The last layer cannot be removed.
+    /// The last layer cannot be removed. A folder goes with everything in it.
     pub fn remove_layer(&mut self, gpu: &GpuContext, id: LayerId) -> bool {
         self.settle(gpu);
         let before = self.layers.clone();
+        let owners = self.layers.tile_owners_of(id);
         if !self.layers.remove(id) {
             return false;
         }
-        let removed = self.take_layer_tiles(id);
+        let removed = self.take_all_tiles(&owners);
         self.record(removed, Some(before));
         true
     }
 
-    /// Remove all paint from a layer.
+    /// Remove all paint from a layer, or from its mask if that is painted on. Then all of the
+    /// layer shows again.
     pub fn clear_layer(&mut self, gpu: &GpuContext, id: LayerId) -> bool {
         self.settle(gpu);
+        let painted = self.layers.painted_id();
+        let id = painted
+            .filter(|_| self.layers.active().id == id)
+            .unwrap_or(id);
         let removed = self.take_layer_tiles(id);
         let any = !removed.is_empty();
         if any {
@@ -328,72 +365,102 @@ impl GpuCanvas {
         any
     }
 
-    /// Flatten a layer into the one below. `Ok(false)` if [`LayerStack::can_merge_down`] says
-    /// no; nothing changes on errors either.
+    /// Flatten a layer into the one below, or all of a folder into a layer. `Ok(false)` if
+    /// [`LayerStack::can_merge_down`] says no; nothing changes on errors either.
     pub fn merge_down(&mut self, gpu: &GpuContext, id: LayerId) -> Result<bool, PoolFull> {
         self.settle(gpu);
         if !self.layers.can_merge_down(id) {
             return Ok(false);
         }
         let index = self.layers.index_of(id).expect("checked above");
-        let lower_id = self.layers.layers()[index - 1].id;
+        if self.layers.layers()[index].is_folder() {
+            return self.merge_folder(gpu, id).map(|()| true);
+        }
         // Two layers clipped to the same one do not hide each other.
         let clip = self.layers.is_clipped(index) && !self.layers.is_clipped(index - 1);
-        let mut pairs: Vec<_> = self
+        let (lower, upper) = (
+            &self.layers.layers()[index - 1],
+            &self.layers.layers()[index],
+        );
+        let lower_id = lower.id;
+        let mut coords: Vec<_> = self
             .tiles
             .iter()
             .filter(|(tile, _)| tile.layer == lower_id || tile.layer == id)
             .map(|(tile, _)| tile.coord)
             .collect();
-        pairs.sort_unstable();
-        pairs.dedup();
-        let slot = |layer, coord| self.tiles.get(TileId { layer, coord });
-        let pairs: Vec<_> = pairs
+        coords.sort_unstable();
+        coords.dedup();
+        let pairs: Vec<_> = coords
             .into_iter()
-            .map(|coord| (coord, slot(lower_id, coord), slot(id, coord)))
+            .map(|coord| (coord, [lower, upper].map(|layer| self.masked(layer, coord))))
             .collect();
         self.make_room(pairs.len());
-        let (lower, upper) = (
-            &self.layers.layers()[index - 1],
-            &self.layers.layers()[index],
-        );
         let merged = self.compositor.merge(
             gpu,
             &mut self.pool,
             &mut self.history,
-            (lower, upper),
+            (
+                &self.layers.layers()[index - 1],
+                &self.layers.layers()[index],
+            ),
             clip,
             &pairs,
         )?;
 
         let before = self.layers.clone();
-        let mut replaced = self.take_layer_tiles(id);
-        replaced.extend(self.take_layer_tiles(lower_id));
-        for (coord, slot) in merged {
-            let tile = TileId {
-                layer: lower_id,
-                coord,
-            };
-            self.tiles.set(tile, Some(slot));
-            self.tiles.stale_mips.insert(slot);
-            // Paint above an empty tile is new to this layer.
-            if !replaced.iter().any(|(old, _)| *old == tile) {
-                replaced.push((tile, None));
-            }
-        }
+        let mut owners = self.layers.tile_owners_of(id);
+        owners.extend(self.layers.tile_owners_of(lower_id));
+        let mut replaced = self.take_all_tiles(&owners);
+        self.put_tiles(lower_id, merged, &mut replaced);
         self.layers.remove(id);
         self.layers.select(lower_id);
-        self.layers.get_mut(lower_id).expect("it exists").opacity = 1.0;
+        self.layers.remove_mask(lower_id);
+        let lower = self.layers.get_mut(lower_id).expect("it exists");
+        (lower.opacity, lower.text) = (1.0, None);
         self.record(replaced, Some(before));
         Ok(true)
     }
 
+    fn masked(&self, layer: &Layer, coord: TileCoord) -> Masked {
+        let find = |layer| self.tiles.get(TileId { layer, coord });
+        Masked {
+            paint: find(layer.id),
+            mask: layer.active_mask().and_then(find),
+        }
+    }
+
+    /// Give a layer new tiles. `replaced` is what the step changes, with the old ones of this
+    /// layer already in it.
+    fn put_tiles(
+        &mut self,
+        layer: LayerId,
+        new: Vec<(TileCoord, TileSlot)>,
+        replaced: &mut Vec<(TileId, Option<TileSlot>)>,
+    ) {
+        let known: HashSet<_> = replaced.iter().map(|(tile, _)| *tile).collect();
+        for (coord, slot) in new {
+            let tile = TileId { layer, coord };
+            self.tiles.set(tile, Some(slot));
+            self.tiles.stale_mips.insert(slot);
+            // Where there was nothing before, undo has to remove it.
+            if !known.contains(&tile) {
+                replaced.push((tile, None));
+            }
+        }
+    }
+
     /// Give up flattened tiles if fewer than `needed` tiles are free. They can be made again.
+    /// Then what is only for going on with liquify, as giving up undo steps does not free tiles
+    /// that it holds on to.
     fn make_room(&mut self, needed: usize) {
         for keep in [self.visible.as_slice(), &[]] {
             if self.pool.available() < needed {
                 self.compositor.release_hidden(keep, &mut self.pool);
             }
+        }
+        if self.pool.available() < needed {
+            self.end_warp();
         }
     }
 
@@ -407,7 +474,13 @@ impl GpuCanvas {
         );
     }
 
-    fn record_step(&mut self, replaced: Vec<(TileId, Option<TileSlot>)>, before: Before) {
+    fn record_step(&mut self, replaced: Vec<(TileId, Option<TileSlot>)>, mut before: Before) {
+        self.part_from_texts(&replaced, &mut before, None);
+        self.record_as_it_is(replaced, before);
+    }
+
+    /// Unlike the ones above, this trusts that the words of texts still belong to their paint.
+    fn record_as_it_is(&mut self, replaced: Vec<(TileId, Option<TileSlot>)>, before: Before) {
         self.warp.forget(&mut self.pool);
         self.revision += 1;
         self.history.push(replaced, before, &mut self.pool);
@@ -556,6 +629,11 @@ impl GpuCanvas {
             .collect()
     }
 
+    fn take_all_tiles(&mut self, layers: &[LayerId]) -> Vec<(TileId, Option<TileSlot>)> {
+        let taken = layers.iter().flat_map(|&id| self.take_layer_tiles(id));
+        taken.collect()
+    }
+
     /// Set a whole tile, bypassing undo, from tightly packed premultiplied RGBA8.
     pub fn write_tile(
         &mut self,
@@ -569,7 +647,7 @@ impl GpuCanvas {
             id.coord.x < cols && id.coord.y < rows,
             "{id:?} is off canvas"
         );
-        assert!(self.layers.get(id.layer).is_some(), "{id:?} has no layer");
+        assert!(self.layers.owns_tiles(id.layer), "{id:?} has no layer");
         let slot = match self.tiles.get(id) {
             Some(slot) if !self.pool.is_shared(slot) => slot,
             _ => {
@@ -588,22 +666,43 @@ impl GpuCanvas {
         Ok(())
     }
 
-    /// Draws on the active layer. Any stroke still in progress is committed first.
+    /// What strokes and filling change now: the active layer, or its mask.
+    fn target(&self) -> Option<Target> {
+        let id = self.layers.painted_id()?;
+        let is_mask = self.layers.surface() == Surface::Mask;
+        Some(Target {
+            id,
+            lock_alpha: self.layers.active().lock_alpha && !is_mask,
+            is_mask,
+        })
+    }
+
+    /// Draws on the active layer, or on its mask. Any stroke still in progress is committed
+    /// first. Does nothing if there is only a folder to draw on.
     pub fn begin_stroke(&mut self, gpu: &GpuContext, paint: Paint) {
         self.settle(gpu);
         let selection = self.selection.clone();
-        let layer = self.layers.active();
-        self.stroke
-            .begin(gpu, &paint, &mut self.tips, layer, selection);
+        if let Some(target) = self.target() {
+            self.stroke.begin(
+                gpu,
+                &paint,
+                &mut self.tips,
+                &self.pool,
+                self.size,
+                target,
+                selection,
+            );
+        }
     }
 
     /// The same for a stroke that changes the paint it goes over.
     pub fn begin_smear(&mut self, gpu: &GpuContext, smear: Smear) {
         self.settle(gpu);
         let selection = self.selection.clone();
-        let layer = self.layers.active();
-        self.smear
-            .begin(gpu, &smear, &mut self.tips, layer, selection);
+        if let Some(target) = self.target() {
+            self.smear
+                .begin(gpu, &smear, &mut self.tips, target, selection);
+        }
     }
 
     /// The same for liquify. Paint that was moved can be put back until something else changes
@@ -611,10 +710,10 @@ impl GpuCanvas {
     pub fn begin_warp(&mut self, gpu: &GpuContext, warp: Warp) {
         self.settle(gpu);
         let selection = self.selection.clone();
-        let layer = self.layers.active();
+        let Some(target) = self.target() else { return };
         let (pool, tiles) = (&mut self.pool, &self.tiles);
         self.warp
-            .begin(gpu, warp, self.size, layer, selection, pool, tiles);
+            .begin(gpu, warp, self.size, target, selection, pool, tiles);
     }
 
     /// Free the memory that is only for going on with liquify.
@@ -645,6 +744,9 @@ impl GpuCanvas {
         if self.pool.available() < needed {
             self.compositor
                 .release_hidden(&self.visible, &mut self.pool);
+        }
+        if self.pool.available() < needed {
+            self.end_warp();
         }
         while self.pool.available() < needed && self.history.evict(gpu, &mut self.pool) {}
         self.stroke.flush(
@@ -678,7 +780,9 @@ impl GpuCanvas {
         if !warped.is_empty() {
             // Unlike other steps, this does not end it.
             self.revision += 1;
-            self.history.push(warped, Before::default(), &mut self.pool);
+            let mut before = Before::default();
+            self.part_from_texts(&warped, &mut before, None);
+            self.history.push(warped, before, &mut self.pool);
         }
     }
 
@@ -740,10 +844,10 @@ impl GpuCanvas {
                 core_engine::Combine::Intersect,
             ),
         };
-        let Some(region) = region else { return Ok(()) };
-        let layer = self.layers.active();
-        let (id, lock_alpha) = (layer.id, layer.lock_alpha);
-        let replaced = self.fill_layer(gpu, paint, lock_alpha, id, &Arc::new(region))?;
+        let (Some(region), Some(target)) = (region, self.target()) else {
+            return Ok(());
+        };
+        let replaced = self.fill_layer(gpu, paint, target, &Arc::new(region))?;
         if !replaced.is_empty() {
             self.record(replaced, None);
         }
@@ -755,16 +859,14 @@ impl GpuCanvas {
         &mut self,
         gpu: &GpuContext,
         paint: &Paint,
-        lock_alpha: bool,
-        layer: LayerId,
+        target: Target,
         region: &Arc<Selection>,
     ) -> Result<Vec<(TileId, Option<TileSlot>)>, PoolFull> {
         self.make_room(region.tiles().count());
         self.stroke.fill(
             gpu,
             paint,
-            lock_alpha,
-            layer,
+            target,
             region,
             &mut self.masks,
             &mut self.pool,
@@ -773,12 +875,16 @@ impl GpuCanvas {
         )
     }
 
-    /// Remove the paint that is selected on the active layer.
+    /// Remove the paint that is selected on the active layer, or let that part of it show again
+    /// if its mask is painted on.
     pub fn erase_selected(&mut self, gpu: &GpuContext) -> Result<(), PoolFull> {
         self.settle(gpu);
-        if let Some(selection) = self.selection.clone() {
-            let layer = self.layers.active().id;
-            let replaced = self.fill_layer(gpu, &ERASER, false, layer, &selection)?;
+        if let (Some(selection), Some(target)) = (self.selection.clone(), self.target()) {
+            let target = Target {
+                lock_alpha: false,
+                ..target
+            };
+            let replaced = self.fill_layer(gpu, &ERASER, target, &selection)?;
             if !replaced.is_empty() {
                 self.record(replaced, None);
             }
@@ -803,20 +909,34 @@ impl GpuCanvas {
             return Ok(false);
         }
         let before = self.layers.clone();
-        let Some(copy) = self.layers.duplicate(from) else {
+        let Some(pairs) = self.layers.duplicate(from) else {
             return Ok(false);
         };
-        for (tile, slot) in shared {
+        let copy = self.layers.active().id;
+        // Only a part of the letters, which is no text. The one it is from stays.
+        self.layers.get_mut(copy).expect("just made").text = None;
+        // Its mask is copied as a whole, so that the same can be seen of it.
+        let masks = pairs.iter().filter(|(old, _)| *old != from);
+        let masks = masks.flat_map(|&(old, new)| {
+            let tiles = self.layer_tiles(old).into_iter();
+            tiles.map(move |(tile, slot)| (TileId { layer: new, ..tile }, slot))
+        });
+        let shared = shared.into_iter().map(|(tile, slot)| {
+            let layer = copy;
+            (TileId { layer, ..tile }, slot)
+        });
+        for (tile, slot) in shared.chain(masks).collect::<Vec<_>>() {
             let slot = self.pool.share(slot);
-            let tile = TileId {
-                layer: copy,
-                ..tile
-            };
             self.tiles.set(tile, Some(slot));
         }
-        let result = self.cut_out(gpu, copy, &selection).and_then(|()| {
+        let paint = |id| Target {
+            id,
+            lock_alpha: false,
+            is_mask: false,
+        };
+        let result = self.cut_out(gpu, paint(copy), &selection).and_then(|()| {
             if cut {
-                self.fill_layer(gpu, &ERASER, false, from, &selection)
+                self.fill_layer(gpu, &ERASER, paint(from), &selection)
             } else {
                 Ok(Vec::new())
             }
@@ -824,15 +944,18 @@ impl GpuCanvas {
         let mut replaced = match result {
             Ok(replaced) => replaced,
             Err(full) => {
-                for (_, slot) in self.take_layer_tiles(copy) {
+                let copies: Vec<_> = pairs.iter().map(|(_, new)| *new).collect();
+                for (_, slot) in self.take_all_tiles(&copies) {
                     slot.into_iter().for_each(|slot| self.pool.release(slot));
                 }
                 self.layers = before;
                 return Err(full);
             }
         };
-        let added = self.layer_tiles(copy).into_iter();
-        replaced.extend(added.map(|(tile, _)| (tile, None)));
+        for (_, new) in pairs {
+            let added = self.layer_tiles(new).into_iter();
+            replaced.extend(added.map(|(tile, _)| (tile, None)));
+        }
         self.record(replaced, Some(before));
         Ok(true)
     }
@@ -841,7 +964,7 @@ impl GpuCanvas {
     fn cut_out(
         &mut self,
         gpu: &GpuContext,
-        layer: LayerId,
+        target: Target,
         selection: &Selection,
     ) -> Result<(), PoolFull> {
         let Some(outside) = selection.inverted() else {
@@ -854,25 +977,22 @@ impl GpuCanvas {
         let Some(outside) = outside else {
             return Ok(());
         };
-        for (_, slot) in self.fill_layer(gpu, &ERASER, false, layer, &Arc::new(outside))? {
+        for (_, slot) in self.fill_layer(gpu, &ERASER, target, &Arc::new(outside))? {
             slot.into_iter().for_each(|slot| self.pool.release(slot));
         }
         Ok(())
     }
 
-    /// Pick up what is selected on the active layer, or all of it. Returns where the paint is.
-    /// It stays in place until [`set_move`](Self::set_move).
+    /// Pick up what is selected on the active layer, or all of it, together with its mask. Of a
+    /// folder, that is everything in it. Returns where the paint is. It stays in place until
+    /// [`set_move`](Self::set_move).
     pub fn begin_move(&mut self, gpu: &GpuContext) -> Result<[Vec2; 2], LiftError> {
         self.settle(gpu);
-        self.transform.lift(
-            gpu,
-            self.size,
-            self.layers.active().id,
-            self.selection.clone(),
-            &mut self.masks,
-            &self.pool,
-            &self.tiles,
-        )
+        let lifted = self.lift_all(gpu);
+        if lifted.is_err() {
+            self.put_back();
+        }
+        lifted
     }
 
     /// Put a picture on a new layer above the active one. Until [`end_move`](Self::end_move) it
@@ -928,21 +1048,32 @@ impl GpuCanvas {
     }
 
     /// Where to put the paint, counted from where it was picked up.
-    pub fn set_move(&mut self, change: Affine2) {
-        self.transform.set_change(change);
+    pub fn set_move(&mut self, change: impl Into<Change>) {
+        let (change, size) = (change.into(), self.size);
+        for pass in self.movers() {
+            pass.set_change(change, size);
+        }
+    }
+
+    fn movers(&mut self) -> impl Iterator<Item = &mut TransformPass> {
+        std::iter::once(&mut self.transform).chain(&mut self.followers)
     }
 
     /// Bring the canvas up to date with the move. Call once per frame.
     pub fn flush_move(&mut self, gpu: &GpuContext) {
-        self.make_room(self.transform.new_tiles_needed(self.size));
-        self.transform.show(
-            gpu,
-            self.size,
-            &mut self.masks,
-            &mut self.pool,
-            &mut self.tiles,
-            &mut self.history,
-        );
+        let size = self.size;
+        let needed = self.movers().map(|pass| pass.new_tiles_needed(size)).sum();
+        self.make_room(needed);
+        for pass in std::iter::once(&mut self.transform).chain(&mut self.followers) {
+            pass.show(
+                gpu,
+                size,
+                &mut self.masks,
+                &mut self.pool,
+                &mut self.tiles,
+                &mut self.history,
+            );
+        }
     }
 
     /// Put the paint down, or back where it was. Nothing is selected after moving it, as that
@@ -957,16 +1088,25 @@ impl GpuCanvas {
         if keep {
             self.flush_move(gpu);
         }
-        let replaced = self.transform.finish(keep, &mut self.pool, &mut self.tiles);
+        // Better none of it than a part, or a mask without its paint.
+        let failed = self.movers().any(|pass| pass.is_incomplete());
+        let keep = keep && !failed;
+        self.pool.ran_out |= failed;
+        // Letters go along with their paint, as long as all of it goes and stays in shape.
+        let whole = self.selection.is_none();
+        let change = self.transform.even_change().filter(|_| whole);
+        let mut replaced = self.transform.finish(keep, &mut self.pool, &mut self.tiles);
+        for mut pass in std::mem::take(&mut self.followers) {
+            replaced.extend(pass.finish(keep, &mut self.pool, &mut self.tiles));
+        }
         if !replaced.is_empty() {
-            let selection = self.selection.take().map(Some);
-            self.record_step(
-                replaced,
-                Before {
-                    selection,
-                    ..Default::default()
-                },
-            );
+            let mut before = Before {
+                selection: self.selection.take().map(Some),
+                ..Default::default()
+            };
+            self.part_from_texts(&replaced, &mut before, change);
+            self.record_as_it_is(replaced, before);
+            self.remember_blurred();
         }
     }
 
@@ -1029,9 +1169,15 @@ impl GpuCanvas {
     pub fn flip(&mut self, gpu: &GpuContext, vertical: bool) -> Result<(), PoolFull> {
         self.settle(gpu);
         self.flip_tiles(gpu, vertical)?;
-        self.record_step(
+        let stack = self.texts_before();
+        let change = self.mirrored(vertical);
+        self.move_all_texts(self.size, change);
+        // Mirrored letters are just as sharp.
+        self.take_blurred_texts();
+        self.record_as_it_is(
             Vec::new(),
             Before {
+                stack,
                 flip: Some(vertical),
                 ..Default::default()
             },
@@ -1041,7 +1187,7 @@ impl GpuCanvas {
 
     fn flip_tiles(&mut self, gpu: &GpuContext, vertical: bool) -> Result<(), PoolFull> {
         self.end_warp();
-        let ids: Vec<_> = self.layers.layers().iter().map(|l| l.id).collect();
+        let ids = self.layers.tile_owners();
         let plans: Vec<_> = ids
             .into_iter()
             .map(|id| {
@@ -1107,7 +1253,8 @@ impl GpuCanvas {
     /// Returns whether anything was undone. If there is no memory for it, nothing changes.
     pub fn undo(&mut self, gpu: &GpuContext) -> bool {
         self.settle(gpu);
-        if let Some(vertical) = self.history.next_flip(false)
+        let flip = self.history.next_flip(false);
+        if let Some(vertical) = flip
             && self.flip_tiles(gpu, vertical).is_err()
         {
             return false;
@@ -1123,6 +1270,9 @@ impl GpuCanvas {
         if done {
             self.warp.stepped(gpu, false, &mut self.pool);
             self.follow(gpu, reshaped, false);
+            if let Some(vertical) = flip {
+                self.mirrored(vertical);
+            }
         }
         self.revision += done as u64;
         done
@@ -1130,7 +1280,8 @@ impl GpuCanvas {
 
     pub fn redo(&mut self, gpu: &GpuContext) -> bool {
         self.settle(gpu);
-        if let Some(vertical) = self.history.next_flip(true)
+        let flip = self.history.next_flip(true);
+        if let Some(vertical) = flip
             && self.flip_tiles(gpu, vertical).is_err()
         {
             return false;
@@ -1146,6 +1297,9 @@ impl GpuCanvas {
         if done {
             self.warp.stepped(gpu, true, &mut self.pool);
             self.follow(gpu, reshaped, true);
+            if let Some(vertical) = flip {
+                self.mirrored(vertical);
+            }
         }
         self.revision += done as u64;
         done
@@ -1250,6 +1404,8 @@ impl GpuCanvas {
         self.visible.clear();
         self.visible.extend(view.visible_tiles(self.size, viewport));
         self.adjust.show(gpu, &mut self.tiles, &self.visible);
+        self.gradient.show(gpu, &mut self.tiles, &self.visible);
+        let changes_all = self.adjust.is_active() || self.gradient.is_active();
         // Adjusting changes all that is in view, and for too many tiles nothing can be reused.
         self.compositor.update(
             gpu,
@@ -1259,7 +1415,7 @@ impl GpuCanvas {
                 || self.smear.is_active()
                 || self.warp.is_active()
                 || self.transform.is_moving()
-                || (self.adjust.is_active() && self.visible.len() <= MAX_CACHED),
+                || (changes_all && self.visible.len() <= MAX_CACHED),
             &mut self.tiles,
             &mut self.pool,
             &mut self.history,

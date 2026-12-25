@@ -14,6 +14,10 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+mod mixture;
+
+pub(crate) use mixture::{page_settings, panel_settings};
+
 const EDGE: f32 = 16.0;
 const MAX_NAME: usize = 80;
 /// Good enough for a small picture of a tip.
@@ -27,15 +31,17 @@ enum Tab {
     Pressure,
     Paper,
     Color,
+    Second,
 }
 
 impl Tab {
-    const ALL: [(Self, &'static str, &'static str); 5] = [
+    const ALL: [(Self, &'static str, &'static str); 6] = [
         (Self::Tip, "Tip", "maker tip"),
         (Self::Stroke, "Stroke", "maker stroke"),
         (Self::Pressure, "Pressure", "maker pressure"),
         (Self::Paper, "Paper", "maker paper"),
         (Self::Color, "Colour", "maker colour"),
+        (Self::Second, "Second", "maker second"),
     ];
 }
 
@@ -90,6 +96,8 @@ pub struct Maker {
     /// What the brush was like in the beginning.
     original: Option<(BrushId, Brush)>,
     tips: Choices,
+    /// Without samples, as they are the same.
+    second_tips: Choices,
     papers: Choices,
     /// Where to try the brush.
     pad: Option<Rect>,
@@ -289,9 +297,17 @@ impl Maker {
     fn settings(&mut self, ui: &mut Ui, app: &mut App, rects: &mut Rects) {
         let look = look(ui);
         let gap = 4.0;
-        let width = (ui.available_width() - gap * (Tab::ALL.len() - 1) as f32) / 5.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
+        let in_line = |count: usize| {
+            let gaps = gap * (count - 1) as f32;
+            ((ui.available_width() - gaps) / count as f32).floor()
+        };
+        let mut width = in_line(Tab::ALL.len());
+        if width < 66.0 {
+            // Two lines, or the words would not fit.
+            width = in_line(Tab::ALL.len().div_ceil(2));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
             ui.spacing_mut().button_padding.x = 2.0;
             for (tab, text, name) in Tab::ALL {
                 let text = RichText::new(text).size(13.5);
@@ -314,6 +330,7 @@ impl Maker {
                 Tab::Pressure => pressure(ui, app.shelf.brush_mut(), rects),
                 Tab::Paper => self.paper(ui, app, rects),
                 Tab::Color => color(ui, app.shelf.brush_mut(), rects),
+                Tab::Second => self.second(ui, app, rects),
             }
         });
     }
@@ -658,6 +675,7 @@ fn color(ui: &mut Ui, brush: &mut Brush, rects: &mut Rects) {
     ] {
         setting(ui, rects, label, value, 0.0..=1.0, percent);
     }
+    mixture::wet_paint(ui, brush, rects);
 }
 
 #[cfg(test)]
@@ -869,10 +887,128 @@ mod tests {
     }
 
     #[test]
+    fn brushes_can_be_mixed_and_wet() {
+        let mut s = Screen::new(Interface::Desktop, (1280, 800));
+        s.app.open_maker(true);
+        s.app.shelf.brush_mut().size = 60.0;
+        s.run();
+        s.wave(1, Tool::Mouse, 0.2);
+        let plain = s.painted();
+        s.tap("maker second");
+        s.shot("maker-second-off");
+        s.tap("second on");
+        assert!(s.app.shelf.brush().second.is_some());
+        for (name, mode) in [
+            ("second cut", 2),
+            ("second contrast", 3),
+            ("second both", 0),
+        ] {
+            s.tap(name);
+            let second = s.app.shelf.brush().second.as_ref().unwrap();
+            assert_eq!(second.mode, brush_engine::DualMode::ALL[mode]);
+        }
+        s.tap("second Leaf");
+        s.tap("second spacing");
+        s.tap("maker wipe");
+        s.wave(1, Tool::Mouse, 0.2);
+        let both = s.painted();
+        assert!(both > 100 && both < plain * 9 / 10, "{both} of {plain}");
+        s.shot("maker-second");
+        s.tap("swap tips");
+        let brush = s.app.shelf.brush();
+        assert!(brush.tip.is_some() && brush.second.as_ref().unwrap().tip.is_none());
+        s.tap("swap tips");
+        s.tap("second off");
+        assert!(s.app.shelf.brush().second.is_none());
+
+        s.tap("maker colour");
+        // Below the other settings.
+        for setting in ["Mixing", "Runs dry", "Wet edges"] {
+            s.tap(setting);
+        }
+        let brush = s.app.shelf.brush().clone();
+        for value in [brush.mixing, brush.drying, brush.wet_edges] {
+            assert!((value - 0.5).abs() < 0.05, "{value}");
+        }
+        s.tap("maker wipe");
+        for (color, height) in [([0.9, 0.2, 0.1], 0.3), ([0.1, 0.3, 0.9], 0.36)] {
+            s.app.set_rgb(color);
+            s.wave(1, Tool::Mouse, height);
+        }
+        s.shot("maker-wet");
+        s.tap("maker done");
+
+        // The panel lists them, too.
+        s.app.shelf.brush_mut().second = Some(brush_engine::Second::default());
+        s.run();
+        if s.ui.find("Mixing").is_none() {
+            s.tap("brush");
+        }
+        assert!(s.ui.find("Mixing").is_some());
+        s.shot("wet-panel");
+    }
+
+    #[test]
+    fn the_second_brush_fits_small_screens() {
+        for (size, name) in [((960, 480), "low"), ((480, 860), "small")] {
+            let mut s = Screen::new(Interface::Tablet, size);
+            s.app.open_maker(true);
+            s.app.shelf.brush_mut().second = Some(brush_engine::Second::default());
+            s.run();
+            s.tap("maker second");
+            for (target, min, max) in s.ui.targets() {
+                let size = max - min;
+                let small = size.x < 47.5 || size.y < 47.5;
+                assert!(!small, "{name}: {target} is only {size}");
+                let right = max.x <= s.size.0 as f32;
+                assert!(right && min.x >= 0.0, "{name}: {target} sticks out");
+            }
+            s.shot(&format!("maker-second-{name}"));
+            s.tap("maker colour");
+            s.shot(&format!("maker-wet-{name}"));
+        }
+    }
+
+    #[test]
+    fn panels_show_wet_paint_only_where_it_does_something() {
+        for (size, name) in [((1280, 800), "wide"), ((800, 1280), "upright")] {
+            let mut s = Screen::new(Interface::Tablet, size);
+            let presets = s.app.shelf.brushes().iter();
+            let gouache = presets.enumerate().find(|(_, (_, b))| b.name == "Gouache");
+            let index = gouache.unwrap().0;
+            s.app.shelf.choose(index);
+            s.run();
+            s.tap("brush");
+            s.run();
+            if s.ui.find("adjust tab").is_none() {
+                s.tap("brush");
+            }
+            s.tap("adjust tab");
+            // Down to the end of the settings.
+            let at = s.ui.find("Flow").unwrap();
+            for step in 0..=60 {
+                let phase = match step {
+                    0 => Phase::Down,
+                    60 => Phase::Up,
+                    _ => Phase::Move,
+                };
+                s.point(1, Tool::Finger, phase, at - Vec2::Y * 15.0 * step as f32);
+                s.run();
+            }
+            s.shot(&format!("tablet-wet-{name}"));
+            assert!(s.ui.find("Mixing").is_some() && s.ui.find("second size").is_some());
+            s.app.set_mode(crate::ToolMode::Erase);
+            s.run();
+            assert!(s.ui.find("Mixing").is_none(), "erasers leave no paint");
+        }
+    }
+
+    #[test]
     fn it_works_with_fingers_and_a_pen() {
         for (size, name) in [((1280, 800), "wide"), ((800, 1280), "upright")] {
             let mut s = Screen::new(Interface::Tablet, size);
             s.app.open_maker(true);
+            s.app.shelf.brush_mut().second = Some(brush_engine::Second::default());
             s.run();
             for (_, _, tab) in Tab::ALL {
                 s.tap(tab);
@@ -883,6 +1019,8 @@ mod tests {
                 }
                 s.shot(&format!("maker-tablet-{name}-{}", &tab[6..]));
             }
+            s.app.shelf.brush_mut().second = None;
+            s.run();
             s.wave(1, Tool::Finger, 0.3);
             let one = s.painted();
             assert!(one > 500, "{one}");

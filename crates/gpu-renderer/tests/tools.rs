@@ -1,6 +1,6 @@
 //! Selecting, filling, moving and mirroring.
 
-use brush_engine::{Brush, Dab, Paint, Stroke, StrokePoint};
+use brush_engine::{Brush, Dab, Effects, Paint, Stroke, StrokePoint};
 use core_engine::{CanvasSize, Combine, Selection, TileCoord, TileId, ViewTransform};
 use glam::{Affine2, Vec2, vec2};
 use gpu_renderer::{GpuContext, LiftError, Mark, Renderer, TileBudget, wgpu};
@@ -17,6 +17,7 @@ const RED: Paint = Paint {
     tip: None,
     grain: None,
     sheet: None,
+    effects: Effects::NONE,
 };
 
 fn renderer(gpu_tiles: u32) -> Renderer {

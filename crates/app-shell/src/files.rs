@@ -1,6 +1,8 @@
+use crate::clipping::{Clipping, Pasted};
 use crate::film::Film;
 use crate::gallery::GalleryOp;
 use crate::new_canvas::NewCanvas;
+use crate::photoshop::Converted;
 use crate::video::Length;
 use core_engine::TileId;
 use document_io::{DocumentReader, DocumentWriter, Error, Meta, Picture, save_png};
@@ -34,6 +36,8 @@ pub enum FileRequest {
     Save,
     SaveAs,
     Export,
+    /// The same with all layers, for Photoshop and others that know its files.
+    ExportPhotoshop,
     /// Play how the drawing came to be.
     ShowTimelapse,
     /// Save that as a video.
@@ -62,6 +66,29 @@ pub enum FileRequest {
     ChoosePaper,
     /// A picture as a new layer.
     AddPicture,
+    /// Put a picture on the system's clipboard.
+    Copy(Copying),
+    /// The picture on the clipboard as a new layer.
+    Paste,
+    /// Hand the whole picture to another app.
+    Share,
+    /// A picture to look at while painting.
+    ChooseReference,
+    /// The artwork itself, small, in the same window.
+    ShowOverview,
+    /// Fonts to write with, from files.
+    ChooseFonts,
+}
+
+/// What to put on the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copying {
+    /// What is selected on the active layer, or all of the layer if nothing is.
+    Layer,
+    /// The same, and take it off the layer.
+    Cut,
+    /// The picture as it is seen.
+    All,
 }
 
 /// Ways to put the current document away.
@@ -69,6 +96,8 @@ pub enum FileRequest {
 pub enum Leave {
     New(NewCanvas),
     Open(PathBuf),
+    /// A drawing from another app that has just been read.
+    Convert(Arc<Converted>),
     /// End the program.
     Quit,
 }
@@ -80,6 +109,7 @@ pub enum ShellRequest {
     /// With a suggested name.
     ChooseFileToSave(String),
     ChooseFileToExport(String),
+    ChooseFileToExportPhotoshop(String),
     ChooseFileToSaveVideo(String),
     ChooseFilesToImport,
     ChoosePicturesWithCodes,
@@ -88,12 +118,25 @@ pub enum ShellRequest {
     ChooseTip,
     /// Any that the platform can turn into a PNG, JPEG or WebP.
     ChoosePicture,
+    ChooseReference,
+    /// Any number of fonts, or archives with fonts. Answered with [`FileCommand::ImportFonts`].
+    ChooseFonts,
+    /// Put this on the clipboard. Answered with [`FileCommand::Copied`].
+    Copy(Arc<Clipping>),
+    /// The same as a PNG file in the outbox, for systems where the clipboard refers to files.
+    CopyFile(PathBuf),
+    /// Get a picture from the clipboard. Answered with [`FileCommand::Pasted`].
+    Paste,
+    /// Let the user choose an app that gets this PNG file from the outbox.
+    Share(PathBuf),
     /// A finished file in the [`outbox`](crate::EngineConfig::outbox). Whoever gets this lets
     /// the user choose what happens to it.
     HandOver(PathBuf),
     /// Something can be typed there, in pixels, or not any more. For devices that have to show
     /// a keyboard first.
     Keyboard(Option<[f32; 4]>),
+    /// Whether what is typed there from now on can have several lines. Comes before the field.
+    KeyboardLines(bool),
     /// The user does not mind losing anything, or there is nothing to lose.
     Quit,
 }
@@ -103,6 +146,7 @@ pub enum FileCommand {
     Open(PathBuf),
     SaveAs(PathBuf),
     Export(PathBuf),
+    ExportPhotoshop(PathBuf),
     SaveVideo(PathBuf),
     Import(Vec<PathBuf>),
     ImportCodes(Vec<PathBuf>),
@@ -112,6 +156,14 @@ pub enum FileCommand {
     ExportBrush(PathBuf),
     SetTip(PathBuf),
     AddPicture(PathBuf),
+    SetReference(PathBuf),
+    ImportFonts(Vec<PathBuf>),
+    /// Or why the clipboard did not take it.
+    Copied(Result<(), String>),
+    /// Or why there is nothing.
+    Pasted(Result<Pasted, String>),
+    /// Another app sent a picture. It gets a layer of the open artwork, or a canvas of its own.
+    Shared(PathBuf),
     /// The user wants to end the program. Only needed if it does not save automatically.
     Quit,
     /// The system's button or gesture for going back.
@@ -218,7 +270,8 @@ impl Document {
         Self {
             stamp: Stamp::parse(stamp),
             path: (!path.is_empty()).then(|| path.into()),
-            saved: (state == "saved").then_some(revision),
+            // Followed by the guides, if there are any.
+            saved: (state.split(' ').next() == Some("saved")).then_some(revision),
             painted: Duration::ZERO,
             title: None,
         }
@@ -234,6 +287,8 @@ pub enum Target {
     /// The document goes on in the file it was in before.
     Copy(PathBuf),
     Export(PathBuf),
+    /// Exported for another app.
+    Share(PathBuf),
 }
 
 impl Target {
@@ -242,7 +297,8 @@ impl Target {
             Target::Document(path)
             | Target::Session(path)
             | Target::Copy(path)
-            | Target::Export(path) => path,
+            | Target::Export(path)
+            | Target::Share(path) => path,
         }
     }
 }
@@ -257,8 +313,12 @@ pub struct Done {
 enum Job {
     /// With a small and a large preview.
     Begin(Target, Box<Meta>, Picture, Option<Picture>),
+    /// Goes on in the same way, with the whole picture.
+    BeginPhotoshop(Target, Box<Meta>, Picture),
     /// Belongs to what has just begun.
     Film(Receiver<Film>),
+    /// The picture to look at that belongs to it, as a PNG file.
+    Reference(Arc<Vec<u8>>),
     Tile(TileId, Vec<u8>),
     /// With the canvas revision, and whether all tiles could be read.
     End(u64, bool),
@@ -268,6 +328,8 @@ enum Job {
 /// Saves on a thread of its own. The render thread only hands over tiles as they arrive from
 /// the GPU, so drawing can go on.
 pub struct Saver {
+    /// Saved with every document from now on.
+    pub reference: Option<Arc<Vec<u8>>>,
     jobs: Sender<Job>,
     done: Receiver<Done>,
     backlog: Arc<AtomicUsize>,
@@ -283,6 +345,7 @@ struct Reading {
     /// Until it is this one's turn.
     begin: Option<Job>,
     film: Option<Receiver<Film>>,
+    reference: Option<Arc<Vec<u8>>>,
 }
 
 impl Default for Saver {
@@ -297,6 +360,7 @@ impl Default for Saver {
             .spawn(move || write_files(&inbox, &outbox, &counter))
             .expect("could not start the saving thread");
         Self {
+            reference: None,
             jobs,
             done,
             backlog,
@@ -347,19 +411,54 @@ impl Saver {
             revision,
             begin: Some(Job::Begin(target, Box::new(meta), small, large)),
             film,
+            reference: self.reference.clone(),
         });
     }
 
     pub fn export(&mut self, renderer: &mut Renderer, path: PathBuf) -> Result<(), PoolFull> {
+        self.export_to(renderer, Target::Export(path))
+    }
+
+    pub fn export_to(&mut self, renderer: &mut Renderer, target: Target) -> Result<(), PoolFull> {
         let size = renderer.canvas.size();
         let picture = Picture {
             width: size.width,
             height: size.height,
             rgba: renderer.canvas.flat_pixels(&renderer.gpu)?,
         };
-        let target = Target::Export(path);
         self.open.push(target.clone());
         self.send(Job::Png(target, picture));
+        Ok(())
+    }
+
+    /// Save the current state for Photoshop, as soon as everything before it is read.
+    pub fn export_photoshop(
+        &mut self,
+        renderer: &mut Renderer,
+        target: Target,
+    ) -> Result<(), PoolFull> {
+        let (gpu, canvas) = (&renderer.gpu, &mut renderer.canvas);
+        let size = canvas.size();
+        let picture = Picture {
+            width: size.width,
+            height: size.height,
+            rgba: canvas.flat_pixels(gpu)?,
+        };
+        let snapshot = canvas.snapshot(gpu);
+        let meta = Meta {
+            size,
+            layers: snapshot.layers.clone(),
+            note: None,
+            painted: 0,
+        };
+        self.open.push(target.clone());
+        self.reading.push_back(Reading {
+            snapshot,
+            revision: canvas.revision(),
+            begin: Some(Job::BeginPhotoshop(target, Box::new(meta), picture)),
+            film: None,
+            reference: None,
+        });
         Ok(())
     }
 
@@ -403,6 +502,9 @@ impl Saver {
                 .map(Job::Film)
                 .into_iter()
                 .for_each(|f| self.send(f));
+            if let Some(reference) = reading.reference.take() {
+                self.send(Job::Reference(reference));
+            }
         }
         let (gpu, canvas) = (&renderer.gpu, &mut renderer.canvas);
         for (id, rgba) in canvas.read_snapshot(gpu, &mut reading.snapshot, wait) {
@@ -423,22 +525,63 @@ impl Saver {
     }
 }
 
+/// What is being written, tile by tile.
+enum Writer {
+    Document(Box<DocumentWriter>),
+    Photoshop(Box<switch_io::psd::Writer>),
+}
+
+impl Writer {
+    fn tile(&mut self, id: TileId, rgba: &[u8]) -> Result<(), Error> {
+        match self {
+            Writer::Document(writer) => writer.tile(id, rgba),
+            Writer::Photoshop(writer) => Ok(writer.tile(id, rgba)?),
+        }
+    }
+
+    fn finish(self) -> Result<(), Error> {
+        match self {
+            Writer::Document(writer) => writer.finish(),
+            Writer::Photoshop(writer) => Ok(writer.finish()?),
+        }
+    }
+}
+
 fn write_files(jobs: &Receiver<Job>, done: &Sender<Done>, backlog: &AtomicUsize) {
-    let mut current: Option<(Target, Result<DocumentWriter, Error>)> = None;
+    let mut current: Option<(Target, Result<Writer, Error>)> = None;
     for job in jobs {
         let finished = match job {
             Job::Begin(target, meta, small, large) => {
                 let writer = DocumentWriter::create(target.path(), &meta, &small, large.as_ref());
+                current = Some((target, writer.map(|w| Writer::Document(Box::new(w)))));
+                continue;
+            }
+            Job::BeginPhotoshop(target, meta, picture) => {
+                let (size, layers) = (meta.size, meta.layers);
+                let writer =
+                    switch_io::psd::Writer::create(target.path(), size, layers, &picture.rgba);
+                let writer = writer
+                    .map(|w| Writer::Photoshop(Box::new(w)))
+                    .map_err(Error::from);
                 current = Some((target, writer));
                 continue;
             }
             Job::Film(film) => {
                 // One picture is no film. It only waits for those that were there before.
                 if let Some((_, writer)) = &mut current
-                    && let Ok(open) = writer
+                    && let Ok(Writer::Document(open)) = writer
                     && let Ok(film) = film.recv()
                     && film.len() > 1
                     && let Err(e) = open.timelapse(&film.write())
+                {
+                    *writer = Err(e);
+                }
+                continue;
+            }
+            Job::Reference(png) => {
+                if let Some((_, writer)) = &mut current
+                    && let Ok(Writer::Document(open)) = writer
+                    && let Err(e) = open.reference(&png)
                 {
                     *writer = Err(e);
                 }
@@ -457,7 +600,7 @@ fn write_files(jobs: &Receiver<Job>, done: &Sender<Done>, backlog: &AtomicUsize)
             Job::End(revision, complete) => {
                 let (target, writer) = current.take().expect("begins before it ends");
                 let result = if complete {
-                    writer.and_then(DocumentWriter::finish)
+                    writer.and_then(Writer::finish)
                 } else {
                     // Leaves the file from last time in place.
                     let lost = "the picture could not be read from the graphics card";
@@ -576,6 +719,7 @@ mod tests {
             tip: None,
             grain: None,
             sheet: None,
+            effects: Default::default(),
         };
         r.canvas.begin_stroke(&r.gpu, paint);
         r.canvas.add_dabs(&dabs);
@@ -671,6 +815,39 @@ mod tests {
         // A file that cannot be read leaves everything as it was.
         std::fs::write(&path, b"nonsense").unwrap();
         assert!(load(&mut other, &path, BUDGET).is_err());
+        assert!(tiles(&mut other) == pixels, "saving is not lossless");
+        assert_looks_like(&mut other, &picture);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn folders_and_masks_come_back_from_files() {
+        let mut r = renderer(CanvasSize::new(600, 400));
+        let gpu = r.gpu.clone();
+        scribble(&mut r, 0);
+        let folder = r.canvas.add_folder(&gpu).unwrap();
+        r.canvas.add_mask(&gpu, folder).unwrap();
+        scribble(&mut r, 1);
+        r.canvas.select_layer(&gpu, folder);
+        let inside = r.canvas.add_layer(&gpu).unwrap();
+        scribble(&mut r, 2);
+        r.canvas.add_mask(&gpu, inside).unwrap();
+        scribble(&mut r, 3);
+        r.canvas.open_folder(folder, false);
+        r.canvas.select_layer(&gpu, inside);
+
+        let path = path("folders.icreate");
+        let layers = r.canvas.layers().clone();
+        let picture = r.canvas.flat_pixels(&gpu).unwrap();
+        let pixels = tiles(&mut r);
+        let owners: std::collections::HashSet<_> = pixels.keys().map(|t| t.layer).collect();
+        assert_eq!(owners.len(), 4, "two layers and two masks");
+        let mut saver = Saver::default();
+        saver.save(&mut r, Target::Session(path.clone()), None, 0, None);
+        saver.finish(&mut r).remove(0).result.unwrap();
+        let mut other = renderer(CanvasSize::new(10, 10));
+        load(&mut other, &path, BUDGET).unwrap();
+        assert_eq!(other.canvas.layers(), &layers);
         assert!(tiles(&mut other) == pixels, "saving is not lossless");
         assert_looks_like(&mut other, &picture);
         std::fs::remove_file(&path).unwrap();

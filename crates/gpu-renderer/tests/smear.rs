@@ -204,6 +204,7 @@ fn paint(tip: Option<Arc<TipImage>>, grain: Option<Arc<TipImage>>) -> Paint {
         tip,
         grain,
         sheet: None,
+        effects: Default::default(),
     }
 }
 

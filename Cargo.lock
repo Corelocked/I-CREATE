@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "app-shell"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "brush-engine",
  "brush-io",
@@ -175,6 +175,7 @@ dependencies = [
  "serde",
  "serde_json",
  "switch-io",
+ "text-engine",
  "zune-jpeg",
 ]
 
@@ -264,14 +265,14 @@ dependencies = [
 
 [[package]]
 name = "brush-engine"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "glam",
 ]
 
 [[package]]
 name = "brush-io"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "brush-engine",
  "png",
@@ -428,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "core-engine"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "glam",
 ]
@@ -538,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "document-io"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "core-engine",
  "png",
@@ -878,6 +879,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b93da4f759d49f7398a60c73c09a2a417115ca8056950037a3a7a8fa236ae73c"
 dependencies = [
  "bytemuck",
+ "serde_core",
 ]
 
 [[package]]
@@ -912,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "gpu-renderer"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "brush-engine",
  "bytemuck",
@@ -1840,7 +1842,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-android"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "android_logger",
  "app-shell",
@@ -1855,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "platform-desktop"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "app-shell",
  "core-engine",
@@ -2394,9 +2396,10 @@ checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
 
 [[package]]
 name = "switch-io"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "brush-engine",
+ "core-engine",
  "flate2",
  "image",
  "jpeg-encoder",
@@ -2438,6 +2441,22 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "text-engine"
+version = "0.3.0"
+dependencies = [
+ "core-engine",
+ "glam",
+ "harfrust",
+ "kurbo",
+ "log",
+ "serde",
+ "skrifa",
+ "unicode-bidi",
+ "unicode-segmentation",
+ "zip",
 ]
 
 [[package]]
@@ -2580,6 +2599,12 @@ name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
 
 [[package]]
 name = "unicode-general-category"

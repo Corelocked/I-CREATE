@@ -19,6 +19,10 @@ pub enum Icon {
     Delete,
     Up,
     Down,
+    Right,
+    Mask,
+    Picture,
+    Grip,
     Grid,
     List,
     Star,
@@ -39,6 +43,13 @@ pub enum Icon {
     Smudge,
     Liquify,
     LassoFill,
+    /// Darker to the right.
+    Gradient,
+    RoundGradient,
+    MirroredGradient,
+    AroundGradient,
+    /// A star that is on.
+    FullStar,
     /// Around, clockwise.
     TwirlRight,
     TwirlLeft,
@@ -59,6 +70,15 @@ pub enum Icon {
     Cut,
     Deselect,
     Crop,
+    Swap,
+    /// A square in perspective.
+    Distort,
+    /// Bent cloth.
+    Warp,
+    Text,
+    AlignLeft,
+    AlignMiddle,
+    AlignRight,
 }
 
 /// Draw an icon into the middle of `rect`. The shapes are laid out on a 20 by 20 grid.
@@ -108,13 +128,52 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 line(&[(8.0, y), (17.0, y)]);
             }
         }
-        Icon::Star => {
+        Icon::Star | Icon::FullStar => {
             let points = (0..10).map(|i| {
                 let angle = PI * (i as f32 / 5.0 - 0.5);
                 let radius = if i % 2 == 0 { 8.0 } else { 3.6 };
                 (10.0 + radius * angle.cos(), 10.5 + radius * angle.sin())
             });
-            closed(&points.collect::<Vec<_>>());
+            let points: Vec<_> = points.collect();
+            closed(&points);
+            if icon == Icon::FullStar {
+                // Each tip, and what is between them, as only convex shapes can be filled.
+                let inner: Vec<_> = points.iter().skip(1).step_by(2).copied().collect();
+                solid(&inner);
+                for i in 0..5 {
+                    solid(&[points[2 * i], points[2 * i + 1], points[(2 * i + 9) % 10]]);
+                }
+            }
+        }
+        Icon::Gradient | Icon::MirroredGradient => {
+            closed(&[(2.5, 3.5), (17.5, 3.5), (17.5, 16.5), (2.5, 16.5)]);
+            for i in 0..12 {
+                let x = 3.5 + i as f32 * 13.0 / 12.0;
+                let part = (i as f32 + 0.5) / 12.0;
+                let part = if icon == Icon::Gradient {
+                    part
+                } else {
+                    (2.0 * part - 1.0).abs()
+                };
+                let bar = Rect::from_min_max(at(x, 4.0), at(x + 13.0 / 12.0, 16.0));
+                painter.rect_filled(bar, 0.0, color.gamma_multiply(1.0 - part));
+            }
+        }
+        Icon::RoundGradient => {
+            for i in 0..8 {
+                let radius = (8 - i) as f32 * scale;
+                painter.circle_filled(at(10.0, 10.0), radius, color.gamma_multiply(0.22));
+            }
+        }
+        Icon::AroundGradient => {
+            let point = |angle: f32| (10.0 + 7.5 * angle.cos(), 10.0 + 7.5 * angle.sin());
+            for i in 0..16 {
+                let [from, to] = [i, i + 1].map(|i| i as f32 / 16.0 * PI * 2.0 - FRAC_PI_2);
+                let points = [(10.0, 10.0), point(from), point(to)].map(|(x, y)| at(x, y));
+                let fill = color.gamma_multiply((i as f32 + 0.5) / 16.0);
+                painter.add(Shape::convex_polygon(points.to_vec(), fill, Stroke::NONE));
+            }
+            arc(10.0, 10.0, 7.5, 7.5, 0.0, PI * 2.0);
         }
         Icon::Folder => {
             closed(&[
@@ -222,6 +281,27 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Up => line(&[(4.5, 12.5), (10.0, 7.0), (15.5, 12.5)]),
         Icon::Down => line(&[(4.5, 7.5), (10.0, 13.0), (15.5, 7.5)]),
+        Icon::Right => line(&[(7.5, 4.5), (13.0, 10.0), (7.5, 15.5)]),
+        Icon::Mask => {
+            closed(&[(2.5, 3.5), (17.5, 3.5), (17.5, 16.5), (2.5, 16.5)]);
+            painter.circle_filled(at(10.0, 10.0), 3.9 * scale, color);
+        }
+        Icon::Picture => {
+            closed(&[(2.5, 3.5), (17.5, 3.5), (17.5, 16.5), (2.5, 16.5)]);
+            line(&[
+                (3.5, 14.5),
+                (8.0, 9.0),
+                (11.0, 12.5),
+                (13.0, 10.5),
+                (16.5, 14.5),
+            ]);
+            painter.circle_filled(at(13.3, 7.0), 1.3 * scale, color);
+        }
+        Icon::Grip => {
+            for y in [6.0, 10.0, 14.0] {
+                line(&[(4.0, y), (16.0, y)]);
+            }
+        }
         Icon::Pin => {
             // Upright pushpin: cap, body, flange, and needle.
             line(&[(7.0, 3.5), (13.0, 3.5)]);
@@ -396,6 +476,40 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Crop => {
             line(&[(5.5, 2.0), (5.5, 14.5), (18.0, 14.5)]);
             line(&[(2.0, 5.5), (14.5, 5.5), (14.5, 18.0)]);
+        }
+        Icon::Swap => {
+            line(&[(3.0, 7.0), (16.5, 7.0)]);
+            line(&[(12.5, 3.0), (16.5, 7.0), (12.5, 11.0)]);
+            line(&[(17.0, 14.0), (3.5, 14.0)]);
+            line(&[(7.0, 10.5), (3.5, 14.0), (7.0, 17.5)]);
+        }
+        Icon::Text => {
+            line(&[(3.5, 7.0), (3.5, 3.5), (16.5, 3.5), (16.5, 7.0)]);
+            line(&[(10.0, 3.5), (10.0, 16.5)]);
+            line(&[(7.0, 16.5), (13.0, 16.5)]);
+        }
+        Icon::AlignLeft | Icon::AlignMiddle | Icon::AlignRight => {
+            for (y, short) in [(4.5, 0.0), (10.0, 6.0), (15.5, 3.0)] {
+                let (left, right) = match icon {
+                    Icon::AlignLeft => (0.0, short),
+                    Icon::AlignRight => (short, 0.0),
+                    _ => (short * 0.5, short * 0.5),
+                };
+                line(&[(3.0 + left, y), (17.0 - right, y)]);
+            }
+        }
+        Icon::Distort => {
+            closed(&[(3.0, 5.5), (17.0, 2.5), (17.0, 17.5), (3.0, 14.5)]);
+            line(&[(8.6, 4.3), (8.6, 15.7)]);
+            line(&[(3.0, 10.0), (17.0, 10.0)]);
+        }
+        Icon::Warp => {
+            let wave = |along: f32| 1.8 * ((along - 3.0) / 14.0 * PI * 2.0).sin();
+            let along: Vec<f32> = (0..=16).map(|i| 3.0 + i as f32 * 14.0 / 16.0).collect();
+            for at in [4.0, 10.0, 16.0] {
+                line(&along.iter().map(|&v| (v, at - wave(v))).collect::<Vec<_>>());
+                line(&along.iter().map(|&v| (at + wave(v), v)).collect::<Vec<_>>());
+            }
         }
     }
 }

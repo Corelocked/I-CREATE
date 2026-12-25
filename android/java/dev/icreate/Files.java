@@ -35,7 +35,7 @@ final class Files {
         delete(new File(context.getCacheDir(), "out"));
     }
 
-    private static void delete(File file) {
+    static void delete(File file) {
         File[] inside = file.listFiles();
         if (inside != null) {
             for (File other : inside) {
@@ -66,14 +66,16 @@ final class Files {
         }
     }
 
-    /** Whether it is a PNG or JPEG, which the engine reads by itself. */
+    /** Whether it is a PNG, JPEG or Photoshop file, which the engine reads by itself. */
     private static boolean isPlain(File file) throws IOException {
         byte[] start = new byte[4];
         try (InputStream from = new FileInputStream(file)) {
             int count = from.read(start);
             boolean png = start[0] == (byte) 0x89 && start[1] == 'P' && start[2] == 'N';
             boolean jpeg = start[0] == (byte) 0xff && start[1] == (byte) 0xd8;
-            return count == start.length && (png || jpeg);
+            boolean photoshop = start[0] == '8' && start[1] == 'B' && start[2] == 'P'
+                    && start[3] == 'S';
+            return count == start.length && (png || jpeg || photoshop);
         }
     }
 

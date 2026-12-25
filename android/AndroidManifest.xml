@@ -28,7 +28,7 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Pictures with QR codes from a chat, tips and brush files. -->
+            <!-- Pictures for the canvas or with QR codes, tips and brush files. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
@@ -37,5 +37,12 @@
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
+        <!-- Lets other apps read a picture that was copied here or shared with them, and nothing
+             else. They need permission for each one. -->
+        <provider
+            android:name=".PictureProvider"
+            android:authorities="dev.icreate.pictures"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

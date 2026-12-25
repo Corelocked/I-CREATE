@@ -163,6 +163,29 @@ impl History {
         }
     }
 
+    /// Which step undo would take back. Every step has a number of its own, also after redo.
+    pub fn last(&self) -> Option<u64> {
+        self.undo.back().map(|step| step.id)
+    }
+
+    /// Let the last step do something else as well, given what that replaced.
+    pub fn amend(&mut self, tiles: Vec<(TileId, Option<TileSlot>)>, pool: &mut TilePool) {
+        let Some(step) = self.undo.back_mut() else {
+            debug_assert!(false, "there is no step");
+            return;
+        };
+        let known: HashSet<_> = step.tiles.iter().map(|(tile, _)| *tile).collect();
+        for (tile, old) in tiles {
+            if known.contains(&tile) {
+                // Only the step itself ever made this one.
+                old.into_iter().for_each(|slot| pool.release(slot));
+            } else {
+                step.tiles
+                    .push((tile, old.map_or(Saved::Empty, Saved::Gpu)));
+            }
+        }
+    }
+
     /// Give the open step up, and put everything back that it replaced. This cannot run out of
     /// memory, as it takes no more than there was before.
     pub fn take_back(&mut self, gpu: &GpuContext, pool: &mut TilePool, tiles: &mut LayerTiles) {

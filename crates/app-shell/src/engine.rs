@@ -1,26 +1,38 @@
-use crate::adding::{Adding, Loaded};
+mod photoshop;
+mod sharing;
+mod writing;
+
+use self::sharing::Sharing;
+use self::writing::Writing;
+use crate::adding::{Adding, Found, Loaded, Source};
 use crate::files::{self, Document, Done, Saver, Stamp, Target};
 use crate::film::{Film, Recorder};
+use crate::fonts::FontNews;
 use crate::gallery::{Gallery, GalleryOp, PictureKey, file_name};
 use crate::gallery_view::GalleryInfo;
 use crate::import::{self, Imported, import};
 use crate::pad::Pad;
 use crate::photo;
+use crate::photoshop::{Converted, Reading, is_photoshop};
+use crate::reference::Reference;
 use crate::shelf::ShelfKeeper;
 use crate::video::{self, Length, VideoMaker};
 use crate::{
-    App, AppUi, BrushPreviews, CanvasOp, FileCommand, FileRequest, FrameStats, InputEvent,
-    Interface, LayerOp, Leave, Placement, SelectionOp, ShellRequest, StatsInfo, Summary, ToolMode,
-    UiInfo, fill_test_layers,
+    App, AppUi, BrushPreviews, CanvasOp, FileCommand, FileRequest, FrameStats, Guides, InputEvent,
+    Interface, LayerOp, Leave, Placement, SelectionOp, ShellRequest, StatsInfo, Summary,
+    TextAnswer, ToolMode, UiInfo, fill_test_layers,
 };
 use brush_engine::TipImage;
 use brush_io::BrushId;
-use core_engine::{CanvasSize, InputSample, LayerStack, Phase, PointerButton, Selection, Tool};
+use core_engine::{
+    CanvasSize, InputSample, LayerId, LayerStack, Phase, PointerButton, Selection, Surface,
+    TextBlock, Tool,
+};
 use document_io::Picture;
 use glam::Vec2;
 use gpu_renderer::{
-    Acquired, AdjustError, GpuCanvas, GpuContext, LiftError, PendingPixels, PictureError, PoolFull,
-    PresentPreference, Renderer, TileBudget, WindowSurface, wgpu,
+    Acquired, AdjustError, GpuCanvas, GpuContext, GradientError, LiftError, PendingPixels,
+    PictureError, PoolFull, PresentPreference, Renderer, TileBudget, WindowSurface, wgpu,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,7 +56,10 @@ const BACK_PEN_GUARD: Duration = Duration::from_millis(500);
 /// Second Back within this window leaves the canvas for the gallery on tablets.
 const BACK_CONFIRM: Duration = Duration::from_secs(2);
 const READING: &str = "Reading the picture...";
+const OUT_OF_MEMORY: &str = "Out of graphics memory. Merge or delete layers to go on";
 const TOO_MANY_LAYERS: &str = "There is no room for more layers";
+const NO_ROOM_FOR_MASK: &str =
+    "Not enough graphics memory for this mask. Merge or delete layers first";
 
 pub struct EngineConfig {
     pub interface: Interface,
@@ -120,7 +135,15 @@ enum Message {
     /// With what would have stopped it.
     VideoDone(PathBuf, Result<(), String>, Arc<AtomicBool>),
     /// With what would have stopped it.
-    PictureLoaded(Result<Loaded, String>, Arc<AtomicBool>),
+    PictureLoaded(Result<Found, String>, Arc<AtomicBool>),
+    /// What the platform should do with a copy, or what went wrong.
+    CopyReady(Result<ShellRequest, String>),
+    /// With what would have stopped it.
+    ReferenceReady(Result<Reference, String>, Arc<AtomicBool>),
+    /// With what would have stopped it.
+    PhotoshopRead(Result<Arc<Converted>, String>, Arc<AtomicBool>),
+    /// Texts that were drawn, and everything else about fonts.
+    Fonts(FontNews),
     Shutdown,
 }
 
@@ -363,10 +386,15 @@ struct Engine {
     tip_for: Option<(BrushId, Part)>,
     /// A picture that is about to get a layer.
     adding: Option<Adding>,
+    /// A drawing that is about to be opened.
+    photoshop: Option<Reading>,
+    sharing: Sharing,
+    writing: Writing,
     /// To try brushes on in the brush maker.
     pad: Pad,
     /// Where the platform was told that something can be typed.
     typing: Option<[f32; 4]>,
+    writes_lines: bool,
     /// The pictures in the layers panel have to wait for the end of a stroke.
     pictures_wait: bool,
     /// The canvas revision in the session file.
@@ -376,6 +404,8 @@ struct Engine {
     after_save: Option<Leave>,
     /// The last version of an artwork that was handed over for saving.
     handed_over: Option<(PathBuf, u64)>,
+    /// The guides that were handed over with it, or came with the file.
+    saved_guides: Option<Guides>,
     /// When the canvas took the place of the gallery.
     arrived: Option<Instant>,
     /// Pointer that was pressed too early to be meant for the canvas.
@@ -402,7 +432,11 @@ impl Engine {
             instance,
             sender,
             receiver,
-            app: App::new(config.canvas),
+            app: {
+                let mut app = App::new(config.canvas);
+                app.can_share = config.outbox.is_some();
+                app
+            },
             ui: {
                 let mut ui = AppUi::new(config.interface);
                 ui.film.can_save = config.video.is_some();
@@ -436,13 +470,18 @@ impl Engine {
             shelf_keeper: None,
             tip_for: None,
             adding: None,
+            photoshop: None,
+            sharing: Sharing::default(),
+            writing: Writing::default(),
             pad: Pad::default(),
             typing: None,
+            writes_lines: false,
             pictures_wait: false,
             session_revision: 0,
             last_autosave: Instant::now(),
             after_save: None,
             handed_over: None,
+            saved_guides: None,
             arrived: None,
             too_early: None,
             last_input: Instant::now(),
@@ -515,6 +554,10 @@ impl Engine {
         }
         if self.can_record() && self.timelapse.is_waiting() {
             self.record();
+            return Ok(());
+        }
+        if self.overview_is_due() {
+            self.update_overview();
             return Ok(());
         }
         // What comes after saving would end a stroke, so that waits.
@@ -600,11 +643,17 @@ impl Engine {
                 }
             }
             Message::PictureLoaded(result, stop) => self.picture_loaded(result, &stop),
+            Message::CopyReady(request) => self.copy_ready(request),
+            Message::ReferenceReady(result, stop) => self.reference_ready(result, &stop),
+            Message::PhotoshopRead(result, stop) => self.photoshop_read(result, &stop),
+            Message::Fonts(news) => self.font_news(news),
             Message::Shutdown => {
                 self.stop_video();
                 self.adding.take().into_iter().for_each(Adding::finish);
+                self.photoshop.take().into_iter().for_each(Reading::finish);
                 self.destroy_surface();
                 self.finish_saving();
+                self.finish_fonts();
                 self.running = false;
             }
         }
@@ -652,9 +701,16 @@ impl Engine {
         let covered = self.app.in_gallery || self.app.in_maker;
         if !taken && (action || !covered) && !self.is_too_early(&event) {
             let crop = self.app.crop().copied();
+            let moved = self.app.moving().map(Placement::is_changed);
+            let writing = self.app.texting().map(|t| (t.focus, t.block.pos));
+            let asks = self.app.text_question();
             self.dirty |= self.app.handle(event);
-            // Its size is shown.
-            if self.app.crop().copied() != crop {
+            // Its size is shown, and whether there is anything to reset.
+            if self.app.crop().copied() != crop
+                || self.app.moving().map(Placement::is_changed) != moved
+                || self.app.texting().map(|t| (t.focus, t.block.pos)) != writing
+                || self.app.text_question() != asks
+            {
                 self.ui.invalidate();
             }
         }
@@ -679,6 +735,7 @@ impl Engine {
             if self.config.session.is_none() && self.config.bench.is_none() {
                 self.ui.notify("Automatic saving is off in this window");
             }
+            self.take_early();
         }
         let renderer = self.renderer.as_ref().expect("created above");
         let surface = WindowSurface::new(
@@ -795,6 +852,7 @@ impl Engine {
             for request in self.app.take_file_requests() {
                 self.file_request(request);
             }
+            self.leave_for_photoshop();
         }
         self.update_layer_pictures();
         self.draw(&frame);
@@ -812,9 +870,10 @@ impl Engine {
         }
         self.finish_bench(started);
         self.record();
+        self.update_overview();
         // Something in the interface is moving.
         self.dirty |= self.app.ui_shown() && self.ui.needs_run();
-        self.dirty |= self.can_place_picture();
+        self.dirty |= self.can_place_picture() || self.can_leave_for_photoshop();
         if self.saver.is_busy() && !self.app.is_drawing() {
             self.pump_saver();
         }
@@ -836,6 +895,12 @@ impl Engine {
     /// Bring the canvas up to date with the app, predicting the stroke `ahead`.
     fn update_canvas(&mut self, ahead: Duration) {
         let ops = self.app.take_ops();
+        if !ops.is_empty() {
+            self.finish_redrawing();
+        }
+        if self.app.mode() == ToolMode::Text {
+            self.start_fonts();
+        }
         let Some(renderer) = &mut self.renderer else {
             return;
         };
@@ -853,8 +918,11 @@ impl Engine {
             self.document.painted += pause.filter(|t| *t < LONGEST_THOUGHT).unwrap_or_default();
         }
         let mut warning = None;
+        // There is no step for a text that could not be drawn.
+        let mut unwritten = false;
         for op in ops {
             match op {
+                CanvasOp::Undo if std::mem::take(&mut unwritten) => {}
                 CanvasOp::Begin(paint) => canvas.begin_stroke(gpu, paint),
                 CanvasOp::BeginSmear(smear) => canvas.begin_smear(gpu, smear),
                 CanvasOp::BeginWarp(warp) => canvas.begin_warp(gpu, warp),
@@ -872,7 +940,9 @@ impl Engine {
                     warning = change_layers(gpu, canvas, op).err().or(warning);
                 }
                 CanvasOp::Lift => {
+                    let is_folder = canvas.layers().active().is_folder();
                     let lifted = canvas.begin_move(gpu).map_err(|e| match e {
+                        LiftError::Empty if is_folder => "There is no paint to move in this folder",
                         LiftError::Empty => "There is no paint to move on this layer",
                         LiftError::TooLarge => "This is too large to be moved in one piece",
                     });
@@ -907,6 +977,35 @@ impl Engine {
                     }
                     canvas.end_adjust(gpu, adjustment.is_some());
                 }
+                CanvasOp::Gradient => {
+                    let ready = canvas.begin_gradient(gpu).map_err(gradient_notice);
+                    self.app.gradient_ready(ready);
+                }
+                CanvasOp::EndGradient(gradient) => {
+                    let keep = gradient.is_some();
+                    gradient.into_iter().for_each(|g| canvas.set_gradient(g));
+                    canvas.end_gradient(gpu, keep);
+                }
+                CanvasOp::FindText(at) => {
+                    let found = canvas.text_at(at);
+                    let found = found.and_then(|id| text_of(canvas, id));
+                    if found.is_none() && canvas.layers().layers().len() >= LayerStack::MAX_LAYERS {
+                        warning = Some(TOO_MANY_LAYERS);
+                    } else {
+                        self.app.text_found(at, found);
+                    }
+                }
+                CanvasOp::OpenText(id) => {
+                    if let Some(found) = text_of(canvas, id) {
+                        self.app.text_found(Vec2::ZERO, Some(found));
+                    }
+                }
+                CanvasOp::EndText { layer, text } => {
+                    let before = canvas.revision();
+                    let ended = self.writing.end(gpu, canvas, layer, text);
+                    unwritten = ended.is_err() && canvas.revision() == before;
+                    warning = ended.err().or(warning);
+                }
                 op => warning = use_selection(gpu, canvas, op).err().or(warning),
             }
             // Before the next one puts it down.
@@ -915,6 +1014,9 @@ impl Engine {
             }
             if let Some(adjusting) = self.app.adjusting() {
                 canvas.set_adjust(adjusting.adjustment, false);
+            }
+            if let Some(gradient) = self.app.gradient_fill() {
+                canvas.set_gradient(gradient);
             }
         }
         // Undo can do that as well.
@@ -929,15 +1031,26 @@ impl Engine {
             let original = adjusting.original && self.app.ui_shown();
             canvas.set_adjust(adjusting.adjustment, original);
         }
+        if let Some(gradient) = self.app.gradient_fill() {
+            canvas.set_gradient(gradient);
+        }
         canvas.flush_move(gpu);
         if (self.app.moving().is_some() && !canvas.is_moving())
             || (self.app.adjusting().is_some() && !canvas.is_adjusting())
+            || (self.app.gradient().is_some() && !canvas.is_filling())
         {
             // Saving, for example, puts it down.
             self.app.put_down();
             self.ui.invalidate();
             self.dirty = true;
         }
+        if self.writing.is_over(&self.app, canvas) {
+            // The same, but not without the last words.
+            self.app.place();
+            self.ui.invalidate();
+            self.dirty = true;
+        }
+        self.writing.follow(&mut self.app, gpu, canvas);
         if !self.app.is_liquifying() {
             canvas.end_warp();
         }
@@ -945,11 +1058,17 @@ impl Engine {
         canvas.set_tail(self.app.tail(ahead));
         canvas.flush_stroke(gpu);
         canvas.maintain(gpu);
-        self.app.layer_visible = canvas.layers().active().visible;
+        self.app.look_at_layers(canvas.layers());
         self.app.has_selection = canvas.selection().is_some();
-        if canvas.take_ran_out() {
-            warning = Some("Out of graphics memory. Merge or delete layers to go on");
+        // Every frame may run out again, and a warning asks for another frame.
+        if canvas.take_ran_out() && self.ui.notice_text() != Some(OUT_OF_MEMORY) {
+            warning = Some(OUT_OF_MEMORY);
         }
+        if canvas.take_text_lost() {
+            warning.get_or_insert(writing::TEXT_LOST);
+        }
+        let blurred = canvas.take_blurred_texts();
+        self.sharpen_texts(blurred);
         warning.into_iter().for_each(|text| self.warn(text));
     }
 
@@ -969,7 +1088,8 @@ impl Engine {
     }
 
     fn is_layer_busy(&self) -> bool {
-        self.app.is_drawing() || self.app.adjusting().is_some()
+        let app = &self.app;
+        app.is_drawing() || app.adjusting().is_some() || app.gradient().is_some()
     }
 
     /// Tell the user something that should not be missed, even if the interface is hidden.
@@ -1043,6 +1163,11 @@ impl Engine {
         let typing = self.ui.text_field();
         if self.typing != typing {
             self.typing = typing;
+            let lines = self.ui.writes_lines();
+            if typing.is_some() && self.writes_lines != lines {
+                self.writes_lines = lines;
+                (self.config.on_request)(ShellRequest::KeyboardLines(lines));
+            }
             (self.config.on_request)(ShellRequest::Keyboard(typing));
         }
         for (id, brush) in self.ui.take_wanted_strokes() {
@@ -1052,6 +1177,7 @@ impl Engine {
                 self.ui.show_stroke(id, brush, &picture);
             }
         }
+        self.serve_fonts();
         if let Some(gallery) = &mut self.gallery {
             for key in self.ui.gallery.take_wanted() {
                 gallery.ask_for(key);
@@ -1074,6 +1200,7 @@ impl Engine {
             self.stats_drawn = Some(Instant::now());
             self.stats_stale = false;
         }
+        self.keep_reference();
     }
 
     fn draw(&mut self, frame: &wgpu::SurfaceTexture) {
@@ -1125,10 +1252,17 @@ impl Engine {
     }
 
     fn file_request(&mut self, request: FileRequest) {
+        let had_selection = self.app.has_selection;
+        if request == FileRequest::ChooseFonts {
+            // For the text that is being written.
+            self.choose_fonts();
+            return;
+        }
         // What is being moved belongs to the document where it is now.
         self.app.place();
         self.app.leave_crop();
         self.update_canvas(Duration::ZERO);
+        self.finish_redrawing();
         self.after_save = None;
         let name = self.document.name();
         match request {
@@ -1180,6 +1314,14 @@ impl Engine {
                 }
             }
             FileRequest::Export => (self.config.on_request)(ShellRequest::ChooseFileToExport(name)),
+            FileRequest::ExportPhotoshop if self.config.outbox.is_some() => {
+                if let Some(path) = self.outgoing(&name, "psd") {
+                    self.export_photoshop(path);
+                }
+            }
+            FileRequest::ExportPhotoshop => {
+                (self.config.on_request)(ShellRequest::ChooseFileToExportPhotoshop(name));
+            }
             FileRequest::ShowTimelapse => {
                 if let Ok(film) = self.whole_film().recv() {
                     self.ui.open_film(film);
@@ -1246,6 +1388,24 @@ impl Engine {
                     (self.config.on_request)(ShellRequest::ChoosePicture);
                 }
             }
+            // It would be the whole layer now.
+            FileRequest::Copy(crate::Copying::Layer | crate::Copying::Cut)
+                if had_selection && !self.app.has_selection =>
+            {
+                self.warn("What you moved is put down now. Select it again to copy it");
+            }
+            FileRequest::Copy(what) => self.copy(what),
+            FileRequest::Paste => self.paste(),
+            FileRequest::Share => {
+                if let Some(path) = self.outgoing(&name, "png") {
+                    self.share(path);
+                }
+            }
+            FileRequest::ChooseReference => {
+                (self.config.on_request)(ShellRequest::ChooseReference);
+            }
+            FileRequest::ShowOverview => self.show_overview(),
+            FileRequest::ChooseFonts => unreachable!("handled above"),
         }
         self.dirty = true;
     }
@@ -1258,7 +1418,13 @@ impl Engine {
         {
             return;
         }
-        if command != FileCommand::Back {
+        // These come by themselves, maybe in the middle of a stroke.
+        let command = match command {
+            FileCommand::Copied(result) => return self.copied(result),
+            FileCommand::Pasted(result) => return self.pasted(result),
+            command => command,
+        };
+        if command != FileCommand::Back && !self.is_about_fonts(&command) {
             self.app.place();
         }
         // Whatever is still on its way to the canvas belongs to the document.
@@ -1266,7 +1432,9 @@ impl Engine {
             self.app.release_pointers();
         }
         self.update_canvas(Duration::ZERO);
+        self.finish_redrawing();
         match command {
+            FileCommand::Open(path) if is_photoshop(&path) => self.open_photoshop(path),
             FileCommand::Open(path) => self.file_request(FileRequest::Leave(Leave::Open(path))),
             FileCommand::SaveAs(path) if self.is_kept() => {
                 if self.document.path.as_ref() == Some(&path) {
@@ -1277,13 +1445,31 @@ impl Engine {
             }
             FileCommand::SaveAs(path) => self.save(Target::Document(path)),
             FileCommand::Export(path) => self.export(path),
+            FileCommand::ExportPhotoshop(path) => self.export_photoshop(path),
             FileCommand::SaveVideo(path) => self.make_video(path),
-            FileCommand::Import(paths) => self.import(&paths, import),
+            FileCommand::Import(mut paths) => {
+                if let Some(index) = paths.iter().position(|path| is_photoshop(path)) {
+                    self.open_photoshop(paths.swap_remove(index));
+                    let count = paths.len();
+                    // Their pictures are no brushes.
+                    paths.retain(|path| !is_photoshop(path));
+                    if paths.len() < count {
+                        (self.ui).notify("Photoshop files can only be opened one at a time");
+                    }
+                }
+                let fonts: Vec<_> = paths.extract_if(.., |p| is_font(p)).collect();
+                if !fonts.is_empty() {
+                    self.import_fonts(fonts);
+                }
+                if !paths.is_empty() {
+                    self.import(&paths, import);
+                }
+            }
             FileCommand::ImportCodes(paths) => self.import(&paths, import::import_codes),
             FileCommand::Dropped(paths) => {
                 let is_artwork = |path: &PathBuf| {
                     let extension = path.extension();
-                    extension.is_some_and(|e| e == document_io::EXTENSION)
+                    extension.is_some_and(|e| e == document_io::EXTENSION) || is_photoshop(path)
                 };
                 let (artworks, mut others): (Vec<_>, Vec<_>) =
                     paths.into_iter().partition(is_artwork);
@@ -1292,14 +1478,20 @@ impl Engine {
                         others.extract_if(.., |p| photo::is_picture(p)).collect();
                     let more = pictures.len() > 1;
                     if let Some(path) = pictures.into_iter().next() {
-                        self.add_picture(path);
+                        self.add_picture(Source::File(path));
                     }
                     if more && self.adding.is_some() {
                         self.ui.notify("Pictures can only be added one at a time");
                     }
                 }
-                if let Some(path) = artworks.into_iter().next() {
-                    self.file_request(FileRequest::Leave(Leave::Open(path)));
+                match artworks.into_iter().next() {
+                    Some(path) if is_photoshop(&path) => self.open_photoshop(path),
+                    Some(path) => self.file_request(FileRequest::Leave(Leave::Open(path))),
+                    None => {}
+                }
+                let fonts: Vec<_> = others.extract_if(.., |p| is_font(p)).collect();
+                if !fonts.is_empty() {
+                    self.import_fonts(fonts);
                 }
                 // All at once, so that there is one message about all of them.
                 if !others.is_empty() {
@@ -1308,18 +1500,33 @@ impl Engine {
             }
             FileCommand::ExportBrush(path) => self.export_brush(path),
             FileCommand::SetTip(path) => self.set_tip(&path),
-            FileCommand::AddPicture(path) => self.add_picture(path),
+            FileCommand::AddPicture(path) => self.add_picture(Source::File(path)),
+            FileCommand::SetReference(path) => self.choose_reference(path),
+            FileCommand::Shared(path) if is_photoshop(&path) => self.open_photoshop(path),
+            FileCommand::ImportFonts(paths) => self.import_fonts(paths),
+            FileCommand::Shared(path) => self.shared(path),
+            FileCommand::Copied(_) | FileCommand::Pasted(_) => unreachable!("handled above"),
             FileCommand::Quit => self.file_request(FileRequest::Leave(Leave::Quit)),
             FileCommand::Back => {
                 let resting = self
                     .last_pen_at
                     .is_some_and(|t| t.elapsed() < BACK_PEN_GUARD);
-                if !self.ui.go_back() {
-                    if self.app.crop().is_some() {
+                if self.app.answer_text(TextAnswer::Cancel) {
+                    self.ui.invalidate();
+                } else if !self.ui.go_back() {
+                    if self.app.is_moving_guide() {
+                        if !resting || self.config.interface == Interface::Desktop {
+                            self.app.leave_guide(true);
+                            self.ui.invalidate();
+                        }
+                    } else if self.app.crop().is_some() {
                         if !resting || self.config.interface == Interface::Desktop {
                             self.app.leave_crop();
                             self.ui.invalidate();
                         }
+                    } else if self.app.texting().is_some() {
+                        self.app.place();
+                        self.ui.invalidate();
                     } else if self.app.in_gallery || self.gallery.is_none() {
                         (self.config.on_request)(ShellRequest::Quit);
                     } else if self.config.interface == Interface::Tablet {
@@ -1339,7 +1546,10 @@ impl Engine {
                     }
                 }
             }
-            FileCommand::Cancelled => self.after_save = None,
+            FileCommand::Cancelled => {
+                self.after_save = None;
+                self.go_on_writing();
+            }
         }
         self.dirty = true;
     }
@@ -1526,8 +1736,14 @@ impl Engine {
         }
     }
 
-    fn import(&mut self, paths: &[PathBuf], read: fn(&Path) -> Result<Imported, String>) {
-        let (mut brushes, mut palettes, mut failed) = (Vec::new(), Vec::new(), None);
+    fn import(
+        &mut self,
+        paths: &[PathBuf],
+        mut read: impl FnMut(&Path) -> Result<Imported, String>,
+    ) {
+        // Each set with its name. Brushes that came alone are together.
+        let (mut sets, mut single) = (Vec::new(), Vec::new());
+        let (mut palettes, mut failed) = (Vec::new(), None);
         let (mut unreadable, mut damaged, mut simplified) = (0, 0, 0);
         for path in paths {
             match read(path) {
@@ -1535,7 +1751,12 @@ impl Engine {
                     unreadable += imported.unreadable;
                     damaged += imported.damaged;
                     simplified += imported.simplified;
-                    brushes.extend(imported.brushes);
+                    if imported.brushes.len() > 1 {
+                        let name = path.file_stem().unwrap_or_default();
+                        sets.push((name.to_string_lossy().into_owned(), imported.brushes));
+                    } else {
+                        single.extend(imported.brushes);
+                    }
                     palettes.extend(imported.palettes);
                 }
                 Err(e) => {
@@ -1545,8 +1766,25 @@ impl Engine {
                 }
             }
         }
-        let missing = brushes.iter().filter(|b| b.missing_tip.is_some()).count();
-        let brushes = self.app.shelf.add(brushes);
+        let all = sets.iter().flat_map(|(_, set)| set).chain(&single);
+        let missing = all.filter(|b| b.missing_tip.is_some()).count();
+        let mut brushes = 0;
+        if single.len() > 1 {
+            sets.push(("Imported brushes".into(), single));
+        } else {
+            brushes += self.app.shelf.add(single);
+        }
+        let mut first = (brushes > 0).then(|| self.app.shelf.id());
+        for (name, set) in sets {
+            let count = self.app.shelf.add_to_folder(set, &name);
+            if count > 0 {
+                first.get_or_insert(self.app.shelf.id());
+            }
+            brushes += count;
+        }
+        if let Some(first) = first {
+            self.app.shelf.choose_id(first);
+        }
         let palettes = self.app.shelf.add_palettes(palettes);
         if brushes > 0 {
             self.app.set_mode(ToolMode::Paint);
@@ -1636,13 +1874,18 @@ impl Engine {
     }
 
     /// Start reading a picture. It gets its layer in [`place_picture`](Self::place_picture).
-    fn add_picture(&mut self, path: PathBuf) {
+    fn add_picture(&mut self, source: Source) {
         if !self.canvas_shown() {
             // On Android the app may have ended while the picture was chosen.
             self.warn("Open an artwork first, then add the picture to it");
             return;
         }
-        if !self.has_room_for_layer() {
+        self.read_picture(source);
+    }
+
+    fn read_picture(&mut self, source: Source) {
+        // In the gallery, it gets another canvas.
+        if !self.app.in_gallery && !self.has_room_for_layer() {
             return;
         }
         let Some(renderer) = &self.renderer else {
@@ -1650,7 +1893,7 @@ impl Engine {
         };
         let sender = self.sender.clone();
         let done = move |result, stop| drop(sender.send(Message::PictureLoaded(result, stop)));
-        match Adding::start(renderer.gpu.clone(), path, done) {
+        match Adding::start(renderer.gpu.clone(), source, done) {
             Ok(adding) => {
                 self.adding = Some(adding);
                 self.ui.notify_long(READING);
@@ -1659,7 +1902,7 @@ impl Engine {
         }
     }
 
-    fn picture_loaded(&mut self, result: Result<Loaded, String>, stop: &Arc<AtomicBool>) {
+    fn picture_loaded(&mut self, result: Result<Found, String>, stop: &Arc<AtomicBool>) {
         // Those that were given up are of no interest any more.
         let Some(adding) = self.adding.as_mut().filter(|a| a.is(stop)) else {
             return;
@@ -1668,9 +1911,17 @@ impl Engine {
             self.ui.clear_notice();
         }
         match result {
-            Ok(picture) => {
+            Ok(Found::Picture(picture)) => {
                 adding.loaded = Some(picture);
                 self.dirty |= self.active.is_some();
+                self.makes_canvas();
+            }
+            Ok(Found::Codes(codes)) => {
+                let file = PathBuf::from(&adding.file);
+                self.adding = None;
+                let mut codes = Some(codes);
+                self.import(&[file], |_| Ok(codes.take().unwrap_or_default()));
+                self.ui.invalidate();
             }
             Err(e) => {
                 let text = format!("Could not add {}: {e}", adding.file);
@@ -1701,20 +1952,41 @@ impl Engine {
         // What was being moved stays where it is.
         self.app.place();
         self.update_canvas(Duration::ZERO);
+        self.finish_redrawing();
         let adding = self.adding.take();
         let (Some(renderer), Some(adding)) = (&mut self.renderer, adding) else {
             return;
         };
-        let Some((picture, reduced)) = &adding.loaded else {
+        let Some(Loaded {
+            picture,
+            reduced,
+            place,
+        }) = &adding.loaded
+        else {
             return;
         };
         let (width, height) = picture.size();
         let canvas = &mut renderer.canvas;
         let size = Vec2::new(width as f32, height as f32);
-        let start = Placement::fitted(size, *reduced, canvas.size());
+        let end = glam::ivec2(canvas.size().width as i32, canvas.size().height as i32);
+        // Where it was copied, if all of it is on this canvas there.
+        let place = place.filter(|at| {
+            let last = at.saturating_add(glam::ivec2(width as i32, height as i32));
+            *reduced == 1.0 && at.min_element() >= 0 && last.cmple(end).all()
+        });
+        let start = match place {
+            Some(corner) => Placement::at(size, corner),
+            None => Placement::fitted(size, *reduced, canvas.size()),
+        };
         let added = canvas.begin_picture(&renderer.gpu, picture, &adding.name, start.change());
         match added {
-            Ok(()) => self.app.place_picture(start),
+            Ok(()) => {
+                self.app.place_picture(start);
+                let layers = canvas.layers();
+                if !layers.is_shown(layers.active().id) {
+                    self.warn("The picture is in a hidden folder. Show the folder to see it");
+                }
+            }
             Err(PictureError::TooManyLayers) => self.warn(TOO_MANY_LAYERS),
             Err(PictureError::OutOfMemory) => {
                 // Says the same, but not what it was for.
@@ -1758,9 +2030,43 @@ impl Engine {
     }
 
     fn is_unsaved(&self) -> bool {
-        self.renderer
+        let painted = self
+            .renderer
             .as_ref()
-            .is_some_and(|r| self.document.saved != Some(r.canvas.revision()))
+            .is_some_and(|r| self.document.saved != Some(r.canvas.revision()));
+        painted || self.has_new_guides()
+    }
+
+    /// Whether the guides are not in the file. Only matters where that is kept up to date
+    /// without asking, and never makes a file for a canvas that has none.
+    fn has_new_guides(&self) -> bool {
+        self.document.stamp.is_some()
+            && self.saved_guides.as_ref() != Some(&self.app.guides)
+            && self.is_kept()
+    }
+
+    /// For [`Meta::note`](document_io::Meta::note), if there is anything to say.
+    fn note(&mut self, target: &Target, revision: u64) -> Option<String> {
+        let note = match target {
+            Target::Session(_) => Some(self.document.to_note(revision)),
+            _ => None,
+        };
+        let guides = self.app.guides;
+        if matches!(target, Target::Document(_)) {
+            self.saved_guides = Some(guides);
+        }
+        if guides == Guides::new(self.app.canvas) {
+            return note;
+        }
+        Some(guides.add_to_note(&note.unwrap_or_default()))
+    }
+
+    /// Those of the document that was just loaded, if it has any.
+    fn load_guides(&mut self, note: &str) {
+        if let Some(guides) = Guides::from_note(note) {
+            self.app.guides = guides;
+        }
+        self.saved_guides = Some(self.app.guides);
     }
 
     /// Put the current document away, with everything that was not saved.
@@ -1771,9 +2077,12 @@ impl Engine {
         }
         // What is still being saved belongs to the old canvas.
         self.finish_jobs();
+        let arriving = self.take_arriving(&leave);
         let Some(renderer) = &mut self.renderer else {
             return;
         };
+        let mut note = String::new();
+        let mut told = None;
         match leave {
             Leave::New(new) => {
                 renderer.canvas = GpuCanvas::new(&renderer.gpu, new.size, self.config.budget);
@@ -1810,6 +2119,13 @@ impl Engine {
                     painted: Duration::from_secs(meta.painted),
                     title: None,
                 };
+                note = meta.note.unwrap_or_default();
+            }
+            Leave::Convert(converted) => {
+                if !self.load_photoshop(&converted) {
+                    return;
+                }
+                told = Some(converted.note.clone());
             }
             Leave::Quit => unreachable!("handled above"),
         }
@@ -1820,14 +2136,21 @@ impl Engine {
         let file = self.document.stamp.and(self.document.path.clone());
         self.start_film(file.as_deref());
         self.canvas_replaced();
+        self.load_guides(&note);
+        self.open_reference(file.as_deref());
+        self.adding = arriving;
+        told.into_iter()
+            .for_each(|text| self.ui.notify_to_read(text));
     }
 
     fn canvas_replaced(&mut self) {
         self.give_up_picture();
+        self.give_up_photoshop();
+        self.forget_redrawing();
         if let Some(renderer) = &mut self.renderer {
             self.ui.forget_layer_pictures(renderer);
             self.app.set_canvas(renderer.canvas.size());
-            self.app.layer_visible = renderer.canvas.layers().active().visible;
+            self.app.look_at_layers(renderer.canvas.layers());
             self.app.has_selection = renderer.canvas.selection().is_some();
         }
         self.ui.invalidate();
@@ -1836,11 +2159,13 @@ impl Engine {
 
     fn save(&mut self, target: Target) {
         let film = self.whole_film();
+        let Some(revision) = self.renderer.as_ref().map(|r| r.canvas.revision()) else {
+            return;
+        };
+        let note = self.note(&target, revision);
         let Some(renderer) = &mut self.renderer else {
             return;
         };
-        let note = matches!(target, Target::Session(_))
-            .then(|| self.document.to_note(renderer.canvas.revision()));
         let painted = self.document.painted.as_secs();
         self.saver.save(renderer, target, note, painted, Some(film));
     }
@@ -1888,11 +2213,12 @@ impl Engine {
                 self.warn(format!("Automatic saving failed: {e}"));
             }
             (Target::Document(path), None) => {
+                let outdated = std::mem::take(&mut self.sharing.outdated);
                 self.document = Document {
                     painted: self.document.painted,
                     stamp: Stamp::of(&path),
                     path: Some(path),
-                    saved: Some(done.revision),
+                    saved: (!outdated).then_some(done.revision),
                     title: None,
                 };
                 if std::mem::take(&mut self.announce) || !self.is_kept() {
@@ -1912,8 +2238,16 @@ impl Engine {
             (Target::Export(path), None) => {
                 self.written(path, "Exported");
             }
-            (Target::Document(path) | Target::Copy(path) | Target::Export(path), Some(e)) => {
+            (Target::Share(path), None) => (self.config.on_request)(ShellRequest::Share(path)),
+            (
+                Target::Document(path)
+                | Target::Copy(path)
+                | Target::Export(path)
+                | Target::Share(path),
+                Some(e),
+            ) => {
                 self.announce = false;
+                self.saved_guides = None;
                 let leave = self.after_save.take();
                 self.warn(format!("Could not save {}: {e}", path.display()));
                 // Not stuck with it, if it can never be saved.
@@ -2006,6 +2340,7 @@ impl Engine {
         gallery.scan();
         self.give_up_picture();
         self.app.release_pointers();
+        self.app.leave_guide(true);
         self.app.in_gallery = true;
         self.ui.invalidate();
         if self.is_kept() && self.is_unsaved() {
@@ -2154,6 +2489,7 @@ impl Engine {
 
     /// Returns once it is on disk.
     fn save_everything(&mut self) {
+        self.finish_redrawing();
         self.finish_jobs();
         if self.is_kept() && self.is_unsaved() {
             self.save_kept();
@@ -2181,9 +2517,10 @@ impl Engine {
         match files::load(renderer, path, self.config.budget) {
             Ok(meta) => {
                 let revision = renderer.canvas.revision();
+                let note = meta.note.unwrap_or_default();
                 self.document = Document {
                     painted: Duration::from_secs(meta.painted),
-                    ..Document::from_note(&meta.note.unwrap_or_default(), revision)
+                    ..Document::from_note(&note, revision)
                 };
                 self.session_revision = revision;
                 if self.document.was_touched() {
@@ -2196,6 +2533,8 @@ impl Engine {
                 }
                 self.start_film(Some(&session));
                 self.canvas_replaced();
+                self.load_guides(&note);
+                self.open_reference(Some(&session));
                 if self.document.path.is_none() {
                     self.keep_document();
                 }
@@ -2304,6 +2643,17 @@ impl Engine {
     }
 }
 
+fn is_font(path: &Path) -> bool {
+    let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+    ["ttf", "otf", "ttc", "otc", "woff", "woff2"]
+        .iter()
+        .any(|e| extension == *e)
+}
+
+fn text_of(canvas: &GpuCanvas, id: LayerId) -> Option<(LayerId, Arc<TextBlock>)> {
+    Some((id, canvas.layers().get(id)?.text.clone()?))
+}
+
 fn change_layers(
     gpu: &GpuContext,
     canvas: &mut GpuCanvas,
@@ -2320,6 +2670,41 @@ fn change_layers(
         LayerOp::Duplicate => {
             canvas.duplicate_layer(gpu, active).ok_or(TOO_MANY_LAYERS)?;
         }
+        LayerOp::AddFolder => {
+            canvas.add_folder(gpu).ok_or({
+                if canvas.layers().layers().len() < LayerStack::MAX_LAYERS {
+                    "There are too many folders inside of each other already"
+                } else {
+                    TOO_MANY_LAYERS
+                }
+            })?;
+        }
+        LayerOp::OpenFolder(id, open) => canvas.open_folder(id, open),
+        LayerOp::SelectMask(id) => {
+            canvas.select_mask(gpu, id);
+        }
+        LayerOp::AddMask => {
+            canvas.add_mask(gpu, active).map_err(|_| NO_ROOM_FOR_MASK)?;
+        }
+        LayerOp::InvertMask => {
+            canvas
+                .invert_mask(gpu, active)
+                .map_err(|_| NO_ROOM_FOR_MASK)?;
+        }
+        LayerOp::ApplyMask => {
+            canvas
+                .apply_mask(gpu, active)
+                .map_err(|_| NO_ROOM_FOR_MASK)?;
+        }
+        LayerOp::TextToPaint => {
+            canvas.text_to_paint(gpu, active);
+        }
+        LayerOp::RemoveMask => {
+            canvas.remove_mask(gpu, active);
+        }
+        LayerOp::Clear if canvas.layers().surface() == Surface::Folder => {
+            return Err("Folders have no paint. Delete removes one with everything in it");
+        }
         LayerOp::Remove => {
             canvas.remove_layer(gpu, active);
         }
@@ -2330,15 +2715,10 @@ fn change_layers(
             let merged = canvas.merge_down(gpu, active);
             merged.map_err(|_| "Not enough graphics memory to merge these layers")?;
         }
-        LayerOp::MoveTo(index) => {
-            canvas.edit_layers(gpu, |layers| layers.move_to(active, index));
-            canvas.commit_edit();
+        LayerOp::Move(id, spot) => {
+            canvas.move_layer(gpu, id, spot);
         }
-        LayerOp::Update(new) => canvas.edit_layers(gpu, |layers| {
-            if let Some(layer) = layers.get_mut(new.id) {
-                *layer = new;
-            }
-        }),
+        LayerOp::Update(new) => canvas.edit_layers(gpu, |layers| layers.update(new)),
         LayerOp::Background(new) => canvas.edit_layers(gpu, |layers| layers.background = new),
         LayerOp::Commit => canvas.commit_edit(),
         LayerOp::Flip { vertical } => {
@@ -2356,6 +2736,16 @@ fn reshaped(result: Result<(), PoolFull>, canvas: &mut GpuCanvas) -> Option<&'st
         canvas.take_ran_out();
         "Not enough graphics memory for this size. Merge or delete layers first"
     })
+}
+
+/// Why there cannot be a gradient.
+fn gradient_notice(error: GradientError) -> &'static str {
+    match error {
+        GradientError::Nowhere => "There is nothing to fill here. The shape of the layer is locked",
+        GradientError::PoolFull => {
+            "Not enough graphics memory for a gradient here. Merge or delete layers first"
+        }
+    }
 }
 
 /// Everything about selections, and filling.
@@ -2422,6 +2812,17 @@ mod tests {
     use super::*;
     use crate::{Action, NewCanvas};
     use core_engine::Background;
+
+    mod gradients;
+    mod meeting;
+    mod photoshop;
+    mod sharing;
+    mod writing;
+
+    const BOTTOM: core_engine::Spot = core_engine::Spot {
+        parent: None,
+        at: 0,
+    };
 
     struct Folder(PathBuf);
 
@@ -2734,6 +3135,107 @@ mod tests {
     }
 
     #[test]
+    fn masks_and_folders_work_from_the_app_to_the_file() {
+        let folder = folder("masks");
+        let mut e = engine(&folder, true);
+        let op = |e: &mut Engine, op| {
+            e.app.layer(op);
+            e.update_canvas(Duration::ZERO);
+        };
+        let warned = |e: &mut Engine| {
+            let app = e.app.take_notice().map(String::from);
+            app.or_else(|| e.ui.notice_text().map(String::from))
+        };
+        e.new_canvas();
+        e.draw_line();
+        let line = e.pixels();
+        let color = e.app.color();
+        op(&mut e, LayerOp::AddMask);
+        assert_eq!(e.app.surface, Surface::Mask);
+        e.app.choose_mask_color(true);
+        // The edges are soft.
+        e.app.active_brush_mut().size *= 3.0;
+        e.draw_line();
+        assert_eq!(e.paint(), 0, "the mask hides the line");
+        // White shows it again, and so does the way back.
+        e.app.choose_mask_color(false);
+        e.draw_line();
+        assert_eq!(e.pixels(), line);
+        e.act(Action::Undo);
+        assert_eq!(e.paint(), 0);
+        let copy = |e: &mut Engine, what| {
+            e.act(Action::Selection(SelectionOp::All));
+            e.act(Action::Selection(what));
+        };
+        copy(&mut e, SelectionOp::Copy);
+        assert!(warned(&mut e).unwrap().contains("not its mask"));
+        assert_eq!(e.layer_names().len(), 1);
+        e.app.set_mode(ToolMode::Adjust);
+        assert_eq!(e.app.mode(), ToolMode::Paint);
+        assert!(warned(&mut e).unwrap().starts_with("Masks have no colours"));
+        e.app.leave_mask();
+        e.update_canvas(Duration::ZERO);
+        assert_eq!((e.app.surface, e.app.color()), (Surface::Paint, color));
+
+        // Nothing can be painted on a folder, but it can be moved with all that is in it.
+        op(&mut e, LayerOp::AddFolder);
+        assert_eq!(e.app.surface, Surface::Folder);
+        let steps = e.undo_steps();
+        e.draw_line();
+        assert!(warned(&mut e).unwrap().starts_with("This is a folder"));
+        copy(&mut e, SelectionOp::Cut);
+        assert!(warned(&mut e).unwrap().starts_with("This is a folder"));
+        op(&mut e, LayerOp::Clear);
+        assert!(e.ui.notice_text().unwrap().starts_with("Folders have no"));
+        e.act(Action::Selection(SelectionOp::Nothing));
+        let layers = e.renderer.as_ref().unwrap().canvas.layers();
+        let (id, inside) = (layers.active().id, layers.layers()[0].id);
+        e.act(Action::UseTool(ToolMode::Move));
+        let notice = warned(&mut e).unwrap();
+        assert_eq!(notice, "There is no paint to move in this folder");
+        assert!(e.undo_steps() >= steps);
+        let into = core_engine::Spot {
+            parent: Some(id),
+            at: 1,
+        };
+        op(&mut e, LayerOp::Move(inside, into));
+        op(&mut e, LayerOp::Select(inside));
+        op(&mut e, LayerOp::InvertMask);
+        let painted = e.paint();
+        assert!(painted > 0);
+        // Hidden with the folder, although its own eye is open.
+        let mut hidden = e
+            .renderer
+            .as_ref()
+            .unwrap()
+            .canvas
+            .layers()
+            .get(id)
+            .cloned();
+        hidden.as_mut().unwrap().visible = false;
+        op(&mut e, LayerOp::Update(hidden.unwrap()));
+        op(&mut e, LayerOp::Commit);
+        assert!(!e.app.layer_visible);
+        e.act(Action::Undo);
+        assert!(e.app.layer_visible);
+
+        e.act(Action::UseTool(ToolMode::Paint));
+        let pixels = e.pixels();
+        e.save_everything();
+        let path = e.document.path.clone().unwrap();
+        drop(e);
+        let mut e = engine(&folder, true);
+        e.ask(FileRequest::Leave(Leave::Open(path)));
+        assert_eq!(e.pixels(), pixels);
+        assert_eq!(e.layer_names(), ["Layer 1", "Folder 1"]);
+        op(&mut e, LayerOp::ApplyMask);
+        assert_eq!(e.pixels(), pixels);
+        op(&mut e, LayerOp::Select(id));
+        op(&mut e, LayerOp::MergeDown);
+        assert_eq!((e.pixels(), e.layer_names().len()), (pixels, 1));
+    }
+
+    #[test]
     fn files_that_hold_nothing_useful_are_refused_kindly() {
         let folder = folder("codes");
         let mut e = engine(&folder, true);
@@ -2777,6 +3279,15 @@ mod tests {
             self.update_canvas(Duration::ZERO);
         }
 
+        /// Without deciding anything.
+        fn pixels_in_the_air(&mut self) -> Vec<u8> {
+            let renderer = self.renderer.as_mut().unwrap();
+            let size = renderer.canvas.size();
+            renderer
+                .picture((size.width, size.height), true)
+                .wait(&renderer.gpu)
+        }
+
         fn pixels(&mut self) -> Vec<u8> {
             let renderer = self.renderer.as_mut().unwrap();
             renderer.canvas.flat_pixels(&renderer.gpu).unwrap()
@@ -2818,9 +3329,45 @@ mod tests {
         assert!(e.app.moving().is_none());
         assert_eq!(e.pixels(), line);
 
+        // The same for its shape, and with undo.
+        let bend = |e: &mut Engine| {
+            e.act(Action::UseTool(ToolMode::Move));
+            for handles in [crate::Handles::Distort, crate::Handles::Warp] {
+                let moving = e.app.moving_mut().unwrap();
+                moving.set_handles(handles);
+                let steps = e.renderer.as_ref().unwrap().canvas.memory_use().undo_steps;
+                let handle = e.app.marks().last().unwrap().from;
+                let handle = e.app.view.to_screen(handle);
+                let before = e.pixels_in_the_air();
+                e.drag(&[
+                    (handle.x, handle.y),
+                    (handle.x + 5.0, handle.y),
+                    (handle.x + 40.0, handle.y + 30.0),
+                ]);
+                assert_ne!(e.pixels_in_the_air(), before);
+                let canvas = &e.renderer.as_ref().unwrap().canvas;
+                assert_eq!(canvas.memory_use().undo_steps, steps);
+            }
+            assert!(e.app.moving().unwrap().is_changed());
+            assert!(e.autosave_due().is_none() && !e.can_record());
+        };
+        for action in [Action::Abandon, Action::Undo] {
+            bend(&mut e);
+            e.act(action);
+            assert_eq!(e.pixels(), line);
+        }
+        bend(&mut e);
+        e.act(Action::Confirm);
+        assert_ne!(e.pixels(), line);
+        e.act(Action::Undo);
+        assert_eq!(e.pixels(), line);
+
         // Leaving puts it down where it is.
         e.act(Action::UseTool(ToolMode::Move));
         e.drag(&[(130.0, 100.0), (130.0, 120.0), (130.0, 150.0)]);
+        let moving = e.app.moving_mut().unwrap();
+        moving.set_handles(crate::Handles::Distort);
+        e.drag(&[(130.0, 100.0), (130.0, 140.0), (130.0, 145.0)]);
         e.ask(FileRequest::ShowGallery);
         let moved = e.pixels();
         assert_ne!(moved, line);
@@ -2991,7 +3538,7 @@ mod tests {
             LayerOp::Remove,
             LayerOp::Duplicate,
             LayerOp::MergeDown,
-            LayerOp::MoveTo(0),
+            LayerOp::Move(core_engine::LayerId(2), BOTTOM),
             LayerOp::Flip { vertical: false },
         ];
         for change in changes {
@@ -4048,5 +4595,106 @@ mod tests {
         let renderer = e.renderer.as_mut().unwrap();
         assert!(!renderer.canvas.take_ran_out(), "there was a message");
         assert!(e.ui.notice().unwrap().contains("this size"));
+    }
+
+    #[test]
+    fn guides_belong_to_the_artwork_and_are_never_painted() {
+        use crate::GuideKind;
+        let folder = folder("guides");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        e.app.set_guide(GuideKind::Perspective);
+        assert!(!e.is_unsaved(), "nothing is painted yet");
+        e.app.guides.set_snap(false);
+        e.draw_line();
+        let pixels = e.pixels();
+        e.ask(FileRequest::Save);
+        let path = e.document.path.clone().unwrap();
+        let pictures = |e: &mut Engine| {
+            let recorded = film(e).len();
+            let read = |large| document_io::read_preview(&path, large).unwrap().rgba;
+            (read(false), read(true), recorded)
+        };
+        let with = pictures(&mut e);
+        e.app.set_guide(GuideKind::Off);
+        e.update_canvas(Duration::ZERO);
+        e.ask(FileRequest::Save);
+        assert!(e.pixels() == pixels, "they would be in exported pictures");
+        assert!(pictures(&mut e) == with);
+
+        // They are kept even if nothing else changes.
+        e.app.set_guide(GuideKind::Circle);
+        assert!(e.is_unsaved() && e.autosave_due().is_some());
+        let circle = e.app.guides;
+        e.new_canvas();
+        assert!(!e.app.guides.is_on() && !e.is_unsaved());
+        e.ask(FileRequest::Leave(Leave::Open(path.clone())));
+        assert_eq!(e.app.guides, circle);
+        assert!(!e.is_unsaved(), "opening it changes nothing");
+        assert!(e.pixels() == pixels);
+
+        // Undo brings them back to where they were on the picture.
+        e.app.layer(LayerOp::Flip { vertical: false });
+        e.update_canvas(Duration::ZERO);
+        assert_ne!(e.app.guides, circle);
+        e.act(Action::Undo);
+        assert_eq!(e.app.guides, circle);
+        e.app.resize(CanvasSize::new(600, 400));
+        e.update_canvas(Duration::ZERO);
+        assert_ne!(e.app.guides, circle);
+        e.act(Action::Undo);
+        assert_eq!(e.app.guides, circle);
+
+        // The gallery comes after leaving that.
+        e.app.move_guide();
+        e.update_canvas(Duration::ZERO);
+        e.file_command(FileCommand::Back);
+        assert!(!e.app.is_moving_guide() && !e.app.in_gallery);
+        e.app.set_guide(GuideKind::Rays);
+        e.app.move_guide();
+        e.ask(FileRequest::ShowGallery);
+        assert!(!e.app.is_moving_guide() && e.app.in_gallery);
+        drop(e);
+        let meta = document_io::read_meta(&path).unwrap();
+        let guides = Guides::from_note(&meta.note.unwrap()).unwrap();
+        assert_eq!(guides.kind, GuideKind::Rays);
+    }
+
+    #[test]
+    fn the_session_remembers_guides_and_older_ones_have_none() {
+        let folder = folder("guides-session");
+        let mut e = engine(&folder, false);
+        e.app.set_guide(crate::GuideKind::Grid);
+        e.draw_line();
+        let guides = e.app.guides;
+        e.save_everything();
+        drop(e);
+        let mut e = engine(&folder, false);
+        assert_eq!(e.app.guides, guides);
+        e.app.guides = Guides::new(e.app.canvas);
+        e.draw_line();
+        e.save_everything();
+        drop(e);
+        // Just what it always said.
+        let meta = document_io::read_meta(&folder.0.join("session.icreate")).unwrap();
+        assert_eq!(meta.note.as_deref(), Some("unsaved\n\n"));
+        assert!(!engine(&folder, false).app.guides.is_on());
+    }
+
+    #[test]
+    fn a_guide_asks_for_no_frames_of_its_own() {
+        let folder = folder("guides-idle");
+        let mut e = engine(&folder, true);
+        e.new_canvas();
+        for kind in [crate::GuideKind::Perspective, crate::GuideKind::Grid] {
+            e.app.set_guide(kind);
+            for moving in [false, true] {
+                if moving {
+                    e.app.move_guide();
+                }
+                e.ui.invalidate();
+                assert!(layer_frames(&mut e) < 20);
+            }
+        }
     }
 }

@@ -1,11 +1,12 @@
 use crate::GpuContext;
+use crate::distort::{DistortPass, Mesh, Part, Work};
 use crate::history::{BATCH, History, mapped_tiles, read_out};
 use crate::layer_tiles::LayerTiles;
 use crate::masks::Masks;
 use crate::picture::LoadedPicture;
 use crate::tile_pool::{TILE_FORMAT, TilePool, TileSlot};
 use bytemuck::{Pod, Zeroable};
-use core_engine::{CanvasSize, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
+use core_engine::{CanvasSize, Change, LayerId, Selection, TILE_SIZE, TileCoord, TileId};
 use glam::{Affine2, Mat2, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -26,6 +27,7 @@ struct Job {
     vertical: u32,
     index: u32,
     lod: f32,
+    beyond: [f32; 4],
 }
 
 /// Why nothing can be moved.
@@ -44,6 +46,7 @@ pub struct TransformPass {
     lift: RenderPipeline,
     place: RenderPipeline,
     flip: RenderPipeline,
+    distort: DistortPass,
     sampler: Sampler,
     blank: TextureView,
     moving: Option<Moving>,
@@ -60,18 +63,25 @@ struct Moving {
     is_new: bool,
     /// There was no memory for some of it.
     incomplete: bool,
+    /// The sides on which it goes on beyond the canvas: left, top, right and bottom.
+    goes_on: [bool; 4],
     /// Of `lifted` on the canvas.
     origin: Vec2,
     size: Vec2,
     /// Of the paint in it, on the canvas.
     bounds: [Vec2; 2],
+    /// Of everything that is moved together, which is what a distortion stretches.
+    whole: [Vec2; 2],
+    is_mask: bool,
     /// Tiles that lost paint, whatever happens to it.
     holes: Vec<TileCoord>,
     tiles: HashMap<TileCoord, MovingTile>,
     /// Tiles that show some of the moved paint.
     covered: HashSet<TileCoord>,
-    change: Affine2,
-    shown: Option<Affine2>,
+    change: Change,
+    /// How it lies, if it is distorted.
+    mesh: Option<Mesh>,
+    shown: Option<Change>,
 }
 
 struct MovingTile {
@@ -156,6 +166,7 @@ impl TransformPass {
             lift: pipeline("fs_lift"),
             place: pipeline("fs_place"),
             flip: pipeline("fs_flip"),
+            distort: DistortPass::new(device, &tiles_layout),
             jobs_layout,
             tiles_layout,
             sampler: device.create_sampler(&SamplerDescriptor {
@@ -166,6 +177,29 @@ impl TransformPass {
             }),
             blank: picture_texture(device, 1, 1),
             moving: None,
+        }
+    }
+
+    /// One that can move another layer at the same time. It shares everything on the GPU.
+    pub fn another(&self) -> Self {
+        Self {
+            jobs_layout: self.jobs_layout.clone(),
+            tiles_layout: self.tiles_layout.clone(),
+            lift: self.lift.clone(),
+            place: self.place.clone(),
+            flip: self.flip.clone(),
+            distort: self.distort.clone(),
+            sampler: self.sampler.clone(),
+            blank: self.blank.clone(),
+            moving: None,
+        }
+    }
+
+    /// Where the paint is now, counted from where it was, unless it was pulled out of shape.
+    pub fn even_change(&self) -> Option<Affine2> {
+        match self.moving.as_ref()?.change {
+            Change::Even(change) => Some(change),
+            Change::Distorted(_) => None,
         }
     }
 
@@ -289,13 +323,17 @@ impl TransformPass {
             levels: 1,
             is_new: false,
             incomplete: false,
+            goes_on: [false; 4],
             origin,
             size: end.min(canvas) - origin,
             bounds,
+            whole: bounds,
+            is_mask: false,
             holes: sources.into_iter().map(|(coord, _)| coord).collect(),
             tiles: HashMap::new(),
             covered: HashSet::new(),
-            change: Affine2::IDENTITY,
+            change: Affine2::IDENTITY.into(),
+            mesh: None,
             shown: None,
         });
         Ok(bounds)
@@ -314,15 +352,38 @@ impl TransformPass {
             levels: picture.levels,
             is_new: true,
             incomplete: false,
+            goes_on: [false; 4],
             origin: Vec2::ZERO,
             size,
             bounds: [Vec2::ZERO, size],
+            whole: [Vec2::ZERO, size],
+            is_mask: false,
             holes: Vec::new(),
             tiles: HashMap::new(),
             covered: HashSet::new(),
-            change,
+            change: change.into(),
+            mesh: None,
             shown: None,
         });
+    }
+
+    /// What was lifted is a mask. Where it ends with the canvas, so does the paint, and both
+    /// would get the same soft edge. What is hidden would shine through there, unless the mask
+    /// goes on a little.
+    pub fn go_on_beyond(&mut self, size: CanvasSize) {
+        if let Some(moving) = &mut self.moving {
+            let [min, max] = moving.bounds;
+            let end = Vec2::new(size.width as f32, size.height as f32);
+            moving.is_mask = true;
+            moving.goes_on = [min.x <= 0.0, min.y <= 0.0, max.x >= end.x, max.y >= end.y];
+        }
+    }
+
+    /// This is only a part of what is moved, which has these bounds. Call before changing it.
+    pub fn belong_to(&mut self, whole: [Vec2; 2]) {
+        if let Some(moving) = &mut self.moving {
+            moving.whole = whole;
+        }
     }
 
     /// How many more tiles the next [`show`](Self::show) takes.
@@ -342,12 +403,24 @@ impl TransformPass {
     }
 
     /// Put the lifted paint somewhere else, counted from where it was at first.
-    pub fn set_change(&mut self, change: Affine2) {
+    pub fn set_change(&mut self, change: Change, size: CanvasSize) {
         if let Some(moving) = &mut self.moving
-            && change.is_finite()
-            && change.matrix2.determinant().abs() > 1e-9
+            && change != moving.change
+            && change.is_possible()
         {
             moving.change = change;
+            moving.mesh = match &change {
+                Change::Even(_) => None,
+                Change::Distorted(distortion) => {
+                    let on_picture = |bounds: [Vec2; 2]| bounds.map(|p| p - moving.origin);
+                    let part = Part {
+                        used: on_picture(moving.bounds),
+                        whole: on_picture(moving.whole),
+                        is_mask: moving.is_mask,
+                    };
+                    Some(Mesh::new(distortion, &part, size))
+                }
+            };
         }
     }
 
@@ -385,10 +458,7 @@ impl TransformPass {
             keep
         });
 
-        let back = moving.change.inverse();
-        let (samples, lod) = sampling(back.matrix2, moving.levels);
-        let back = Affine2::from_translation(-moving.origin) * back;
-        let (mut jobs, mut dirty) = (Vec::new(), Vec::new());
+        let mut dirty = Vec::new();
         for coord in wanted {
             let id = TileId { layer, coord };
             let known = moving.tiles.contains_key(&coord);
@@ -421,35 +491,65 @@ impl TransformPass {
                 // Just the hole, as before.
                 continue;
             }
-            let [x, y] = coord.origin().map(|v| v as f32);
-            let (m, t) = (back.matrix2, back.translation);
-            jobs.push(Job {
-                row_x: [m.x_axis.x, m.y_axis.x, t.x, 0.0],
-                row_y: [m.x_axis.y, m.y_axis.y, t.y, 0.0],
-                origin: [x, y],
-                size: moving.size.to_array(),
-                samples,
-                lod,
-                ..Default::default()
-            });
             dirty.push(coord);
         }
         moving.covered = covered;
-        if !jobs.is_empty() {
-            let group = self.jobs_group(gpu, &jobs, &moving.lifted);
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            for (i, coord) in dirty.into_iter().enumerate() {
-                let tile = &moving.tiles[&coord];
-                let mut pass = begin_pass(&mut encoder, "place", &tile.view);
-                pass.set_pipeline(&self.place);
-                pass.set_bind_group(0, &group, &[(i * STRIDE) as u32]);
-                pass.set_bind_group(1, &tile.group, &[]);
-                pass.draw(0..3, 0..1);
-                tiles.repainted(TileId { layer, coord }, tile.live);
+        if !dirty.is_empty() {
+            match (&moving.change, &moving.mesh) {
+                (Change::Even(change), _) => self.draw_even(gpu, &moving, change, &dirty),
+                (_, Some(mesh)) => {
+                    let work = dirty.iter().map(|&coord| {
+                        let tile = &moving.tiles[&coord];
+                        Work {
+                            coord,
+                            base: &tile.group,
+                            target: &tile.view,
+                        }
+                    });
+                    let work: Vec<_> = work.collect();
+                    let picture = (&moving.lifted, moving.levels);
+                    (self.distort).draw(gpu, picture, &self.sampler, mesh, &work);
+                }
+                (Change::Distorted(_), None) => unreachable!("set together"),
             }
-            gpu.queue.submit([encoder.finish()]);
+        }
+        for coord in dirty {
+            tiles.repainted(TileId { layer, coord }, moving.tiles[&coord].live);
         }
         self.moving = Some(moving);
+    }
+
+    /// Draw what is moved, scaled and turned onto these tiles.
+    fn draw_even(&self, gpu: &GpuContext, moving: &Moving, change: &Affine2, dirty: &[TileCoord]) {
+        let back = change.inverse();
+        let (samples, lod) = sampling(back.matrix2, moving.levels);
+        let beyond = moving.beyond(&back);
+        let back = Affine2::from_translation(-moving.origin) * back;
+        let (m, t) = (back.matrix2, back.translation);
+        let jobs: Vec<_> = dirty
+            .iter()
+            .map(|coord| Job {
+                row_x: [m.x_axis.x, m.y_axis.x, t.x, 0.0],
+                row_y: [m.x_axis.y, m.y_axis.y, t.y, 0.0],
+                origin: coord.origin().map(|v| v as f32),
+                size: moving.size.to_array(),
+                samples,
+                lod,
+                beyond,
+                ..Default::default()
+            })
+            .collect();
+        let group = self.jobs_group(gpu, &jobs, &moving.lifted);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        for (i, coord) in dirty.iter().enumerate() {
+            let tile = &moving.tiles[coord];
+            let mut pass = begin_pass(&mut encoder, "place", &tile.view);
+            pass.set_pipeline(&self.place);
+            pass.set_bind_group(0, &group, &[(i * STRIDE) as u32]);
+            pass.set_bind_group(1, &tile.group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()]);
     }
 
     /// Stop moving. When keeping it, returns what each changed tile held before.
@@ -462,7 +562,8 @@ impl TransformPass {
         let Some(moving) = self.moving.take() else {
             return Vec::new();
         };
-        let keep = keep && (moving.is_new || moving.change != Affine2::IDENTITY);
+        self.distort.rest();
+        let keep = keep && (moving.is_new || moving.change != Affine2::IDENTITY.into());
         let layer = moving.layer;
         let mut replaced = Vec::new();
         for (coord, tile) in moving.tiles {
@@ -524,18 +625,25 @@ impl Moving {
     fn has_changed(&self) -> bool {
         match self.shown {
             Some(shown) => shown != self.change,
-            None => self.is_new || self.change != Affine2::IDENTITY,
+            None => self.is_new || self.change != Affine2::IDENTITY.into(),
         }
     }
 
+    /// How far it goes on at each side, in its own pixels: enough for one of its own and one of
+    /// the canvas.
+    fn beyond(&self, back: &Affine2) -> [f32; 4] {
+        let back = back.matrix2;
+        let most = 1.0 + back.x_axis.length().max(back.y_axis.length());
+        self.goes_on.map(|on| if on { most } else { 0.0 })
+    }
+
     /// Whether a tile gets some of the picture. The box around a turned one is much larger.
-    fn reaches(&self, coord: TileCoord) -> bool {
+    fn reaches(&self, back: &Affine2, coord: TileCoord) -> bool {
         let [x, y] = coord.origin().map(|v| v as f32);
         let (lo, hi) = (
             Vec2::new(x, y) - 1.0,
             Vec2::new(x, y) + TILE_SIZE as f32 + 1.0,
         );
-        let back = self.change.inverse();
         let corners = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]
             .map(|p| back.transform_point2(p));
         let lo = corners.into_iter().reduce(Vec2::min).unwrap();
@@ -546,12 +654,19 @@ impl Moving {
 
     /// The tiles that the paint may reach where it is now.
     fn covers(&self, size: CanvasSize) -> HashSet<TileCoord> {
+        let change = match (&self.change, &self.mesh) {
+            (Change::Even(change), _) => change,
+            (_, mesh) => return mesh.iter().flat_map(|m| m.tiles.keys().copied()).collect(),
+        };
         let [mut lo, mut hi] = self.bounds;
         if self.is_new {
             (lo, hi) = (lo - 0.5, hi + 0.5);
         }
+        let back = change.inverse();
+        let [left, top, right, bottom] = self.beyond(&back);
+        (lo, hi) = (lo - Vec2::new(left, top), hi + Vec2::new(right, bottom));
         let corners = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]
-            .map(|p| self.change.transform_point2(p));
+            .map(|p| change.transform_point2(p));
         // Soft edges reach half a pixel further.
         let lo = corners.into_iter().reduce(Vec2::min).unwrap() - 0.5;
         let hi = corners.into_iter().reduce(Vec2::max).unwrap() + 0.5;
@@ -564,7 +679,7 @@ impl Moving {
         let xs = range(lo.x, hi.x, cols);
         range(lo.y, hi.y, rows)
             .flat_map(|y| xs.clone().map(move |x| TileCoord { x, y }))
-            .filter(|coord| !self.is_new || self.reaches(*coord))
+            .filter(|coord| !self.is_new || self.reaches(&back, *coord))
             .collect()
     }
 }

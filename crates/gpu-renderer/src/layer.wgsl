@@ -7,7 +7,18 @@ struct Settings {
 
 @group(0) @binding(0) var<uniform> settings: Settings;
 @group(1) @binding(0) var source: texture_2d<f32>;
-@group(2) @binding(0) var backdrop: texture_2d<f32>;
+// Where this has black paint, the source is hidden. A single pixel stands for the whole tile.
+@group(2) @binding(0) var mask: texture_2d<f32>;
+@group(3) @binding(0) var backdrop: texture_2d<f32>;
+
+// Instead of a blend mode: the source is the backdrop with a whole folder on top of it.
+const FADE: u32 = 99u;
+
+// How much of the source is left.
+fn share(p: vec2i) -> f32 {
+    let at = min(p, vec2i(textureDimensions(mask)) - 1);
+    return (1.0 - textureLoad(mask, at, 0).a) * settings.opacity;
+}
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -18,14 +29,19 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
 // Normal blending, with the backdrop left to the hardware.
 @fragment
 fn fs_over(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    return textureLoad(source, vec2i(pos.xy), 0) * settings.opacity;
+    let p = vec2i(pos.xy);
+    return textureLoad(source, p, 0) * share(p);
 }
 
 @fragment
 fn fs_mix(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let p = vec2i(pos.xy);
     let b = textureLoad(backdrop, p, 0);
-    let s = textureLoad(source, p, 0) * settings.opacity;
+    let part = share(p);
+    let s = textureLoad(source, p, 0) * part;
+    if (settings.mode == FADE) {
+        return s + b * (1.0 - part);
+    }
     let mixed = mix_colors(straight(b), straight(s));
     let outside = select(1.0 - b.a, 0.0, settings.clip != 0u);
     let color = s.rgb * outside + b.rgb * (1.0 - s.a) + s.a * b.a * mixed;

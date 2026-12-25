@@ -80,7 +80,11 @@ impl Symmetry {
         // Each dab next to its copies, as all of them happen at the same time.
         dabs.iter()
             .flat_map(|dab| {
-                let moved = copies.iter().map(|copy| dab.moved(copy));
+                let moved = copies.iter().zip(1..).map(|(copy, number)| Dab {
+                    // Each of them picks up paint where it is.
+                    copy: number,
+                    ..dab.moved(copy)
+                });
                 std::iter::once(*dab).chain(moved)
             })
             .collect()
@@ -141,7 +145,7 @@ impl Symmetry {
 }
 
 /// The part of a line that is inside of a box from zero to `size`.
-fn clipped(from: Vec2, to: Vec2, size: Vec2) -> Option<[Vec2; 2]> {
+pub(crate) fn clipped(from: Vec2, to: Vec2, size: Vec2) -> Option<[Vec2; 2]> {
     let way = to - from;
     let (mut start, mut end) = (0.0f32, 1.0f32);
     for (from, way, size) in [(from.x, way.x, size.x), (from.y, way.y, size.y)] {
@@ -178,6 +182,8 @@ mod tests {
             ..Dab::default()
         };
         let dabs = symmetry.repeat(vec![dab]);
+        // Each picks up paint on its own.
+        assert!(dabs.iter().map(|d| d.copy).eq(0..dabs.len() as u32));
         dabs.iter().map(|d| d.pos.round()).collect()
     }
 

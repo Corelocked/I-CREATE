@@ -14,6 +14,8 @@ struct Job {
     index: u32,
     // Which of the smaller versions of the lifted picture to use.
     lod: f32,
+    // How far the picture goes on beyond its left, upper, right and lower edge, in its pixels.
+    beyond: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> job: Job;
@@ -42,8 +44,12 @@ fn fs_lift(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 fn picture(canvas: vec2f) -> vec4f {
     let v = vec3f(canvas, 1.0);
     let p = vec2f(dot(job.row_x.xyz, v), dot(job.row_y.xyz, v));
-    let edge = clamp(min(p, job.size - p) + 0.5, vec2f(0.0), vec2f(1.0));
-    let uv = p / vec2f(textureDimensions(lifted));
+    let inside = min(p + job.beyond.xy, job.size + job.beyond.zw - p);
+    let edge = clamp(inside + 0.5, vec2f(0.0), vec2f(1.0));
+    // There, the outermost pixels are repeated.
+    let first = select(p, max(p, vec2f(0.5)), job.beyond.xy > vec2f(0.0));
+    let last = select(first, min(first, job.size - 0.5), job.beyond.zw > vec2f(0.0));
+    let uv = last / vec2f(textureDimensions(lifted));
     return textureSampleLevel(lifted, samp, uv, job.lod) * edge.x * edge.y;
 }
 

@@ -1,12 +1,22 @@
+mod texting;
+
+pub(crate) use texting::same;
+pub use texting::{TextAnswer, TextQuestion, Texting};
+
 use crate::adjust_view::Adjusting;
 use crate::crop::CropGrip;
+use crate::gradients::{self, GradientChoice, GradientGrip, Line};
 use crate::tools::{Grip, ring, shape_dabs, striped};
-use crate::{Crop, FileRequest, Placement, SelectionOp, Shelf, Symmetry, ToolMode};
+use crate::{
+    Copying, Crop, FileRequest, GuideKind, Guides, Placement, SelectionOp, Shelf, Symmetry,
+    ToolMode,
+};
 use brush_engine::{Brush, Dab, Paint, Smear, Stroke, StrokePoint, Warp, WarpKind, predict};
 use brush_io::BrushId;
 use core_engine::{
-    Adjustment, Background, CanvasSize, Combine, Hsv, InputSample, Layer, LayerId, Phase,
-    PointerButton, Tool, ViewTransform,
+    Adjustment, Background, CanvasSize, Change, Combine, Gradient, GradientStop, Hsv, InputSample,
+    Layer, LayerId, LayerStack, Phase, PointerButton, Spot, Surface, TextBlock, Tool,
+    ViewTransform,
 };
 use glam::{Affine2, IVec2, Vec2};
 use gpu_renderer::Mark;
@@ -22,6 +32,8 @@ const GESTURE_GRACE: Duration = Duration::from_millis(250);
 /// Movement, in points, before fingers count as dragging rather than tapping.
 const SLOP: f32 = 10.0;
 const RECENT_COLORS: usize = 14;
+const FOLDER_NOTICE: &str = "This is a folder. Choose a layer to paint on";
+const MASK_OFF_NOTICE: &str = "This mask is switched off";
 /// Points on the outline of a selection are at least this far apart, in pixels of the screen.
 const LASSO_STEP: f32 = 2.0;
 /// Selecting less than this, in points, was a tap.
@@ -30,6 +42,11 @@ const LEAST_SELECTION: f32 = 5.0;
 const OUTLINE: f32 = 1.5;
 /// Colour of the lines that show the symmetry.
 const GUIDE: [f32; 4] = [0.94, 0.45, 0.25, 0.7];
+
+/// Movement, in points, before it is clear which way a stroke goes along a guide.
+const CLEAR_WAY: f32 = 6.0;
+/// The same for strokes that end before that.
+const LEAST_WAY: f32 = 1.0;
 
 /// Clear space around the canvas while cropping, in points: left, top, right, bottom. All edges
 /// have to be within reach, beside everything that is in front of the canvas.
@@ -68,6 +85,8 @@ pub enum EditKey {
     Delete,
     Left,
     Right,
+    Up,
+    Down,
     Home,
     End,
     Enter,
@@ -103,6 +122,10 @@ pub enum Action {
     Confirm,
     /// Put it back to where it was, or keep the old ones.
     Abandon,
+    /// To the system's clipboard.
+    Copy(Copying),
+    /// From there.
+    Paste,
 }
 
 /// Work for the canvas, in order.
@@ -165,6 +188,19 @@ pub enum CanvasOp {
     Adjust,
     /// Change them for good, or not at all.
     EndAdjust(Option<Adjustment>),
+    /// Get ready for a gradient, and tell [`App::gradient_ready`].
+    Gradient,
+    /// Fill with it for good, or not at all.
+    EndGradient(Option<Gradient>),
+    /// Pass the text at a position to [`App::text_found`], or that there is none.
+    FindText(Vec2),
+    /// The same with the text of a layer.
+    OpenText(LayerId),
+    /// Keep a text that was written on a layer, or on a new one, or go back to what was there.
+    EndText {
+        layer: Option<LayerId>,
+        text: Option<Box<TextBlock>>,
+    },
 }
 
 /// Changes to the layers. Those without an id are about the active one.
@@ -175,8 +211,21 @@ pub enum LayerOp {
     Duplicate,
     Remove,
     Clear,
+    /// Of a folder, make a layer.
     MergeDown,
-    MoveTo(usize),
+    /// Put it somewhere else, with everything in it.
+    Move(LayerId, Spot),
+    AddFolder,
+    OpenFolder(LayerId, bool),
+    /// Paint on the mask of a layer.
+    SelectMask(LayerId),
+    AddMask,
+    InvertMask,
+    /// Erase what it hides, and do without it.
+    ApplyMask,
+    RemoveMask,
+    /// Forget the words of a text, and keep how it looks.
+    TextToPaint,
     /// Replace the settings of the layer with the same id.
     Update(Layer),
     Background(Background),
@@ -241,6 +290,14 @@ struct Drawing {
 /// What a pointer on the canvas is doing. Positions are on the canvas.
 enum Work {
     Stroke(Stroke),
+    /// It is not clear yet which line of a guide it follows. So far, it is only a dot.
+    Undirected(Stroke, Vec<StrokePoint>),
+    /// Moving a part of the guide.
+    Guide {
+        handle: usize,
+        from: Vec2,
+        start: Guides,
+    },
     /// Liquify that goes on while the pen stays where it is.
     Press {
         radius: f32,
@@ -271,12 +328,34 @@ enum Work {
         from: Vec2,
         start: Placement,
     },
+    /// Drawing the line of a gradient, or changing the one there is.
+    Gradient {
+        grip: GradientGrip,
+        from: Vec2,
+        start: Option<Line>,
+    },
     /// Choosing what to crop.
     Frame {
         grip: CropGrip,
         from: Vec2,
         start: Crop,
     },
+    /// Moving, scaling or turning the text that is being written, or only tapping somewhere.
+    Text {
+        grip: Grip,
+        /// It went down on the text.
+        inside: bool,
+        from: Vec2,
+        start: Box<TextBlock>,
+        moved: bool,
+    },
+}
+
+/// While the guide is being moved.
+struct MovingGuide {
+    before: Guides,
+    /// What was seen before, and whether that was all of the canvas, if it had to change.
+    view: Option<(ViewTransform, bool)>,
 }
 
 /// Application state. Owns no GPU or platform resources.
@@ -289,6 +368,14 @@ pub struct App {
     pub show_stats: bool,
     /// Whether the active layer can be seen. Nobody means to draw on one that cannot.
     pub layer_visible: bool,
+    /// The active one, as of the last look.
+    layer: Option<LayerId>,
+    /// What painting changes.
+    pub surface: Surface,
+    /// The active layer has a mask that does nothing at the moment.
+    pub mask_is_off: bool,
+    /// What the colour was before one was chosen for a mask.
+    color_before_mask: Option<Hsv>,
     pub pen: PenStatus,
     pub shelf: Shelf,
     pub finger_paint: FingerPaint,
@@ -303,6 +390,8 @@ pub struct App {
     /// Whether anything is selected.
     pub has_selection: bool,
     pub symmetry: Symmetry,
+    pub guides: Guides,
+    moving_guide: Option<MovingGuide>,
     /// Keep how each drawing came to be.
     pub record_timelapse: bool,
     pub liquify: WarpKind,
@@ -314,6 +403,8 @@ pub struct App {
     pub in_maker: bool,
     /// Ask how large the picture should be.
     pub asks_for_size: bool,
+    /// Pictures can be handed to other apps.
+    pub can_share: bool,
     /// If that is for a new brush, the one that was chosen before.
     chosen_before: Option<BrushId>,
     /// Never `Pick`.
@@ -326,6 +417,19 @@ pub struct App {
     view_before_crop: Option<ViewTransform>,
     /// Colours that are not decided yet.
     adjusting: Option<Adjusting>,
+    /// Where a gradient goes that is not decided yet.
+    gradient: Option<Line>,
+    /// Show the colours that a gradient can have.
+    pub(crate) asks_for_gradient: bool,
+    /// A text that is being written.
+    texting: Option<Texting>,
+    /// What the next one looks like.
+    text_style: TextBlock,
+    /// The active layer, if it is a text that is painted on.
+    on_text: Option<LayerId>,
+    /// Moving it is best left to the tool for texts.
+    moves_text: bool,
+    text_question: Option<TextQuestion>,
     color: Hsv,
     /// Newest first.
     recent_colors: Vec<[f32; 3]>,
@@ -352,13 +456,17 @@ pub struct App {
 impl App {
     pub fn new(canvas: CanvasSize) -> Self {
         let viewport = Vec2::splat(1.0);
-        Self {
+        let mut new = Self {
             canvas,
             view: ViewTransform::fit(canvas, viewport),
             show_ui: true,
             in_gallery: false,
             show_stats: false,
             layer_visible: true,
+            layer: None,
+            surface: Surface::Paint,
+            mask_is_off: false,
+            color_before_mask: None,
             pen: PenStatus::default(),
             shelf: Shelf::default(),
             finger_paint: FingerPaint::default(),
@@ -368,18 +476,28 @@ impl App {
             tolerance: 0.1,
             has_selection: false,
             symmetry: Symmetry::new(canvas),
+            guides: Guides::new(canvas),
+            moving_guide: None,
             record_timelapse: true,
             liquify: WarpKind::Push,
             lasso_erases: false,
             placing_center: false,
             in_maker: false,
             asks_for_size: false,
+            can_share: false,
             chosen_before: None,
             tool: ToolMode::Paint,
             moving: None,
             crop: None,
             view_before_crop: None,
             adjusting: None,
+            gradient: None,
+            asks_for_gradient: false,
+            texting: None,
+            text_style: TextBlock::default(),
+            on_text: None,
+            moves_text: false,
+            text_question: None,
             color: Hsv {
                 h: 0.64,
                 s: 0.44,
@@ -400,7 +518,9 @@ impl App {
             painted: false,
             ops: Vec::new(),
             auto_fit: true,
-        }
+        };
+        new.fit_text_style();
+        new
     }
 
     pub fn ui_shown(&self) -> bool {
@@ -445,8 +565,16 @@ impl App {
         if let Some(view) = &mut self.view_before_crop {
             view.pan += (size - self.viewport) * 0.5;
         }
+        let moving = self.moving_guide.as_mut();
+        if let Some((view, _)) = moving.and_then(|m| m.view.as_mut()) {
+            view.pan += (size - self.viewport) * 0.5;
+        }
+        let turned = self.viewport != size;
         self.viewport = size;
         self.pixels_per_point = pixels_per_point;
+        if turned {
+            self.show_handles();
+        }
     }
 
     /// Update the clear margins around the fitted canvas. Refits if the user has not moved it.
@@ -512,6 +640,9 @@ impl App {
     }
 
     pub fn set_mode(&mut self, mode: ToolMode) {
+        // Even if it is the tool that asked, as that is no answer.
+        self.text_question = None;
+        self.leave_guide(true);
         if mode != ToolMode::Crop {
             self.leave_crop();
         }
@@ -523,10 +654,32 @@ impl App {
             self.notice = Some("This layer is hidden");
             return;
         }
+        if mode == ToolMode::Move && self.moves_text && !self.has_selection {
+            // It stays sharp that way.
+            self.set_mode(ToolMode::Text);
+            return;
+        }
+        if mode == ToolMode::Adjust && self.surface != Surface::Paint {
+            self.notice = Some(match self.surface {
+                Surface::Mask => {
+                    "Masks have no colours to adjust. The layers panel can invert them"
+                }
+                _ => "Choose a layer in the folder to adjust its colours",
+            });
+            return;
+        }
         self.place();
+        if mode == ToolMode::Adjust && self.asks_about_text(mode) {
+            return;
+        }
         self.tool = mode;
         if mode == ToolMode::Move {
             self.ops.push(CanvasOp::Lift);
+        } else if mode == ToolMode::Text {
+            self.placing_center = false;
+            if let Some(layer) = self.on_text.filter(|_| self.layer_visible) {
+                self.ops.push(CanvasOp::OpenText(layer));
+            }
         } else if mode == ToolMode::Adjust {
             self.ops.push(CanvasOp::Adjust);
         } else if mode == ToolMode::Crop {
@@ -619,9 +772,20 @@ impl App {
     /// The canvas has another size now, for example because of undo. `change` is from where
     /// something was to where it is.
     pub(crate) fn reshaped(&mut self, size: CanvasSize, change: Affine2) {
+        let middle = crate::symmetry::middle(size);
+        let stays = change.transform_point2(middle).abs_diff_eq(middle, 0.5);
+        if size == self.canvas && stays {
+            // Only mirrored.
+            self.leave_guide(true);
+            self.symmetry.center = change.transform_point2(self.symmetry.center);
+            self.guides = self.guides.moved(change, size, size);
+            return;
+        }
         self.leave_crop();
         // Whatever was just begun was meant for another place.
         self.cancel_stroke();
+        self.leave_guide(true);
+        self.guides = self.guides.moved(change, self.canvas, size);
         let symmetry = &mut self.symmetry;
         let untouched = symmetry
             .center
@@ -646,12 +810,97 @@ impl App {
 
     /// The canvas shows something that may still be taken back.
     pub(crate) fn is_undecided(&self) -> bool {
-        self.moving.is_some() || self.adjusting.is_some()
+        self.moving.is_some()
+            || self.adjusting.is_some()
+            || self.gradient.is_some()
+            || self.texting.is_some()
     }
 
     /// Whether undo has something to give up before it takes back any steps.
     pub(crate) fn can_abandon(&self) -> bool {
-        self.is_undecided() || self.crop.is_some()
+        self.is_undecided() || self.crop.is_some() || self.moving_guide.is_some()
+    }
+
+    /// Show another guide, or none.
+    pub fn set_guide(&mut self, kind: GuideKind) {
+        self.leave_guide(true);
+        self.guides.kind = kind;
+    }
+
+    pub fn is_moving_guide(&self) -> bool {
+        self.moving_guide.is_some()
+    }
+
+    /// From now on, the guide can be moved, and nothing can be painted.
+    pub fn move_guide(&mut self) {
+        if !self.guides.is_on() || self.moving_guide.is_some() || self.drawing.is_some() {
+            return;
+        }
+        self.place();
+        self.leave_crop();
+        self.picking = false;
+        self.placing_center = false;
+        self.moving_guide = Some(MovingGuide {
+            before: self.guides,
+            view: None,
+        });
+        self.show_handles();
+    }
+
+    /// Make sure that everything that moves the guide can be seen, if that is what happens now.
+    fn show_handles(&mut self) {
+        let Some(moving) = &mut self.moving_guide else {
+            return;
+        };
+        let room = CROP_ROOM.map(|room| room * self.pixels_per_point);
+        let (lo, hi) = (
+            Vec2::new(room[0], room[1]),
+            self.viewport - Vec2::new(room[2], room[3]),
+        );
+        let handles = self.guides.handles(self.canvas);
+        let seen = handles.iter().all(|p| {
+            let pos = self.view.to_screen(*p);
+            pos.cmpge(lo).all() && pos.cmple(hi).all()
+        });
+        if !seen {
+            moving.view.get_or_insert((self.view, self.auto_fit));
+            // Vanishing points are often far outside.
+            let size = Vec2::new(self.canvas.width as f32, self.canvas.height as f32);
+            let all = handles.iter().copied().chain([Vec2::ZERO, size]);
+            let least = all.clone().reduce(Vec2::min).unwrap_or_default();
+            let most = all.reduce(Vec2::max).unwrap_or(size);
+            let space = (hi - lo).max(Vec2::ONE);
+            let zoom = (space / (most - least)).min_element().min(self.view.zoom);
+            self.view.rotation = 0.0;
+            self.view.zoom = zoom.clamp(core_engine::MIN_ZOOM, core_engine::MAX_ZOOM);
+            self.view.pan = Vec2::ZERO;
+            let middle = self.view.to_screen((least + most) * 0.5);
+            self.view.pan = (lo + hi) * 0.5 - middle;
+            self.auto_fit = false;
+        }
+    }
+
+    /// Go on painting, with the guide where it is now or where it was before. Returns false if
+    /// it was not being moved.
+    pub fn leave_guide(&mut self, keep: bool) -> bool {
+        let Some(moving) = self.moving_guide.take() else {
+            return false;
+        };
+        self.drawing
+            .take_if(|d| matches!(d.work, Work::Guide { .. }));
+        if !keep {
+            self.guides = moving.before;
+        }
+        if let Some((mut view, auto_fit)) = moving.view {
+            if view.mirrored != self.view.mirrored {
+                view.mirror(self.viewport);
+            }
+            (self.view, self.auto_fit) = (view, auto_fit);
+            if auto_fit {
+                self.view = self.fitted(self.viewport);
+            }
+        }
+        true
     }
 
     /// The answer to [`CanvasOp::Lift`]: the box around the paint, or why there is none.
@@ -674,7 +923,9 @@ impl App {
         self.picking = false;
         self.placing_center = false;
         self.leave_crop();
+        self.leave_guide(true);
         self.adjusting = None;
+        self.gradient = None;
         self.tool = ToolMode::Move;
         self.moving = Some(start);
         // It has to be seen, and so do the buttons for it.
@@ -682,8 +933,10 @@ impl App {
         self.show_ui = true;
     }
 
-    /// Finish moving or adjusting, and go on painting.
+    /// Finish moving, adjusting or filling, and go on painting.
     pub fn place(&mut self) {
+        // Something else goes on now, so that is no answer.
+        self.text_question = None;
         if self.tool == ToolMode::Move {
             self.put_down();
             self.ops.push(CanvasOp::Place);
@@ -691,6 +944,14 @@ impl App {
             let adjustment = self.adjusting.unwrap_or_default().adjustment;
             self.put_down();
             self.ops.push(CanvasOp::EndAdjust(Some(adjustment)));
+        } else if let Some(gradient) = self.gradient_fill() {
+            if gradients::uses_color(gradients::choice(&self.shelf.gradients)) {
+                self.remember_color();
+            }
+            self.put_down();
+            self.ops.push(CanvasOp::EndGradient(Some(gradient)));
+        } else if self.tool == ToolMode::Text {
+            self.end_text(true);
         }
     }
 
@@ -702,17 +963,67 @@ impl App {
         } else if self.tool == ToolMode::Adjust {
             self.put_down();
             self.ops.push(CanvasOp::EndAdjust(None));
+        } else if self.gradient.is_some() {
+            self.put_down();
+            self.ops.push(CanvasOp::EndGradient(None));
+        } else if self.tool == ToolMode::Text {
+            self.end_text(false);
         }
     }
 
-    /// Nothing is being moved or adjusted any more.
+    /// Nothing is being moved, adjusted or filled any more.
     pub(crate) fn put_down(&mut self) {
-        self.drawing
-            .take_if(|d| matches!(d.work, Work::Move { .. }));
+        self.drawing.take_if(|d| {
+            matches!(
+                d.work,
+                Work::Move { .. } | Work::Gradient { .. } | Work::Text { .. }
+            )
+        });
+        self.texting = None;
         self.moving = None;
         self.adjusting = None;
+        self.gradient = None;
         if matches!(self.tool, ToolMode::Move | ToolMode::Adjust) {
             self.tool = ToolMode::Paint;
+        }
+    }
+
+    /// Where the gradient goes that is not decided yet.
+    pub fn gradient(&self) -> Option<[Vec2; 2]> {
+        self.gradient
+    }
+
+    /// That gradient, with the colours that are chosen now.
+    pub fn gradient_fill(&self) -> Option<Gradient> {
+        let [from, to] = self.gradient?;
+        let saved = &self.shelf.gradients;
+        Some(Gradient {
+            kind: gradients::kind(saved),
+            from,
+            to,
+            stops: self.gradient_stops(gradients::choice(saved)),
+            strength: saved.strength,
+        })
+    }
+
+    /// The colours of any of them, the way round that it would be filled.
+    pub(crate) fn gradient_stops(&self, choice: GradientChoice) -> Vec<GradientStop> {
+        let saved = &self.shelf.gradients;
+        let stops = gradients::stops(saved, choice, self.color());
+        if saved.reversed {
+            gradients::turned(stops)
+        } else {
+            stops
+        }
+    }
+
+    /// The answer to [`CanvasOp::Gradient`]: `Ok`, or why there cannot be one here.
+    pub fn gradient_ready(&mut self, result: Result<(), &'static str>) {
+        if let Err(notice) = result
+            && self.gradient.is_some()
+        {
+            self.notice = Some(notice);
+            self.put_down();
         }
     }
 
@@ -725,8 +1036,8 @@ impl App {
     }
 
     /// From where the paint was to where it is.
-    pub(crate) fn change(&self) -> Option<Affine2> {
-        self.moving.as_ref().map(Placement::change)
+    pub(crate) fn change(&self) -> Option<Change> {
+        self.moving.as_ref().map(Placement::placed)
     }
 
     /// Of the edge of the selection, in pixels.
@@ -738,6 +1049,15 @@ impl App {
     pub fn marks(&self) -> Vec<Mark> {
         let width = self.outline_width();
         let mut marks = Vec::new();
+        if self.crop.is_none() {
+            marks = self.guides.marks(
+                self.canvas,
+                &self.view,
+                self.viewport,
+                self.pixels_per_point,
+                self.moving_guide.is_some(),
+            );
+        }
         for [from, to] in self.symmetry.guides(self.canvas) {
             marks.push(Mark {
                 from,
@@ -769,13 +1089,22 @@ impl App {
                 let (a, b) = (Vec2::new(to.x, from.y), Vec2::new(from.x, to.y));
                 striped(&[from, a, to, b, from], width)
             }
+            _ if let Some(texting) = &self.texting => self.text_marks(texting),
             _ => match (&self.moving, &self.crop) {
                 (Some(moving), _) => moving.marks(&self.view, self.pixels_per_point),
                 (_, Some(crop)) => crop.marks(&self.view, self.viewport, self.pixels_per_point),
-                _ => Vec::new(),
+                _ => self.gradient_marks(),
             },
         });
         marks
+    }
+
+    fn gradient_marks(&self) -> Vec<Mark> {
+        let choice = gradients::choice(&self.shelf.gradients);
+        self.gradient.map_or_else(Vec::new, |line| {
+            let stops = self.gradient_stops(choice);
+            gradients::marks(line, &stops, self.pixels_per_point)
+        })
     }
 
     /// sRGB-encoded.
@@ -793,6 +1122,43 @@ impl App {
 
     pub fn set_rgb(&mut self, color: [f32; 3]) {
         self.color = Hsv::from_rgb(color, self.color);
+    }
+
+    /// Take the colour that hides or shows on masks, until something else is painted on.
+    pub fn choose_mask_color(&mut self, hides: bool) {
+        self.color_before_mask.get_or_insert(self.color);
+        self.set_rgb([if hides { 0.0 } else { 1.0 }; 3]);
+    }
+
+    /// Paint on the layer again.
+    pub fn leave_mask(&mut self) {
+        if let Some(layer) = self.layer {
+            self.layer(LayerOp::Select(layer));
+        }
+    }
+
+    /// Learn what can be painted on now.
+    pub fn look_at_layers(&mut self, layers: &LayerStack) {
+        let active = layers.active();
+        self.layer_visible = layers.is_shown(active.id);
+        self.layer = Some(active.id);
+        self.surface = layers.surface();
+        self.mask_is_off = active.mask.is_some_and(|mask| !mask.on);
+        let is_text = active.text.is_some() && self.surface == Surface::Paint;
+        self.on_text = is_text.then_some(active.id);
+        if !is_text {
+            // Undo, for example, does not wait for an answer.
+            self.text_question = None;
+        }
+        // A mask has to come along, which only happens when the paint is moved.
+        self.moves_text = is_text && active.mask.is_none();
+        if self.surface != Surface::Mask
+            && let Some(before) = self.color_before_mask.take()
+            // Otherwise another one was chosen since.
+            && matches!(self.color(), [0.0, 0.0, 0.0] | [1.0, 1.0, 1.0])
+        {
+            self.color = before;
+        }
     }
 
     pub fn recent_colors(&self) -> &[[f32; 3]] {
@@ -816,9 +1182,13 @@ impl App {
         self.ops.clear();
         self.put_down();
         self.leave_crop();
+        self.leave_guide(true);
         self.canvas = size;
+        self.guides = Guides::new(size);
         self.symmetry.center = crate::symmetry::middle(size);
         self.placing_center = false;
+        self.text_question = None;
+        self.fit_text_style();
         self.act(Action::FitView);
     }
 
@@ -870,6 +1240,11 @@ impl App {
                     }
                     stroke.finish(&mut dabs);
                 }
+                Work::Undirected(stroke, points) => {
+                    let mut stroke = stroke.clone();
+                    stroke.push(tapped(points), &mut dabs);
+                    stroke.finish(&mut dabs);
+                }
                 Work::Shape {
                     tool,
                     brush,
@@ -911,8 +1286,16 @@ impl App {
                 true
             }
             InputEvent::Key(press) => {
+                if press.key == Some(EditKey::Escape) && self.answer_text(TextAnswer::Cancel) {
+                    return true;
+                }
+                // Words are too easily lost with this, whatever else it does.
+                if press.key == Some(EditKey::Escape) && self.texting.is_some() {
+                    self.act(Action::Confirm);
+                    return true;
+                }
                 // Not all platforms have shortcuts.
-                let asks = self.crop.is_some() || self.is_undecided();
+                let asks = self.can_abandon();
                 let action = press.action.or(match press.key {
                     Some(EditKey::Enter) if asks => Some(Action::Confirm),
                     Some(EditKey::Escape) if asks => Some(Action::Abandon),
@@ -945,6 +1328,10 @@ impl App {
         }
         let center = self.viewport * 0.5;
         match action {
+            Action::Confirm if self.moving_guide.is_some() => drop(self.leave_guide(true)),
+            Action::Abandon | Action::Undo | Action::Redo if self.moving_guide.is_some() => {
+                self.leave_guide(false);
+            }
             Action::FitView => {
                 self.auto_fit = true;
                 self.view = self.fitted(self.viewport);
@@ -953,10 +1340,13 @@ impl App {
             Action::ResetRotation => self.navigate(center, Vec2::ZERO, 1.0, -self.view.rotation),
             Action::ToggleStats => self.show_stats = !self.show_stats,
             Action::ToggleUi => self.show_ui = !self.show_ui,
+            Action::Undo if self.texting.is_some() && self.drawing.is_none() => self.undo_text(),
+            Action::Redo if self.texting.is_some() && self.drawing.is_none() => self.place(),
             // Undoing under a moving pen would only confuse.
             Action::Undo
                 if self.drawing.is_none()
-                    && matches!(self.tool, ToolMode::Move | ToolMode::Adjust) =>
+                    && (self.gradient.is_some()
+                        || matches!(self.tool, ToolMode::Move | ToolMode::Adjust)) =>
             {
                 self.put_back();
             }
@@ -990,6 +1380,10 @@ impl App {
             Action::Abandon if self.crop.is_some() => drop(self.leave_crop()),
             Action::Confirm => self.place(),
             Action::Abandon => self.put_back(),
+            // Not in the middle of a stroke, like undo.
+            Action::Copy(_) | Action::Paste if self.drawing.is_some() => {}
+            Action::Copy(what) => self.file(FileRequest::Copy(what)),
+            Action::Paste => self.file(FileRequest::Paste),
         }
     }
 
@@ -1005,6 +1399,19 @@ impl App {
         );
         if changes_paint && !self.layer_visible {
             self.notice = Some("This layer is hidden");
+            return;
+        }
+        let copies = matches!(op, SelectionOp::Copy | SelectionOp::Cut);
+        if self.surface == Surface::Folder && (changes_paint || copies) {
+            self.notice = Some(FOLDER_NOTICE);
+            return;
+        }
+        if self.surface == Surface::Mask && self.mask_is_off && changes_paint && !copies {
+            self.notice = Some(MASK_OFF_NOTICE);
+            return;
+        }
+        if self.surface == Surface::Mask && copies {
+            self.notice = Some("Choose the paint of this layer to copy it, not its mask");
             return;
         }
         if op == SelectionOp::Fill {
@@ -1025,6 +1432,7 @@ impl App {
             tip: None,
             grain: None,
             sheet: None,
+            effects: Default::default(),
         }
     }
 
@@ -1195,7 +1603,8 @@ impl App {
         touch.most_fingers = touch.most_fingers.max(count);
         let finger_paints = match self.finger_paint {
             // Nothing can go wrong with that.
-            _ if self.crop.is_some() => true,
+            _ if self.crop.is_some() || self.moving_guide.is_some() => true,
+            _ if self.tool == ToolMode::Text => true,
             FingerPaint::UntilPen => self.pen.last_seen.is_none(),
             FingerPaint::Always => true,
             FingerPaint::Never => false,
@@ -1269,6 +1678,28 @@ impl App {
             if self.drawing.is_some() {
                 return false;
             }
+            if self.answer_text(TextAnswer::Cancel) {
+                return true;
+            }
+            if self.moving_guide.is_some() {
+                let start = self.guides;
+                let scale = self.pixels_per_point;
+                if let Some(handle) = start.grip(self.canvas, &self.view, s.pos, scale) {
+                    self.drawing = Some(Drawing {
+                        pointer_id: s.pointer_id,
+                        tool: s.tool,
+                        started: s.timestamp,
+                        work: Work::Guide {
+                            handle,
+                            from: point.pos,
+                            start,
+                        },
+                        recent: Vec::new(),
+                        smears: false,
+                    });
+                }
+                return true;
+            }
             let tool = if s.tool == Tool::Eraser {
                 // Not what the move was for.
                 self.place();
@@ -1305,8 +1736,21 @@ impl App {
                 }
                 return true;
             }
-            if !self.layer_visible && !tool.selects() {
+            if !self.layer_visible && !tool.selects() && tool != ToolMode::Text {
                 self.notice = Some("This layer is hidden");
+                return true;
+            }
+            let paints = !(tool.selects()
+                || matches!(tool, ToolMode::Move | ToolMode::Adjust | ToolMode::Text));
+            if paints && self.surface == Surface::Folder {
+                self.notice = Some(FOLDER_NOTICE);
+                return true;
+            }
+            if paints && self.surface == Surface::Mask && self.mask_is_off {
+                self.notice = Some(MASK_OFF_NOTICE);
+                return true;
+            }
+            if paints && self.asks_about_text(tool) {
                 return true;
             }
             // Any number will do, as long as no two strokes scatter alike.
@@ -1316,6 +1760,7 @@ impl App {
                 ToolMode::Lasso | ToolMode::LassoFill => Work::Lasso(tool, vec![from]),
                 ToolMode::Box => Work::Box { from, to },
                 ToolMode::Wand | ToolMode::Fill => Work::Tap(tool, from),
+                ToolMode::Text => self.press_text(from, s.pos),
                 ToolMode::Move => {
                     // Not picked up yet.
                     let Some(start) = self.moving else {
@@ -1332,8 +1777,22 @@ impl App {
                     }
                     return press;
                 }
+                ToolMode::Gradient => {
+                    let scale = self.pixels_per_point;
+                    let start = self.gradient;
+                    let grip = start.map_or(GradientGrip::New, |line| {
+                        gradients::grip(line, &self.view, s.pos, scale)
+                    });
+                    Work::Gradient { grip, from, start }
+                }
                 ToolMode::Line | ToolMode::Rectangle | ToolMode::Ellipse => {
                     let brush = self.begin(tool, seed);
+                    let near = self.on_canvas(CLEAR_WAY);
+                    let from = if tool == ToolMode::Line {
+                        self.guides.line_start(from, near)
+                    } else {
+                        from
+                    };
                     Work::Shape {
                         tool,
                         brush,
@@ -1360,10 +1819,20 @@ impl App {
                 | ToolMode::Pick => {
                     let brush = self.begin(tool, seed);
                     let scale = self.view.zoom / self.pixels_per_point;
-                    Work::Stroke(Stroke::new(brush, seed).at_scale(scale))
+                    let stroke = Stroke::new(brush, seed).at_scale(scale);
+                    if tool == ToolMode::Liquify || !self.guides.snaps() {
+                        Work::Stroke(stroke)
+                    } else {
+                        match self.guides.track(from, from, self.on_canvas(CLEAR_WAY)) {
+                            Some(track) => Work::Stroke(stroke.along(track)),
+                            None => Work::Undirected(stroke, Vec::new()),
+                        }
+                    }
                 }
             };
-            if s.tool != Tool::Finger {
+            // Whoever changes one that is there may want to change its colours next.
+            let changes_line = matches!(work, Work::Gradient { start: Some(_), .. });
+            if s.tool != Tool::Finger && !changes_line {
                 self.painted = true;
             }
             self.drawing = Some(Drawing {
@@ -1405,6 +1874,11 @@ impl App {
         true
     }
 
+    /// The length of so many points on the canvas.
+    fn on_canvas(&self, points: f32) -> f32 {
+        points * self.pixels_per_point / self.view.zoom
+    }
+
     pub(crate) fn varied_color(&self, brush: &Brush, seed: u64) -> [f32; 3] {
         let [h, s, v] = brush.color_shift(seed);
         let varied = Hsv {
@@ -1439,8 +1913,11 @@ impl App {
             return brush.for_smearing();
         }
         let erase = tool == ToolMode::Erase;
-        if !erase {
+        if erase {
+            brush = brush.for_erasing();
+        } else {
             self.remember_color();
+            self.shelf.used();
         }
         let color = self.varied_color(&brush, seed);
         self.ops.push(CanvasOp::Begin(brush.paint(color, erase)));
@@ -1449,11 +1926,20 @@ impl App {
 
     /// Fill, or select a colour, where the pointer was lifted.
     fn tap(&mut self) {
+        if let Some(at) = self
+            .drawing
+            .as_ref()
+            .and_then(|d| Some(d.recent.last()?.pos))
+        {
+            self.tap_text(at);
+        }
         let Some(&Work::Tap(tool, at)) = self.drawing.as_ref().map(|d| &d.work) else {
             return;
         };
         let tolerance = self.tolerance;
-        if tool == ToolMode::Fill {
+        if tool == ToolMode::Text {
+            self.ops.push(CanvasOp::FindText(at));
+        } else if tool == ToolMode::Fill {
             self.remember_color();
             let paint = self.plain_paint();
             self.ops.push(CanvasOp::FillColor {
@@ -1541,6 +2027,7 @@ impl App {
     }
 
     fn extend_stroke(&mut self, point: StrokePoint) {
+        let clear_way = self.on_canvas(CLEAR_WAY);
         let Some(drawing) = &mut self.drawing else {
             return;
         };
@@ -1556,6 +2043,27 @@ impl App {
                     self.ops.push(CanvasOp::Dabs(self.symmetry.repeat(dabs)));
                 }
             }
+            Work::Undirected(stroke, points) => {
+                // A pen can rest for as long as it likes.
+                if points.len() == 256 {
+                    points.drain(1..128);
+                }
+                points.push(point);
+                if let Some(track) = self.guides.track(points[0].pos, point.pos, clear_way) {
+                    let mut stroke = stroke.clone().along(track);
+                    let mut dabs = Vec::new();
+                    points.iter().for_each(|p| stroke.push(*p, &mut dabs));
+                    drawing.work = Work::Stroke(stroke);
+                    if !dabs.is_empty() {
+                        self.ops.push(CanvasOp::Dabs(self.symmetry.repeat(dabs)));
+                    }
+                }
+            }
+            Work::Guide {
+                handle,
+                from,
+                start,
+            } => self.guides = start.dragged(self.canvas, *handle, *from, point.pos),
             Work::Center => {
                 let size = Vec2::new(self.canvas.width as f32, self.canvas.height as f32);
                 self.symmetry.center = point.pos.clamp(Vec2::ZERO, size);
@@ -1569,15 +2077,54 @@ impl App {
                     points.push(point.pos);
                 }
             }
+            Work::Shape {
+                tool: ToolMode::Line,
+                from,
+                to,
+                ..
+            } => *to = self.guides.line_end(*from, point.pos),
             Work::Shape { to, .. } | Work::Box { to, .. } | Work::Tap(_, to) => *to = point.pos,
             Work::Move { grip, from, start } => {
                 self.moving = Some(start.dragged(*grip, *from, point.pos));
+            }
+            Work::Gradient { grip, from, start } => {
+                let (grip, from, start) = (*grip, *from, *start);
+                self.drag_gradient(grip, from, start, point.pos);
             }
             Work::Frame { grip, from, start } => {
                 let scale = self.pixels_per_point / self.view.zoom;
                 self.crop = Some(start.dragged(*grip, *from, point.pos, scale));
             }
+            Work::Text { .. } => self.drag_text(point.pos),
         }
+    }
+
+    fn drag_gradient(&mut self, grip: GradientGrip, from: Vec2, start: Option<Line>, to: Vec2) {
+        let line = match (grip, start) {
+            (GradientGrip::End(end), Some(mut line)) => {
+                let moved = line[end] + to - from;
+                line[end] = self.guides.line_end(line[1 - end], moved);
+                line
+            }
+            (GradientGrip::Middle, Some(line)) => line.map(|p| p + to - from),
+            _ => {
+                let near = self.on_canvas(CLEAR_WAY);
+                if self.gradient == start && from.distance(to) < near {
+                    // Only a tap so far.
+                    return;
+                }
+                let from = self.guides.line_start(from, near);
+                [from, self.guides.line_end(from, to)]
+            }
+        };
+        if line[0] == line[1] {
+            // It would not say which way to go.
+            return;
+        }
+        if self.gradient.is_none() {
+            self.ops.push(CanvasOp::Gradient);
+        }
+        self.gradient = Some(line);
     }
 
     fn end_stroke(&mut self) {
@@ -1586,13 +2133,29 @@ impl App {
                 self.placing_center = false;
                 return;
             }
-            if matches!(drawing.work, Work::Frame { .. }) {
+            if matches!(drawing.work, Work::Frame { .. } | Work::Guide { .. }) {
+                return;
+            }
+            if let Work::Gradient { start, .. } = drawing.work {
+                self.painted |= start.is_none() && self.gradient.is_some();
                 return;
             }
             self.painted = true;
             let mut dabs = Vec::new();
             match drawing.work {
                 Work::Stroke(stroke) => stroke.finish(&mut dabs),
+                Work::Undirected(mut stroke, points) => {
+                    let ends = points.first().zip(points.last());
+                    let least = self.on_canvas(LEAST_WAY);
+                    let track = ends.and_then(|(a, b)| self.guides.track(a.pos, b.pos, least));
+                    if let Some(track) = track {
+                        stroke = stroke.along(track);
+                        points.iter().for_each(|p| stroke.push(*p, &mut dabs));
+                    } else {
+                        stroke.push(tapped(&points), &mut dabs);
+                    }
+                    stroke.finish(&mut dabs);
+                }
                 Work::Shape { from, to, .. } if from == to => {
                     self.ops.push(CanvasOp::Cancel);
                     return;
@@ -1611,7 +2174,13 @@ impl App {
                     let (a, b) = (Vec2::new(to.x, from.y), Vec2::new(from.x, to.y));
                     return self.select(vec![from, a, to, b]);
                 }
-                Work::Tap(..) | Work::Move { .. } | Work::Center | Work::Frame { .. } => return,
+                Work::Tap(..)
+                | Work::Move { .. }
+                | Work::Text { .. }
+                | Work::Center
+                | Work::Gradient { .. }
+                | Work::Frame { .. }
+                | Work::Guide { .. } => return,
             }
             if !dabs.is_empty() {
                 self.ops.push(CanvasOp::Dabs(self.symmetry.repeat(dabs)));
@@ -1622,13 +2191,35 @@ impl App {
 
     fn cancel_stroke(&mut self) {
         match self.drawing.take().map(|d| d.work) {
-            Some(Work::Stroke(_) | Work::Press { .. } | Work::Shape { .. }) => {
-                self.ops.push(CanvasOp::Cancel)
-            }
+            Some(
+                Work::Stroke(_) | Work::Undirected(..) | Work::Press { .. } | Work::Shape { .. },
+            ) => self.ops.push(CanvasOp::Cancel),
+            Some(Work::Guide { start, .. }) => self.guides = start,
             Some(Work::Move { start, .. }) => self.moving = Some(start),
             Some(Work::Frame { start, .. }) => self.crop = Some(start),
+            Some(Work::Gradient { start, .. }) => {
+                if start.is_none() && self.gradient.is_some() {
+                    self.ops.push(CanvasOp::EndGradient(None));
+                }
+                self.gradient = start;
+            }
+            Some(Work::Text { start, .. }) => {
+                if let Some(texting) = &mut self.texting {
+                    texting.block = *start;
+                }
+            }
             _ => {}
         }
+    }
+}
+
+/// A stroke that went nowhere: where it started, as hard as the pen was ever pressed, which hardly
+/// touches at first.
+fn tapped(points: &[StrokePoint]) -> StrokePoint {
+    let pressure = points.iter().fold(0.0, |most: f32, p| most.max(p.pressure));
+    StrokePoint {
+        pressure,
+        ..points[0]
     }
 }
 
@@ -1697,6 +2288,13 @@ mod tests {
                 CanvasOp::Adjust => Some("adjust"),
                 CanvasOp::EndAdjust(Some(_)) => Some("keep colours"),
                 CanvasOp::EndAdjust(None) => Some("old colours"),
+                CanvasOp::Gradient => Some("gradient"),
+                CanvasOp::EndGradient(Some(_)) => Some("keep gradient"),
+                CanvasOp::EndGradient(None) => Some("no gradient"),
+                CanvasOp::FindText(_) => Some("find text"),
+                CanvasOp::OpenText(_) => Some("open text"),
+                CanvasOp::EndText { text: Some(_), .. } => Some("keep text"),
+                CanvasOp::EndText { text: None, .. } => Some("old text"),
             })
             .collect()
     }
@@ -1949,7 +2547,7 @@ mod tests {
             );
         };
         drag_right(&mut app);
-        let moved = app.change().unwrap().translation;
+        let moved = app.moving().unwrap().change().translation;
         assert!(moved.distance(Vec2::new(200.0, 0.0)) <= 1.0, "{moved}");
         // The layers are about to change, which has to wait for this.
         app.layer(LayerOp::Add);
@@ -2386,5 +2984,323 @@ mod tests {
         assert_eq!(app.symmetry.center, Vec2::new(0.0, 200.0));
         app.reshaped(CanvasSize::new(2000, 1000), cut.inverse());
         assert_eq!(app.symmetry.center, Vec2::new(100.0, 500.0));
+    }
+
+    /// Draws a line in some steps, and returns the dabs of it: those that were kept, and the
+    /// most that were ever shown before.
+    fn guided(app: &mut App, tool: Tool, points: &[Vec2]) -> (Vec<Dab>, Vec<Dab>) {
+        let mut shown = Vec::new();
+        for (i, p) in points.iter().enumerate() {
+            let phase = if i == 0 { Phase::Down } else { Phase::Move };
+            let at = app.view.to_screen(*p);
+            app.handle(sample(tool, 1, phase, at.x, at.y, 1000 + 8 * i as u64));
+            shown.extend(app.tail(Duration::from_millis(16)));
+        }
+        let at = app.view.to_screen(points[points.len() - 1]);
+        let time = 1000 + 8 * points.len() as u64;
+        app.handle(sample(tool, 1, Phase::Up, at.x, at.y, time));
+        let dabs = |op| match op {
+            CanvasOp::Dabs(dabs) => dabs,
+            _ => Vec::new(),
+        };
+        let dabs = app.take_ops().into_iter().flat_map(dabs).collect();
+        (dabs, shown)
+    }
+
+    fn shaky(from: Vec2, to: Vec2) -> Vec<Vec2> {
+        let across = (to - from).normalize().perp();
+        let shake =
+            |i: u32| across * [0.0, 14.0, -9.0, 5.0][i as usize % 4] * (i > 3) as u32 as f32;
+        (0..=40)
+            .map(|i| from.lerp(to, i as f32 / 40.0) + shake(i))
+            .collect()
+    }
+
+    #[test]
+    fn strokes_follow_a_guide_in_every_view() {
+        for (stabilizer, mirrored, rotation) in
+            [(0.0, false, 0.0), (0.7, false, 0.9), (0.3, true, 0.4)]
+        {
+            for tool in [
+                ToolMode::Paint,
+                ToolMode::Erase,
+                ToolMode::Smudge,
+                ToolMode::Blur,
+            ] {
+                let mut app = app();
+                app.stabilizer = stabilizer;
+                app.set_guide(GuideKind::Perspective);
+                app.act(Action::UseTool(tool));
+                if mirrored {
+                    app.act(Action::MirrorView);
+                }
+                app.navigate(Vec2::new(500.0, 400.0), Vec2::ZERO, 1.3, rotation);
+                // Two points on the level of the middle, which is at 2048.
+                let from = Vec2::new(1500.0, 1200.0);
+                app.active_brush_mut().scatter = 0.0;
+                let (dabs, shown) =
+                    guided(&mut app, Tool::Pen, &shaky(from, Vec2::new(1540.0, 2600.0)));
+                assert!(dabs.len() > 20, "{tool:?}");
+                assert_eq!(shown.is_empty(), tool.smears().is_some());
+                for dab in dabs.iter().chain(&shown) {
+                    assert!((dab.pos.x - 1500.0).abs() < 0.1, "{tool:?} {}", dab.pos);
+                }
+                // From the very start to the very end.
+                let reach = |end: f32| dabs.iter().any(|d| (d.pos.y - end).abs() < 12.0);
+                assert!(reach(1200.0) && reach(2600.0), "{tool:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn guides_can_be_ignored_and_never_hold_other_tools() {
+        let line = shaky(Vec2::new(1500.0, 1200.0), Vec2::new(1540.0, 2600.0));
+        let strays = |dabs: &[Dab]| dabs.iter().any(|d| (d.pos.x - 1500.0).abs() > 5.0);
+        let mut app = app();
+        app.set_guide(GuideKind::Perspective);
+        app.guides.set_snap(false);
+        assert!(!app.marks().is_empty(), "it can still be seen");
+        assert!(strays(&guided(&mut app, Tool::Mouse, &line).0));
+        app.guides.set_snap(true);
+        assert!(!strays(&guided(&mut app, Tool::Mouse, &line).0));
+        // The other end of the pen as well.
+        assert!(!strays(&guided(&mut app, Tool::Eraser, &line).0));
+        app.act(Action::UseTool(ToolMode::Liquify));
+        assert!(strays(&guided(&mut app, Tool::Mouse, &line).0));
+        app.act(Action::UseTool(ToolMode::Rectangle));
+        assert!(strays(&guided(&mut app, Tool::Mouse, &line).0));
+        app.act(Action::UseTool(ToolMode::Line));
+        assert!(!strays(&guided(&mut app, Tool::Mouse, &line).0));
+        app.act(Action::UseTool(ToolMode::Lasso));
+        for (i, p) in line.iter().enumerate() {
+            let at = app.view.to_screen(*p);
+            let phase = if i == 0 { Phase::Down } else { Phase::Move };
+            app.handle(sample(Tool::Mouse, 1, phase, at.x, at.y, 5));
+        }
+        app.handle(sample(Tool::Mouse, 1, Phase::Up, 0.0, 0.0, 9));
+        let ops = app.take_ops();
+        let [CanvasOp::Select { around, .. }] = &ops[..] else {
+            panic!("{ops:?}");
+        };
+        assert!(around.iter().any(|p| (p.x - 1500.0).abs() > 5.0));
+    }
+
+    #[test]
+    fn nothing_moves_until_the_way_is_clear() {
+        let mut app = app();
+        app.set_guide(GuideKind::Perspective);
+        let from = Vec2::new(1500.0, 1200.0);
+        let point = app.on_canvas(1.0);
+        app.handle(sample(Tool::Mouse, 1, Phase::Down, 0.0, 0.0, 0));
+        app.handle(sample(Tool::Mouse, 1, Phase::Cancel, 0.0, 0.0, 1));
+        assert_eq!(ops(&mut app), ["begin", "cancel"]);
+        // A tap is a dot where it was.
+        let near = from + Vec2::splat(point * 0.3);
+        for points in [vec![from], vec![from, near]] {
+            let (dabs, shown) = guided(&mut app, Tool::Mouse, &points);
+            assert_eq!(dabs.len(), 1);
+            for dab in dabs.iter().chain(&shown) {
+                assert!(dab.pos.distance(from) < 0.2, "{}", dab.pos);
+            }
+        }
+        // So short that it only becomes clear at the end.
+        let to = from + Vec2::new(0.4, 4.0) * point;
+        let (dabs, _) = guided(&mut app, Tool::Mouse, &[from, from.lerp(to, 0.5), to]);
+        assert!(dabs.len() > 1);
+        for dab in &dabs {
+            assert!((dab.pos.x - from.x).abs() < 0.1, "{}", dab.pos);
+        }
+        // Resting for long is no reason to remember all of it.
+        app.handle(sample(Tool::Mouse, 1, Phase::Down, 500.0, 500.0, 5000));
+        for i in 0..3000 {
+            app.handle(sample(Tool::Mouse, 1, Phase::Move, 500.0, 501.0, 5001 + i));
+        }
+        let work = app.drawing.as_ref().map(|d| &d.work);
+        assert!(matches!(work, Some(Work::Undirected(_, points)) if points.len() <= 256));
+        app.act(Action::Undo);
+        app.release_pointers();
+        assert_eq!(ops(&mut app), ["begin", "end"]);
+    }
+
+    #[test]
+    fn symmetry_repeats_what_the_guide_made_of_it() {
+        let mut app = app();
+        app.set_guide(GuideKind::Circle);
+        app.symmetry.kind = crate::SymmetryKind::LeftRight;
+        app.symmetry.center = Vec2::new(1000.0, 1000.0);
+        app.stabilizer = 0.5;
+        app.active_brush_mut().scatter = 0.0;
+        let center = Vec2::splat(2048.0);
+        let points: Vec<_> = (0..40)
+            .map(|i| center + Vec2::from_angle(i as f32 * 0.06) * (700.0 + (i % 3) as f32 * 9.0))
+            .collect();
+        let (dabs, shown) = guided(&mut app, Tool::Pen, &points);
+        assert!(dabs.len() > 40);
+        for pair in dabs.chunks(2).chain(shown.chunks(2)) {
+            let radius = pair[0].pos.distance(center);
+            assert!((radius - 700.0).abs() < 0.5, "{radius}");
+            assert!((pair[0].pos.x + pair[1].pos.x - 2000.0).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn the_guide_can_be_moved_without_painting() {
+        for tool in [Tool::Pen, Tool::Eraser, Tool::Finger, Tool::Mouse] {
+            let mut app = app();
+            app.finger_paint = FingerPaint::Never;
+            app.move_guide();
+            assert!(!app.is_moving_guide(), "there is none");
+            app.set_guide(GuideKind::Perspective);
+            let (before, view) = (app.guides, app.view);
+            app.move_guide();
+            // All of it can be seen, though it is far outside.
+            for handle in app.guides.handles(app.canvas) {
+                let pos = app.view.to_screen(handle);
+                assert!(pos.cmpge(Vec2::splat(90.0)).all(), "{pos}");
+                assert!(pos.cmple(Vec2::new(1510.0, 860.0)).all(), "{pos}");
+            }
+            let left = app.view.to_screen(app.guides.handles(app.canvas)[1]);
+            let to = left + Vec2::new(60.0, 100.0);
+            let drag = |app: &mut App, from: Vec2, to: Vec2, ms: u64| {
+                app.handle(sample(tool, 1, Phase::Down, from.x, from.y, ms));
+                app.handle(sample(tool, 1, Phase::Move, to.x, to.y, ms + 20));
+                app.handle(sample(tool, 1, Phase::Up, to.x, to.y, ms + 900));
+            };
+            drag(&mut app, left, to, 10);
+            let moved = app.view.to_screen(app.guides.handles(app.canvas)[1]);
+            assert!(moved.distance(to) < 0.5, "{tool:?}");
+            // Beside the handles, nothing happens.
+            let after = app.guides;
+            drag(&mut app, Vec2::new(700.0, 200.0), to, 2000);
+            assert_eq!(app.guides, after);
+            assert!(ops(&mut app).is_empty() && app.is_moving_guide());
+            app.act(Action::Confirm);
+            assert!(!app.is_moving_guide());
+            assert_eq!((app.guides, app.view), (after, view));
+
+            for action in [Action::Undo, Action::Abandon] {
+                app.move_guide();
+                assert!(app.can_abandon());
+                app.guides.reset(app.canvas);
+                assert_eq!(app.guides, before);
+                app.act(action);
+                assert_eq!(app.guides, after);
+            }
+            assert!(ops(&mut app).is_empty(), "nothing painted was undone");
+        }
+    }
+
+    #[test]
+    fn the_guide_stays_within_reach_when_the_tablet_is_turned() {
+        let mut app = app();
+        app.set_guide(GuideKind::Perspective);
+        app.navigate(Vec2::ZERO, Vec2::ONE, 2.0, 0.3);
+        let view = app.view;
+        app.move_guide();
+        app.set_viewport(Vec2::new(1000.0, 1600.0), 1.0);
+        for handle in app.guides.handles(app.canvas) {
+            let pos = app.view.to_screen(handle);
+            assert!((90.0..910.0).contains(&pos.x), "{pos}");
+        }
+        app.set_viewport(Vec2::new(1600.0, 1000.0), 1.0);
+        app.act(Action::Confirm);
+        assert!(app.view.pan.distance(view.pan) < 0.01 && app.view.zoom == view.zoom);
+    }
+
+    #[test]
+    fn whatever_comes_next_ends_moving_the_guide() {
+        let mut app = app();
+        app.set_guide(GuideKind::Rays);
+        let ends: [fn(&mut App); 6] = [
+            |app| app.set_mode(ToolMode::Paint),
+            |app| app.act(Action::UseTool(ToolMode::Crop)),
+            |app| app.set_guide(GuideKind::Ruler),
+            |app| app.place_picture(Placement::new([Vec2::ZERO, Vec2::ONE])),
+            |app| app.reshaped(CanvasSize::new(900, 900), Affine2::IDENTITY),
+            |app| app.set_canvas(CanvasSize::new(100, 100)),
+        ];
+        for end in ends {
+            app.guides.kind = GuideKind::Rays;
+            app.move_guide();
+            // With a finger on it, which has nothing to hold any more.
+            let at = app.view.to_screen(app.guides.handles(app.canvas)[0]);
+            app.handle(sample(Tool::Mouse, 1, Phase::Down, at.x, at.y, 0));
+            assert!(app.is_drawing());
+            end(&mut app);
+            assert!(!app.is_moving_guide() && !app.is_drawing());
+        }
+        assert_eq!(app.guides, Guides::new(CanvasSize::new(100, 100)));
+        // Two fingers that wanted to zoom.
+        app.guides.kind = GuideKind::Rays;
+        app.move_guide();
+        let before = app.guides;
+        let at = app.view.to_screen(app.guides.handles(app.canvas)[0]);
+        app.handle(touch(1, Phase::Down, at.x, at.y, 1000));
+        app.handle(touch(1, Phase::Move, at.x + 9.0, at.y, 1020));
+        assert_ne!(app.guides, before);
+        app.handle(touch(2, Phase::Down, at.x + 200.0, at.y, 1040));
+        assert_eq!(app.guides, before);
+        app.handle(touch(2, Phase::Move, at.x + 400.0, at.y, 1060));
+        assert!(app.is_moving_guide() && app.view.zoom > 1.0);
+    }
+
+    #[test]
+    fn guides_and_symmetry_are_mirrored_with_the_picture() {
+        let mut app = app();
+        app.set_guide(GuideKind::Rays);
+        app.symmetry.kind = crate::SymmetryKind::LeftRight;
+        app.symmetry.center.x = 1000.0;
+        app.guides = app
+            .guides
+            .dragged(app.canvas, 0, Vec2::ZERO, Vec2::new(-500.0, 100.0));
+        app.navigate(Vec2::ZERO, Vec2::ONE, 2.0, 0.3);
+        let view = app.view;
+        let across = Vec2::new(4096.0, 0.0);
+        let mirror = Affine2::from_scale_angle_translation(Vec2::new(-1.0, 1.0), 0.0, across);
+        app.reshaped(app.canvas, mirror);
+        assert_eq!(app.guides.handles(app.canvas), [Vec2::new(2548.0, 2148.0)]);
+        assert_eq!(app.symmetry.center.x, 3096.0);
+        assert_eq!(app.view, view, "nothing else changes");
+    }
+
+    #[test]
+    fn a_tap_counts_as_hard_as_the_pen_was_pressed() {
+        let size = |guide| {
+            let mut app = app();
+            app.set_guide(guide);
+            app.active_brush_mut().min_size = 0.0;
+            for (i, pressure) in [0.05, 0.9, 0.4].into_iter().enumerate() {
+                let phase = if i == 0 { Phase::Down } else { Phase::Move };
+                let x = 700.0 + 0.3 * i as f32;
+                let mut event = sample(Tool::Pen, 1, phase, x, 400.0, 10 + 8 * i as u64);
+                if let InputEvent::Pointer(s) = &mut event {
+                    s.pressure = pressure;
+                }
+                app.handle(event);
+            }
+            let shown = app.tail(Duration::ZERO);
+            app.handle(sample(Tool::Pen, 1, Phase::Up, 700.6, 400.0, 40));
+            let ops = app.take_ops();
+            let dabs = ops.iter().filter_map(|op| match op {
+                CanvasOp::Dabs(dabs) => Some(dabs),
+                _ => None,
+            });
+            let widest = |dabs: &[Dab]| dabs.iter().fold(0.0, |r: f32, d| r.max(d.radii.x));
+            (dabs.map(|d| widest(d)).fold(0.0, f32::max), widest(&shown))
+        };
+        let (free, _) = size(GuideKind::Off);
+        let (held, shown) = size(GuideKind::Perspective);
+        assert!(held > free * 0.8, "{held} {free}");
+        assert_eq!(held, shown);
+    }
+
+    #[test]
+    fn mirroring_twice_at_once_changes_nothing() {
+        let mut app = app();
+        app.set_guide(GuideKind::Rays);
+        app.navigate(Vec2::ZERO, Vec2::ONE, 2.0, 0.3);
+        let (view, guides) = (app.view, app.guides);
+        app.reshaped(app.canvas, Affine2::IDENTITY);
+        assert_eq!((app.view, app.guides), (view, guides));
     }
 }

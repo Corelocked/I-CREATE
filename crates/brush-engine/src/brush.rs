@@ -1,5 +1,5 @@
-use crate::TipImage;
 use crate::random::{Channel, random};
+use crate::{DualMode, Effects, Second, TipImage};
 use std::sync::Arc;
 
 /// What the tip turns with, on top of its own angle.
@@ -11,6 +11,13 @@ pub enum Follow {
     /// The way the stroke goes.
     Stroke,
 }
+
+/// Places to pick up paint along the longest thin end.
+const STATIONS_HELD: f32 = 100.0;
+/// After how many times its width a brush that hardly dries has run out of paint, and what is
+/// left of that when it dries as fast as possible.
+const SLOWEST_DRYING: f32 = 100.0;
+const FASTEST_DRYING: f32 = 0.03;
 
 /// How a pen position becomes a mark. Sizes are in canvas pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +85,14 @@ pub struct Brush {
     pub taper_start: f32,
     /// And to thin out again at the end.
     pub taper_end: f32,
+    /// Another brush that gives this one texture.
+    pub second: Option<Second>,
+    /// How much of the colour is picked up from the layer, 0..=1.
+    pub mixing: f32,
+    /// How soon the brush runs out of paint, 0..=1. Never if it is 0.
+    pub drying: f32,
+    /// How much denser the rims of a stroke are than its inside, 0..=1.
+    pub wet_edges: f32,
 }
 
 impl Brush {
@@ -128,6 +143,10 @@ impl Brush {
             stabilizer: 0.0,
             taper_start: 0.0,
             taper_end: 0.0,
+            second: None,
+            mixing: 0.0,
+            drying: 0.0,
+            wet_edges: 0.0,
         }
     }
 
@@ -152,7 +171,39 @@ impl Brush {
     /// gets shorter where that would take too long.
     pub(crate) fn taper_end_length(&self) -> f32 {
         let area_per_pixel = self.copies() * self.size / self.safe_spacing();
-        (self.taper_end * self.size).min(Self::MAX_TAPER_AREA / area_per_pixel)
+        let length = (self.taper_end * self.size).min(Self::MAX_TAPER_AREA / area_per_pixel);
+        if self.mixing > 0.0 {
+            // What is picked up is not kept forever.
+            length.min(self.station_spacing() * STATIONS_HELD)
+        } else {
+            length
+        }
+    }
+
+    /// How far it is between the places where paint is picked up.
+    pub(crate) fn station_spacing(&self) -> f32 {
+        (self.size / 8.0).max(2.0)
+    }
+
+    /// How much of its own paint the brush has left after some way, 0..=1.
+    pub(crate) fn paint_left(&self, travelled: f32) -> f32 {
+        if self.drying <= 0.0 {
+            return 1.0;
+        }
+        let end = self.size * SLOWEST_DRYING * FASTEST_DRYING.powf(self.drying);
+        let t = ((travelled / end - 0.35) / 0.65).clamp(0.0, 1.0);
+        // Overlapping dabs hide it at first, so it has to end gently.
+        (1.0 - t * t * (3.0 - 2.0 * t)).powi(2)
+    }
+
+    /// The same brush for erasing, which has nothing to do with wet paint.
+    pub fn for_erasing(self) -> Brush {
+        Brush {
+            mixing: 0.0,
+            drying: 0.0,
+            wet_edges: 0.0,
+            ..self
+        }
     }
 
     /// How far the hue, saturation and value of a stroke's colour are from the chosen one.
@@ -206,6 +257,10 @@ impl Brush {
             stabilizer: share(self.stabilizer, 0.0),
             taper_start: fix(self.taper_start, 0.0, 100.0, 0.0),
             taper_end: fix(self.taper_end, 0.0, 100.0, 0.0),
+            mixing: share(self.mixing, 0.0),
+            drying: share(self.drying, 0.0),
+            wet_edges: share(self.wet_edges, 0.0),
+            second: self.second.map(Second::in_range),
             ..self
         }
     }
@@ -283,8 +338,104 @@ impl Brush {
                 count: 2,
                 ..Self::ink()
             },
+            // Libraries know how many of these they have, so new ones come last.
+            Brush {
+                name: "Watercolour".into(),
+                size: 90.0,
+                min_size: 0.35,
+                pressure_gamma: 1.0,
+                hardness: 0.55,
+                flow: 0.5,
+                min_flow: 0.5,
+                opacity: 0.75,
+                spacing: 0.06,
+                grain: 0.35,
+                grain_image: sample_grain("Clouds"),
+                grain_scale: 420.0,
+                mixing: 0.35,
+                wet_edges: 0.7,
+                ..Self::ink()
+            },
+            Brush {
+                name: "Wet oil".into(),
+                tip: Some(Arc::new(bristles())),
+                size: 80.0,
+                min_size: 0.6,
+                flow: 0.8,
+                min_flow: 0.4,
+                spacing: 0.03,
+                follow: Follow::Stroke,
+                mixing: 0.7,
+                drying: 0.3,
+                ..Self::ink()
+            },
+            Brush {
+                name: "Gouache".into(),
+                size: 60.0,
+                min_size: 0.5,
+                hardness: 0.85,
+                flow: 0.7,
+                min_flow: 0.5,
+                spacing: 0.05,
+                mixing: 0.3,
+                drying: 0.45,
+                second: Some(Second {
+                    mode: DualMode::Overlay,
+                    tip: Some(Arc::new(bristles())),
+                    size: 1.3,
+                    spacing: 0.08,
+                    count: 1,
+                    scatter: 0.0,
+                    follow: Follow::Stroke,
+                    ..Second::default()
+                }),
+                ..Self::ink()
+            },
+            Brush {
+                name: "Rough charcoal".into(),
+                size: 55.0,
+                min_size: 0.5,
+                pressure_gamma: 1.0,
+                hardness: 0.5,
+                flow: 0.6,
+                min_flow: 0.15,
+                opacity: 0.95,
+                spacing: 0.08,
+                grain: 0.4,
+                tilt_widening: 2.0,
+                second: Some(Second {
+                    mode: DualMode::Burn,
+                    tip: sample_tip("Sponge"),
+                    size: 1.2,
+                    spacing: 0.3,
+                    scatter: 0.4,
+                    count: 2,
+                    angle_jitter: 1.0,
+                    ..Second::default()
+                }),
+                ..Self::ink()
+            },
+            Brush {
+                name: "Textured ink".into(),
+                size: 36.0,
+                min_size: 0.2,
+                second: Some(Second {
+                    mode: DualMode::Subtract,
+                    tip: sample_tip("Splatter"),
+                    size: 1.4,
+                    spacing: 0.7,
+                    scatter: 0.4,
+                    count: 1,
+                    angle_jitter: 1.0,
+                    ..Second::default()
+                }),
+                ..Self::ink()
+            },
         ]
     }
+
+    /// How many of the [`presets`](Self::presets) there were before there were more.
+    pub const FIRST_PRESETS: usize = 6;
 
     /// What to paint with it.
     pub fn paint(&self, color: [f32; 3], erase: bool) -> Paint {
@@ -299,6 +450,12 @@ impl Brush {
                 strength: self.grain,
                 scale: self.grain_scale,
             }),
+            effects: Effects {
+                second: self.second.as_ref().map(|s| (s.tip.clone(), s.mode)),
+                wet_edges: if erase { 0.0 } else { self.wet_edges },
+                mixing: if erase { 0.0 } else { self.mixing },
+                keep: (-self.station_spacing() / (self.size * (0.35 + 1.2 * self.mixing))).exp(),
+            },
         }
     }
 
@@ -335,7 +492,8 @@ impl Brush {
             taper_end: 0.0,
             // Farther apart, copies of the paint would show. It moves by whole pixels.
             spacing: self.spacing.clamp(0.03, 0.08).max(1.5 / self.size),
-            ..self.clone()
+            second: None,
+            ..self.clone().for_erasing()
         }
     }
 
@@ -374,6 +532,7 @@ pub struct Paint {
     pub grain: Option<Arc<TipImage>>,
     /// Otherwise each dab goes through the paper on its own, and many of them fill it.
     pub sheet: Option<Sheet>,
+    pub effects: Effects,
 }
 
 /// Paper that lies over a stroke as a whole.
@@ -521,6 +680,16 @@ pub fn sample_tips() -> Vec<(&'static str, TipImage)> {
             draw_tip(|x, y| (0.09 - (x.hypot(y) - 0.84).abs()) * 60.0),
         ),
     ]
+}
+
+fn sample_tip(name: &str) -> Option<Arc<TipImage>> {
+    let found = sample_tips().into_iter().find(|(n, _)| *n == name);
+    found.map(|(_, image)| Arc::new(image))
+}
+
+fn sample_grain(name: &str) -> Option<Arc<TipImage>> {
+    let found = sample_grains().into_iter().find(|(n, _)| *n == name);
+    found.map(|(_, image)| Arc::new(image))
 }
 
 /// Papers that come with the app besides the plain one.

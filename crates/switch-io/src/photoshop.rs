@@ -8,7 +8,7 @@
 
 use crate::bytes::Bytes;
 use crate::{Error, Found, MAX_BRUSHES};
-use brush_engine::{Brush, Follow, TipImage};
+use brush_engine::{Brush, DualMode, Follow, Second, TipImage};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -545,7 +545,14 @@ impl Shared<'_> {
             if option("smoothing") {
                 brush.stabilizer = share(options, "smoothingValue").unwrap_or(0.0);
             }
-            simpler |= options.1 == "MixB";
+            if options.1 == "MixB" {
+                let amount = |key, usual| share(options, key).unwrap_or(usual).clamp(0.0, 1.0);
+                // Without the mix, wet paint is only thinner.
+                brush.mixing = amount("wetness", 0.5) * (0.3 + 0.7 * amount("mix", 0.5));
+                brush.drying = 0.6 * (1.0 - amount("dryness", 1.0));
+                // It also gets dirty and is cleaned, which ours never is.
+                simpler = true;
+            }
         }
         if on("useColorDynamics") {
             let jitter = |key: &str| share(preset, key).unwrap_or(0.0);
@@ -559,9 +566,64 @@ impl Shared<'_> {
             simpler |= !self.put_on_paper(&mut brush, preset);
         }
         let dual = preset.object("dualBrush");
-        simpler |= dual.is_some_and(|dual| dual.flag("useDualBrush") == Some(true));
-        simpler |= on("Wtdg") || on("Nose");
+        if let Some(dual) = dual.filter(|dual| dual.flag("useDualBrush") == Some(true)) {
+            let second = self.second(dual, brush.size);
+            simpler |= second.as_ref().is_none_or(|(_, simpler)| *simpler);
+            brush.second = second.map(|(second, _)| second);
+        }
+        if on("Wtdg") {
+            // The inside is about as dense as theirs with this.
+            brush.wet_edges = 0.65;
+        }
+        simpler |= on("Nose");
         Some((brush, simpler))
+    }
+
+    /// The brush inside of one of this size. Also returns whether it does things that this app
+    /// cannot.
+    fn second(&mut self, dual: &Object, size: f32) -> Option<(Second, bool)> {
+        let tip = dual.object("Brsh")?;
+        let share = |object: &Object, key: &str| object.number(key).map(|v| v / 100.0);
+        let on = |object: &Object, key: &str| object.flag(key) == Some(true);
+        let (mode, same) = dual_mode(dual.text("BlnM").unwrap_or("Mltp"));
+        let mut simpler = !same || matches!(tip.1.as_str(), "dBrush" | "dTips");
+        let mut second = Second {
+            mode,
+            hardness: share(tip, "Hrdn").unwrap_or(1.0).clamp(0.0, 1.0),
+            // The one next to the tips counts, and that of the tip is what it began with.
+            spacing: (share(dual, "Spcn").or_else(|| share(tip, "Spcn")))
+                .filter(|v| *v > 0.0)
+                .unwrap_or(0.25),
+            scatter: 0.0,
+            count: 1,
+            roundness: share(tip, "Rndn").unwrap_or(1.0),
+            angle: -tip.number("Angl").unwrap_or(0.0).to_radians(),
+            // Theirs is mirrored at random.
+            flip_x: on(dual, "Flip"),
+            flip_y: on(dual, "Flip"),
+            ..Second::default()
+        };
+        let mut diameter = tip.number("Dmtr");
+        if let Some(id) = tip.text("sampledData") {
+            let mirror = ["flipX", "flipY"].map(|key| on(tip, key));
+            match self.tip(id.as_bytes(), mirror) {
+                Some((image, size)) => {
+                    diameter = diameter.or(Some(size));
+                    second.tip = Some(image);
+                }
+                // Then a round one has to do.
+                None => simpler = true,
+            }
+        }
+        second.size = diameter.unwrap_or(30.0) / size.max(1.0);
+        if on(dual, "useScatter") {
+            let scatter = dual.object("scatterDynamics");
+            second.scatter = scatter.and_then(|s| share(s, "jitter")).unwrap_or(0.0) / 2.0;
+            second.count = dual.number("Cnt ").unwrap_or(1.0).round() as u32;
+            let count = dual.object("countDynamics");
+            second.count_jitter = count.and_then(|c| share(c, "jitter")).unwrap_or(0.0);
+        }
+        Some((second, simpler))
     }
 
     /// Returns false if its paper is not in the file.
@@ -587,13 +649,29 @@ impl Shared<'_> {
     }
 }
 
+/// How two brushes are combined, by its short or its long name, and whether it is just the same
+/// here.
+fn dual_mode(name: &str) -> (DualMode, bool) {
+    match name {
+        "Mltp" | "multiply" => (DualMode::Multiply, true),
+        "Drkn" | "darken" => (DualMode::Darken, true),
+        "Ovrl" | "overlay" => (DualMode::Overlay, true),
+        "linearBurn" => (DualMode::Burn, true),
+        "blendSubtraction" | "Sbtr" | "subtract" => (DualMode::Subtract, true),
+        "CBrn" | "colorBurn" | "hardMix" => (DualMode::Burn, false),
+        "CDdg" | "colorDodge" => (DualMode::Overlay, false),
+        "height" | "linearHeight" => (DualMode::Subtract, false),
+        _ => (DualMode::Multiply, false),
+    }
+}
+
 const PRESSURE: i32 = 2;
 const TILT: i32 = 3;
 
 /// Settings by their keys, and what kind of thing they describe.
-struct Object(Vec<(String, Value)>, String);
+pub(crate) struct Object(pub(crate) Vec<(String, Value)>, String);
 
-enum Value {
+pub(crate) enum Value {
     Object(Object),
     List(Vec<Value>),
     Number(f64),
@@ -609,21 +687,21 @@ impl Object {
         found.map(|(_, value)| value)
     }
 
-    fn object(&self, key: &str) -> Option<&Object> {
+    pub(crate) fn object(&self, key: &str) -> Option<&Object> {
         match self.get(key)? {
             Value::Object(object) => Some(object),
             _ => None,
         }
     }
 
-    fn number(&self, key: &str) -> Option<f32> {
+    pub(crate) fn number(&self, key: &str) -> Option<f32> {
         match self.get(key)? {
             Value::Number(number) if number.is_finite() => Some(*number as f32),
             _ => None,
         }
     }
 
-    fn flag(&self, key: &str) -> Option<bool> {
+    pub(crate) fn flag(&self, key: &str) -> Option<bool> {
         match self.get(key)? {
             Value::Flag(flag) => Some(*flag),
             _ => None,
@@ -643,7 +721,7 @@ impl Object {
     }
 }
 
-fn object(bytes: &mut Bytes<'_>, depth: usize) -> Result<Object, Error> {
+pub(crate) fn object(bytes: &mut Bytes<'_>, depth: usize) -> Result<Object, Error> {
     if depth > MAX_DEPTH {
         return Err(Error::Unreadable);
     }
@@ -963,6 +1041,73 @@ mod tests {
         assert!(paper.levels()[0][3] > 190 && paper.levels()[0][30] == 0);
         assert!(soft.tip.is_none() && soft.hardness == 0.0 && soft.size > 100.0);
         assert_eq!((soft.min_size, soft.follow), (1.0, Follow::Nothing));
+    }
+
+    #[test]
+    fn second_brushes_and_wet_edges_come_along() {
+        let dual = |mode, tip: V| {
+            let settings = vec![
+                ("useDualBrush", B(true)),
+                ("Flip", B(true)),
+                ("Brsh", tip),
+                ("BlnM", T(mode)),
+                ("useScatter", B(true)),
+                ("Spcn", N(60.0)),
+                ("Cnt ", N(4.0)),
+                ("scatterDynamics", dynamics(0, 120.0, 0.0)),
+                ("countDynamics", dynamics(0, 25.0, 0.0)),
+            ];
+            let tip = O("computedBrush", vec![("Dmtr", N(40.0)), ("Hrdn", N(100.0))]);
+            O(
+                "brushPreset",
+                vec![
+                    ("Brsh", tip),
+                    ("Wtdg", B(true)),
+                    ("dualBrush", O("dualBrush", settings)),
+                ],
+            )
+        };
+        let sampled = |name| {
+            let settings = vec![
+                ("Dmtr", N(20.0)),
+                ("Spcn", N(10.0)),
+                ("sampledData", T(name)),
+            ];
+            O("sampledBrush", settings)
+        };
+        let mixer = O(
+            "brushPreset",
+            vec![
+                ("Brsh", O("computedBrush", vec![("Dmtr", N(40.0))])),
+                (
+                    "toolOptions",
+                    O(
+                        "MixB",
+                        vec![("wetness", I(80)), ("mix", I(50)), ("dryness", I(50))],
+                    ),
+                ),
+            ],
+        );
+        let presets = vec![
+            dual("Ovrl", sampled(TIP)),
+            dual("hardMix", sampled("not there")),
+            mixer,
+        ];
+        let found = read_brushes(&file(presets)).unwrap();
+        assert_eq!((found.brushes.len(), found.simplified), (3, 2));
+        let second = |index: usize| found.brushes[index].second.as_ref().unwrap();
+        assert!(second(0).tip.is_some() && second(1).tip.is_none());
+        let modes = [second(0).mode, second(1).mode];
+        assert_eq!(modes, [DualMode::Overlay, DualMode::Burn]);
+        close(second(0).size, 0.5);
+        close(second(0).spacing, 0.6);
+        close(second(0).scatter, 0.6);
+        assert_eq!((second(0).count, second(0).count_jitter), (4, 0.25));
+        assert!(second(0).flip_x && found.brushes[0].wet_edges > 0.5);
+        let mixer = &found.brushes[2];
+        close(mixer.mixing, 0.52);
+        close(mixer.drying, 0.3);
+        assert_eq!((mixer.wet_edges, &mixer.second), (0.0, &None));
     }
 
     #[test]
