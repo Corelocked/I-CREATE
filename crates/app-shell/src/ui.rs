@@ -132,6 +132,8 @@ const MARGIN: f32 = 12.0;
 /// What the tray needs with everything in it, and what a slider takes of that.
 const WHOLE_TRAY: f32 = 940.0;
 const TRAY_SLIDER: f32 = 138.0;
+/// For a panel, and most tool bars in the middle.
+const WIDE_ENOUGH: f32 = 1240.0;
 pub(crate) const ACCENT: Color32 = Color32::from_rgb(240, 150, 95);
 pub(crate) const SURFACE: Color32 = Color32::from_rgb(38, 38, 44);
 pub(crate) const RAISED: Color32 = Color32::from_rgb(56, 56, 64);
@@ -499,7 +501,23 @@ impl AppUi {
     /// Offer a key press. Returns false if nothing is being edited that could use it.
     pub fn key(&mut self, press: &KeyPress) -> bool {
         // Shortcuts would change the artwork behind the window.
-        let in_window = self.new_canvas.is_open() || self.resize.is_open() || self.film.is_open();
+        let in_window = self.has_window();
+        if press.key == Some(EditKey::Escape) {
+            // The topmost thing first, like the back button.
+            if self.ctx.any_popup_open() {
+                egui::Popup::close_all(&self.ctx);
+                self.dirty = true;
+                return true;
+            }
+            if self.leaving.take().is_some() {
+                self.dirty = true;
+                return true;
+            }
+        }
+        if press.key == Some(EditKey::Tab) && self.writes && !in_window {
+            // The second one would hide the editor, and what is typed next would be shortcuts.
+            return true;
+        }
         // Whoever is writing means the text, which cannot be copied yet.
         let copies = matches!(press.action, Some(Action::Copy(_) | Action::Paste));
         if copies && self.ctx.text_edit_focused() {
@@ -751,6 +769,11 @@ impl AppUi {
         self.leaving.is_some()
     }
 
+    #[cfg(test)]
+    pub fn has_popup(&self) -> bool {
+        self.ctx.any_popup_open()
+    }
+
     /// Where the text field is that is being typed in, in pixels: left, top, right, bottom.
     pub fn text_field(&self) -> Option<[f32; 4]> {
         let scale = self.ctx.pixels_per_point();
@@ -964,8 +987,13 @@ impl AppUi {
             self.tray(ctx, app, info);
             self.text_window(ctx, app);
             let width = ctx.content_rect().width();
-            // Both are needed at once, so the bar goes beside that panel.
-            let taken = if self.open == Some(Panel::Gradient) && width >= 700.0 {
+            // Both are needed at once, so the bar goes beside panels that it would meet.
+            let meets = match self.open {
+                Some(Panel::Gradient) => true,
+                Some(Panel::File | Panel::Brushes | Panel::Tools) => width < WIDE_ENOUGH,
+                _ => false,
+            };
+            let taken = if meets && width >= 700.0 {
                 PANEL_WIDTH + 2.0 * MARGIN + 16.0
             } else {
                 0.0

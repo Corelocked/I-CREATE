@@ -152,3 +152,84 @@ fn all_sliders_for_strokes_can_be_reached() {
         assert!(slider.bottom() <= size.1 as f32, "{size:?}: {slider:?}");
     }
 }
+
+#[test]
+fn escape_closes_an_open_menu_first() {
+    let folder = folder("escape-menu");
+    let mut e = desktop(&folder);
+    e.app.set_mode(ToolMode::Crop);
+    e.click("layers");
+    e.click("blend");
+    let escape = special(EditKey::Escape, Some(Action::Abandon));
+    assert!(e.ui.has_popup());
+    e.key(escape);
+    assert!(!e.ui.has_popup());
+    assert!(e.app.crop().is_some(), "nobody gave that up");
+    e.key(escape);
+    assert!(e.app.crop().is_none());
+}
+
+#[test]
+fn shortcuts_wait_for_the_question_about_saving() {
+    let folder = folder("asking");
+    let mut e = desktop(&folder);
+    e.app.selection(SelectionOp::All);
+    e.settle();
+    e.ui.ask_before(crate::Leave::Quit);
+    e.settle();
+    let erases = Action::Selection(SelectionOp::Erase);
+    e.key(special(EditKey::Delete, Some(erases)));
+    e.key(shortcut(Action::Selection(SelectionOp::Nothing)));
+    assert!(e.app.has_selection, "the artwork behind it stays as it is");
+    e.key(special(EditKey::Escape, Some(Action::Abandon)));
+    assert!(!e.ui.is_asking());
+}
+
+#[test]
+fn tab_does_not_hide_the_editor() {
+    let folder = folder("tab");
+    let mut e = writing(&folder);
+    for _ in 0..3 {
+        e.key(special(EditKey::Tab, Some(Action::ToggleUi)));
+        e.settle();
+        assert!(e.app.show_ui && e.ui.find("text done").is_some());
+    }
+    e.type_text("es");
+    assert_eq!(words(&e), "Foxes");
+}
+
+#[test]
+fn the_bar_of_a_tool_is_beside_the_panels_of_a_small_window() {
+    let folder = folder("beside");
+    let mut e = screen(&folder, Interface::Desktop, (900, 600), Hand::Right);
+    e.app.layer(LayerOp::AddMask);
+    e.app.selection(SelectionOp::All);
+    e.settle();
+    for panel in ["menu", "tools", "brush"] {
+        e.click(panel);
+        let bar = e.ui.rects["tool bar"];
+        assert!(bar.left() > 12.0 + 272.0 + 18.0, "{panel}: {bar}");
+        assert!(bar.right() <= 900.0, "{panel}: {bar}");
+        e.click(panel);
+        assert!((e.ui.rects["tool bar"].center().x - 450.0).abs() < 1.0);
+    }
+}
+
+#[test]
+fn the_name_of_the_brush_that_smudges_has_the_room_it_needs() {
+    let folder = folder("smudge-name");
+    let mut e = desktop(&folder);
+    e.app.set_mode(ToolMode::Smudge);
+    e.ui.invalidate();
+    e.settle();
+    let width = |e: &Engine| e.ui.rects["smear brush"].width();
+    let before = width(&e);
+    e.app.active_brush_mut().name = "Soft pastel on very rough paper".into();
+    e.ui.invalidate();
+    e.settle();
+    assert!(width(&e) > before + 40.0, "{} {before}", width(&e));
+    e.app.active_brush_mut().name = "Smudge".into();
+    e.ui.invalidate();
+    e.settle();
+    assert!((e.ui.rects["tool bar"].width() - before - 18.0).abs() < 2.0);
+}

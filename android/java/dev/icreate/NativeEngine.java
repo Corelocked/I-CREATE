@@ -12,7 +12,7 @@ final class NativeEngine {
     static final int OPEN = 0, IMPORT = 1, IMPORT_CODES = 2, CHOOSE_TIP = 3;
     static final int HAND_OVER = 4, SHOW_FILE = 5, QUIT = 6, ADD_PICTURE = 7;
     static final int COPY = 8, PASTE = 9, SHARE = 10, REFERENCE = 11;
-    static final int FONTS = 13, KEYBOARD_LINES = 14;
+    static final int FONTS = 13, KEYBOARD_LINES = 14, RENEW_SURFACE = 15;
     // What it is told. Those above up to CHOOSE_TIP, and ADD_PICTURE, COPY, PASTE, REFERENCE
     // and FONTS, as well.
     static final int BACK = 4, CANCELLED = 5, SHARED = 12;

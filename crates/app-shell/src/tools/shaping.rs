@@ -260,6 +260,7 @@ fn outlined(points: &[Vec2], width: f32, pixels_per_point: f32) -> Vec<Mark> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::EVERYWHERE;
     use super::*;
 
     const VIEW: ViewTransform = ViewTransform {
@@ -280,7 +281,7 @@ mod tests {
     }
 
     fn drag(p: &Placement, from: Vec2, to: Vec2) -> Placement {
-        p.dragged(p.grip(&VIEW, from, 1.0), from, to)
+        p.dragged(p.grip(&VIEW, from, &EVERYWHERE), from, to)
     }
 
     #[test]
@@ -357,7 +358,7 @@ mod tests {
         let mut p = placement(Handles::Warp);
         for i in 0..Distortion::POINTS {
             let at = p.lies().at(Distortion::place(i));
-            assert_eq!(p.grip(&VIEW, at + 4.0, 1.0), Grip::Point(i));
+            assert_eq!(p.grip(&VIEW, at + 4.0, &EVERYWHERE), Grip::Point(i));
             let new = drag(&p, at + 4.0, at + vec2(24.0, -11.0));
             close(new.lies().at(Distortion::place(i)), at + vec2(20.0, -15.0));
             let other = (i + 7) % Distortion::POINTS;
@@ -468,14 +469,23 @@ mod tests {
             p = p.dragged(Grip::Corner(3), Vec2::ZERO, vec2(-30.0, 80.0));
             for (grip, at) in p.shape_handles() {
                 let press = turned.to_screen(at) + vec2(5.0, 5.0);
-                assert_eq!(p.grip(&turned, press, 1.0), grip);
+                assert_eq!(p.grip(&turned, press, &EVERYWHERE), grip);
             }
             let mut small = Placement::new([vec2(100.0, 100.0), vec2(120.0, 120.0)]);
             small.set_handles(handles);
             // Between the points, or on the middle of it.
-            assert_eq!(small.grip(&VIEW, vec2(110.0, 110.0), 1.0), Grip::Move);
-            assert_ne!(small.grip(&VIEW, vec2(126.0, 126.0), 1.0), Grip::Move);
-            assert_eq!(small.grip(&VIEW, vec2(200.0, 200.0), 1.0), Grip::Move);
+            assert_eq!(
+                small.grip(&VIEW, vec2(110.0, 110.0), &EVERYWHERE),
+                Grip::Move
+            );
+            assert_ne!(
+                small.grip(&VIEW, vec2(126.0, 126.0), &EVERYWHERE),
+                Grip::Move
+            );
+            assert_eq!(
+                small.grip(&VIEW, vec2(200.0, 200.0), &EVERYWHERE),
+                Grip::Move
+            );
             let marks = p.shape_marks(2.0);
             assert!(marks.len() < 1000 && marks.iter().all(|m| m.from.is_finite()));
         }
@@ -517,7 +527,7 @@ mod tests {
         }
         for i in 0..Distortion::POINTS {
             let at = p.lies().at(Distortion::place(i));
-            assert_ne!(p.grip(&VIEW, at + 3.0, 1.0), Grip::Move, "{i}");
+            assert_ne!(p.grip(&VIEW, at + 3.0, &EVERYWHERE), Grip::Move, "{i}");
         }
     }
 }

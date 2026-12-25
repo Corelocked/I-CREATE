@@ -1,13 +1,15 @@
 mod photoshop;
 mod sharing;
+mod stuck;
 mod writing;
 
 use self::sharing::Sharing;
+use self::stuck::{Remedy, Stuck};
 use self::writing::Writing;
 use crate::adding::{Adding, Found, Loaded, Source};
 use crate::files::{self, Document, Done, Saver, Stamp, Target};
 use crate::film::{Film, Recorder};
-use crate::fonts::FontNews;
+use crate::fonts::{FontNews, PATIENCE};
 use crate::gallery::{Gallery, GalleryOp, PictureKey, file_name};
 use crate::gallery_view::GalleryInfo;
 use crate::import::{self, Imported, import};
@@ -55,8 +57,12 @@ const BENCH_WARM_UP: Duration = Duration::from_millis(500);
 const BACK_PEN_GUARD: Duration = Duration::from_millis(500);
 /// Second Back within this window leaves the canvas for the gallery on tablets.
 const BACK_CONFIRM: Duration = Duration::from_secs(2);
+/// Android ends apps that take several seconds to go to the background.
+const PAUSE_PATIENCE: Duration = Duration::from_secs(2);
 const READING: &str = "Reading the picture...";
 const OUT_OF_MEMORY: &str = "Out of graphics memory. Merge or delete layers to go on";
+const STROKE_CUT: &str =
+    "One stroke that mixes colours cannot cover any more. Paint the rest with a new one";
 const TOO_MANY_LAYERS: &str = "There is no room for more layers";
 const NO_ROOM_FOR_MASK: &str =
     "Not enough graphics memory for this mask. Merge or delete layers first";
@@ -357,6 +363,7 @@ struct Engine {
     ui: AppUi,
     renderer: Option<Renderer>,
     active: Option<Active>,
+    stuck: Stuck,
     stats: FrameStats,
     /// When the numbers in the overlay were last updated.
     stats_drawn: Option<Instant>,
@@ -444,6 +451,7 @@ impl Engine {
             },
             renderer: None,
             active: None,
+            stuck: Stuck::default(),
             stats: FrameStats::rolling(60.0),
             stats_drawn: None,
             stats_stale: false,
@@ -613,11 +621,14 @@ impl Engine {
                 self.dirty = true;
             }
             Message::Pause => {
+                self.stuck.is_over();
                 self.pad.release();
                 self.app.release_pointers();
                 self.app.place();
                 self.update_canvas(Duration::ZERO);
                 self.keep_shelf();
+                // Those that come later are saved later, if the program is still there.
+                self.finish_redrawing(PAUSE_PATIENCE);
                 self.save_everything();
             }
             Message::File(command) => self.file_command(command),
@@ -723,6 +734,8 @@ impl Engine {
         info: SurfaceInfo,
     ) -> Result<(), String> {
         self.destroy_surface();
+        // A window that is still being typed in, like the one for a name, is told again.
+        self.tell_typing(None, false);
         if self.renderer.is_none() {
             let gpu = GpuContext::new(self.instance.clone(), Some(&surface))?;
             let mut renderer = Renderer::new(gpu, self.config.canvas, self.config.budget);
@@ -806,15 +819,18 @@ impl Engine {
         let frame = match active.surface.acquire(&renderer.gpu) {
             Acquired::Frame(frame) => frame,
             Acquired::Skip => {
-                // Typically an occluded window. Don't spin; stay dirty and retry shortly.
+                // Typically an occluded window.
                 self.pause_stats();
-                if let Ok(message) = self.receiver.recv_timeout(Duration::from_millis(16)) {
-                    self.handle(message)?;
-                }
-                return Ok(());
+                return self.hold_off(Duration::from_millis(16));
+            }
+            Acquired::Late => {
+                self.unstick();
+                self.pause_stats();
+                return self.hold_off(self.stuck.pause());
             }
             Acquired::Lost => return Err("the window surface was lost".into()),
         };
+        self.stuck.is_over();
         let started = Instant::now();
 
         // Acquiring blocks for most of a refresh, so read input after it to draw the newest
@@ -883,6 +899,39 @@ impl Engine {
         }
     }
 
+    /// Nothing can be shown right now. Don't spin; stay dirty and retry shortly.
+    fn hold_off(&mut self, pause: Duration) -> Result<(), String> {
+        let mut next = self.receiver.recv_timeout(pause).ok();
+        // All of it, as another attempt can take a second, and the platform may be waiting
+        // for an answer behind any number of pen samples.
+        while let Some(message) = next {
+            self.handle(message)?;
+            next = self.receiver.try_recv().ok().filter(|_| self.running);
+        }
+        Ok(())
+    }
+
+    /// The screen did not take another picture. That should pass, but if it does not, the
+    /// app would look frozen for ever.
+    fn unstick(&mut self) {
+        let (Some(active), Some(renderer)) = (&self.active, &self.renderer) else {
+            return;
+        };
+        let gpu = &renderer.gpu;
+        let remedy = self.stuck.missed(Instant::now(), gpu.is_busy());
+        if remedy != Remedy::Wait {
+            log::warn!("the screen takes no pictures, trying to {remedy:?} the surface");
+        }
+        let renew = match remedy {
+            Remedy::Wait => false,
+            Remedy::Configure => !active.surface.reconfigure(gpu),
+            Remedy::Renew => true,
+        };
+        if renew {
+            (self.config.on_request)(ShellRequest::RenewSurface);
+        }
+    }
+
     fn update_pad(&mut self) {
         if let Some(renderer) = &mut self.renderer {
             let shown = self.app.in_maker.then(|| self.ui.pad()).flatten();
@@ -895,9 +944,6 @@ impl Engine {
     /// Bring the canvas up to date with the app, predicting the stroke `ahead`.
     fn update_canvas(&mut self, ahead: Duration) {
         let ops = self.app.take_ops();
-        if !ops.is_empty() {
-            self.finish_redrawing();
-        }
         if self.app.mode() == ToolMode::Text {
             self.start_fonts();
         }
@@ -921,6 +967,9 @@ impl Engine {
         // There is no step for a text that could not be drawn.
         let mut unwritten = false;
         for op in ops {
+            if !writing::leaves_texts_alone(&op) {
+                self.writing.finish_redrawing(gpu, canvas, PATIENCE);
+            }
             match op {
                 CanvasOp::Undo if std::mem::take(&mut unwritten) => {}
                 CanvasOp::Begin(paint) => canvas.begin_stroke(gpu, paint),
@@ -1019,6 +1068,7 @@ impl Engine {
                 canvas.set_gradient(gradient);
             }
         }
+        self.dirty |= self.writing.show_redrawn(gpu, canvas);
         // Undo can do that as well.
         if let Some(change) = canvas.take_reshaped() {
             self.app.reshaped(canvas.size(), change);
@@ -1063,6 +1113,9 @@ impl Engine {
         // Every frame may run out again, and a warning asks for another frame.
         if canvas.take_ran_out() && self.ui.notice_text() != Some(OUT_OF_MEMORY) {
             warning = Some(OUT_OF_MEMORY);
+        }
+        if canvas.take_stroke_cut() && self.ui.notice_text() != Some(STROKE_CUT) {
+            warning.get_or_insert(STROKE_CUT);
         }
         if canvas.take_text_lost() {
             warning.get_or_insert(writing::TEXT_LOST);
@@ -1160,16 +1213,6 @@ impl Engine {
             self.arrived = Some(Instant::now());
         }
         renderer.update_ui(active.surface.size(), frame);
-        let typing = self.ui.text_field();
-        if self.typing != typing {
-            self.typing = typing;
-            let lines = self.ui.writes_lines();
-            if typing.is_some() && self.writes_lines != lines {
-                self.writes_lines = lines;
-                (self.config.on_request)(ShellRequest::KeyboardLines(lines));
-            }
-            (self.config.on_request)(ShellRequest::Keyboard(typing));
-        }
         for (id, brush) in self.ui.take_wanted_strokes() {
             let gpu = &renderer.gpu;
             let previews = (self.previews).get_or_insert_with(|| BrushPreviews::new(gpu));
@@ -1177,6 +1220,7 @@ impl Engine {
                 self.ui.show_stroke(id, brush, &picture);
             }
         }
+        self.tell_typing(self.ui.text_field(), self.ui.writes_lines());
         self.serve_fonts();
         if let Some(gallery) = &mut self.gallery {
             for key in self.ui.gallery.take_wanted() {
@@ -1201,6 +1245,21 @@ impl Engine {
             self.stats_stale = false;
         }
         self.keep_reference();
+    }
+
+    /// Tell the platform where something can be typed, and whether that can have several lines.
+    fn tell_typing(&mut self, typing: Option<[f32; 4]>, lines: bool) {
+        if self.typing == typing {
+            return;
+        }
+        // Android may have made a new window since the last field, which knows nothing of it.
+        let is_new = self.typing.is_none();
+        self.typing = typing;
+        if typing.is_some() && (is_new || self.writes_lines != lines) {
+            self.writes_lines = lines;
+            (self.config.on_request)(ShellRequest::KeyboardLines(lines));
+        }
+        (self.config.on_request)(ShellRequest::Keyboard(typing));
     }
 
     fn draw(&mut self, frame: &wgpu::SurfaceTexture) {
@@ -1262,7 +1321,7 @@ impl Engine {
         self.app.place();
         self.app.leave_crop();
         self.update_canvas(Duration::ZERO);
-        self.finish_redrawing();
+        self.finish_redrawing(PATIENCE);
         self.after_save = None;
         let name = self.document.name();
         match request {
@@ -1432,7 +1491,10 @@ impl Engine {
             self.app.release_pointers();
         }
         self.update_canvas(Duration::ZERO);
-        self.finish_redrawing();
+        // Neither of these needs them.
+        if !matches!(command, FileCommand::Back | FileCommand::Cancelled) {
+            self.finish_redrawing(PATIENCE);
+        }
         match command {
             FileCommand::Open(path) if is_photoshop(&path) => self.open_photoshop(path),
             FileCommand::Open(path) => self.file_request(FileRequest::Leave(Leave::Open(path))),
@@ -1952,7 +2014,7 @@ impl Engine {
         // What was being moved stays where it is.
         self.app.place();
         self.update_canvas(Duration::ZERO);
-        self.finish_redrawing();
+        self.finish_redrawing(PATIENCE);
         let adding = self.adding.take();
         let (Some(renderer), Some(adding)) = (&mut self.renderer, adding) else {
             return;
@@ -2484,12 +2546,12 @@ impl Engine {
         self.keep_shelf();
         // Waits for it to finish.
         self.shelf_keeper = None;
+        self.finish_redrawing(PATIENCE);
         self.save_everything();
     }
 
     /// Returns once it is on disk.
     fn save_everything(&mut self) {
-        self.finish_redrawing();
         self.finish_jobs();
         if self.is_kept() && self.is_unsaved() {
             self.save_kept();
@@ -3292,6 +3354,26 @@ mod tests {
             let renderer = self.renderer.as_mut().unwrap();
             renderer.canvas.flat_pixels(&renderer.gpu).unwrap()
         }
+    }
+
+    #[test]
+    fn while_nothing_can_be_shown_everything_is_still_answered() {
+        let folder = folder("held-off");
+        let mut e = engine(&folder, false);
+        // Every attempt to show something can take a second, so one is all there is time for.
+        for i in 0..200 {
+            let pos = Vec2::new(i as f32, 50.0);
+            let event = InputEvent::Wheel {
+                pos,
+                steps: 0.0,
+                rotate: false,
+            };
+            e.sender.send(Message::Input(event)).unwrap();
+        }
+        let (reply, answer) = sync_channel(1);
+        e.sender.send(Message::SurfaceDestroyed(reply)).unwrap();
+        e.hold_off(Duration::from_millis(1)).unwrap();
+        assert_eq!(answer.try_recv(), Ok(0), "Android is waiting for this");
     }
 
     #[test]
@@ -4215,6 +4297,10 @@ mod tests {
             e.ui.run(&mut e.app, &info, 1.0).textures.clear();
             e.update_canvas(Duration::ZERO);
             e.update_layer_pictures();
+            if count > 10 {
+                // Something may be sliding open, which goes by the clock.
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         panic!("the layers panel never comes to rest");
     }
@@ -4575,6 +4661,43 @@ mod tests {
         e.ask(FileRequest::ShowGallery);
         assert!(e.app.crop().is_none() && e.app.in_gallery);
         assert_eq!(e.size(), CanvasSize::new(300, 200));
+    }
+
+    /// Merging layers, as without memory, would not help.
+    #[test]
+    fn strokes_that_mix_too_much_say_what_to_do() {
+        let folder = folder("stroke-cut");
+        let mut e = engine(&folder, true);
+        e.config.budget.gpu_tiles = 700;
+        e.new_canvas();
+        e.app.resize(CanvasSize::new(17 * 256, 17 * 256));
+        e.update_canvas(Duration::ZERO);
+        let brush = brush_engine::Brush {
+            size: 9000.0,
+            mixing: 0.5,
+            ..brush_engine::Brush::default()
+        };
+        let mut dabs = Vec::new();
+        let mut stroke = brush_engine::Stroke::new(brush.clone(), 1);
+        let point = brush_engine::StrokePoint {
+            pos: Vec2::splat(2176.0),
+            pressure: 1.0,
+            tilt: 0.0,
+            azimuth: 0.0,
+            time: 0.0,
+            speed: 0.0,
+        };
+        stroke.push(point, &mut dabs);
+        stroke.finish(&mut dabs);
+        assert_eq!(e.size(), CanvasSize::new(4352, 4352));
+        let r = e.renderer.as_mut().unwrap();
+        r.canvas
+            .begin_stroke(&r.gpu, brush.paint([1.0, 0.0, 0.0], false));
+        r.canvas.add_dabs(&dabs);
+        r.canvas.end_stroke(&r.gpu);
+        e.update_canvas(Duration::ZERO);
+        let notice = e.ui.notice_text().unwrap_or_default();
+        assert!(notice.contains("mixes colours"), "{notice:?}");
     }
 
     #[test]

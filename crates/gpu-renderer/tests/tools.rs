@@ -177,6 +177,32 @@ fn selected_paint_can_be_deleted_copied_and_cut() {
     assert_eq!(r.canvas.copy_selected(&r.gpu, true), Ok(false));
 }
 
+/// The copy lies between a layer and what is clipped to it.
+#[test]
+fn a_copy_of_a_part_changes_nothing_around_it() {
+    let mut r = renderer(128);
+    paint_all(&mut r);
+    let base = r.canvas.layers().active().id;
+    r.canvas.add_layer(&r.gpu);
+    let shade = r.canvas.layers().active().id;
+    r.canvas
+        .edit_layers(&r.gpu, |s| s.get_mut(shade).unwrap().clip = true);
+    let everywhere = boxed(0.0, 0.0, 600.0, 300.0);
+    let paint = Brush::default().paint([0.0, 0.6, 0.1], false);
+    r.canvas.fill(&r.gpu, &paint, everywhere).unwrap();
+    let before = flat(&mut r);
+    r.canvas.edit_layers(&r.gpu, |s| s.select(base));
+    r.canvas
+        .select(&r.gpu, Some(boxed(30.0, 40.0, 130.0, 90.0)));
+    assert_eq!(r.canvas.copy_selected(&r.gpu, false), Ok(true));
+    let copied = flat(&mut r);
+    for (x, y) in [(20, 60), (135, 60), (80, 30), (80, 95), (550, 250)] {
+        assert_eq!(at(&copied, x, y), at(&before, x, y), "{x} {y}");
+    }
+    assert!(r.canvas.undo(&r.gpu));
+    assert!(flat(&mut r) == before);
+}
+
 #[test]
 fn moving_takes_the_pixels_along_exactly() {
     let mut r = renderer(128);

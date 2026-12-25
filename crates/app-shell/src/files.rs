@@ -137,6 +137,8 @@ pub enum ShellRequest {
     Keyboard(Option<[f32; 4]>),
     /// Whether what is typed there from now on can have several lines. Comes before the field.
     KeyboardLines(bool),
+    /// The surface shows nothing any more: take it away and hand over a new one.
+    RenewSurface,
     /// The user does not mind losing anything, or there is nothing to lose.
     Quit,
 }

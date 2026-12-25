@@ -1,7 +1,7 @@
 use crate::layer_tiles::LayerTiles;
 use crate::tile_pool::{PoolFull, TILE_BYTES, TilePool, TileSlot};
 use crate::{GpuContext, MemoryUse};
-use core_engine::{CanvasSize, LayerStack, Selection, TileId};
+use core_engine::{CanvasSize, LayerId, LayerStack, Selection, TileId};
 use glam::Affine2;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -168,9 +168,17 @@ impl History {
         self.undo.back().map(|step| step.id)
     }
 
-    /// Let the last step do something else as well, given what that replaced.
-    pub fn amend(&mut self, tiles: Vec<(TileId, Option<TileSlot>)>, pool: &mut TilePool) {
-        let Some(step) = self.undo.back_mut() else {
+    /// Whether this step can still be undone, and none since then replaced paint of the layer.
+    pub fn is_latest_for(&self, id: u64, layer: LayerId) -> bool {
+        let touches = |step: &Step| step.tiles.iter().any(|(tile, _)| tile.layer == layer);
+        let mut since = self.undo.iter().rev().take_while(|step| step.id != id);
+        !since.any(touches) && self.undo.iter().any(|step| step.id == id)
+    }
+
+    /// Let a step do something else as well, given what that replaced. It has to be the
+    /// [latest](Self::is_latest_for) for these tiles.
+    pub fn amend(&mut self, id: u64, tiles: Vec<(TileId, Option<TileSlot>)>, pool: &mut TilePool) {
+        let Some(step) = self.undo.iter_mut().rev().find(|step| step.id == id) else {
             debug_assert!(false, "there is no step");
             return;
         };

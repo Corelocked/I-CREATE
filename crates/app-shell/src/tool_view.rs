@@ -366,12 +366,15 @@ pub(crate) fn tool_bar(
     let mut choose = false;
     let mode = app.mode();
     // Different contents have different sizes, which egui remembers by id.
-    // It would also stay as wide as it was before a panel took some of the room.
+    // It would also stay as wide as it was before a panel took some of the room, or with the name
+    // of another brush.
+    let brush = mode.smears().map(|_| app.active_brush().name.clone());
     let kind = (
         mode,
         app.has_selection,
         app.crop().is_some(),
-        shows_mask_bar(app),
+        shows_mask_bar(app).then_some(app.mask_is_off),
+        brush,
         (app.is_moving_guide(), app.guides.kind, app.guides.vanishing),
         width.to_bits(),
     );

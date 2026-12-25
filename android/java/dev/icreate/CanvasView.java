@@ -68,6 +68,16 @@ final class CanvasView extends SurfaceView implements SurfaceHolder.Callback {
         NativeEngine.nativeSurfaceDestroyed(engine, id);
     }
 
+    /** Lets Android replace the surface, as nothing can be drawn to this one any more. */
+    void renewSurface() {
+        // Hiding the view takes it away.
+        setVisibility(INVISIBLE);
+        post(() -> {
+            setVisibility(VISIBLE);
+            requestFocus();
+        });
+    }
+
     private float density() {
         return getResources().getDisplayMetrics().density;
     }

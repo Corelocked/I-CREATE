@@ -261,8 +261,20 @@ impl GpuCanvas {
         layers.filter_map(text).collect()
     }
 
-    /// The pixels for one of those, as part of the step that made it necessary. Returns false,
-    /// with nothing changed, if something else was done in the meantime.
+    /// Whether something is going on that ends with a step or with nothing.
+    pub fn is_busy(&self) -> bool {
+        self.stroke.is_active()
+            || self.smear.is_active()
+            || self.warp.is_active()
+            || self.is_moving()
+            || self.is_adjusting()
+            || self.is_filling()
+            || self.is_texting()
+    }
+
+    /// The pixels for one of those, as part of the step that made it necessary, even if others
+    /// followed. Returns false, with nothing changed, if something is going on or was done to
+    /// the text in the meantime.
     pub fn redraw_text(
         &mut self,
         gpu: &GpuContext,
@@ -270,24 +282,22 @@ impl GpuCanvas {
         text: &Arc<TextBlock>,
         tiles: &Pixels,
     ) -> bool {
-        let is_busy = self.stroke.is_active()
-            || self.smear.is_active()
-            || self.warp.is_active()
-            || self.is_moving()
-            || self.is_adjusting()
-            || self.is_filling()
-            || self.is_texting();
+        let Some(step) = self.blurred.step else {
+            return false;
+        };
         let same = |layer: &core_engine::Layer| layer.text.as_ref() == Some(text);
-        let is_last = self.blurred.step.is_some() && self.blurred.step == self.history.last();
-        if is_busy || !is_last || !self.layers.get(id).is_some_and(same) {
+        if self.is_busy()
+            || !self.history.is_latest_for(step, id)
+            || !self.layers.get(id).is_some_and(same)
+        {
             return false;
         }
         self.end_warp();
         let Some(slots) = self.text_slots(gpu, tiles.len()) else {
             return false;
         };
-        // It could have been undone to make room.
-        if self.blurred.step != self.history.last() {
+        // It could have been forgotten to make room.
+        if !self.history.is_latest_for(step, id) {
             slots.into_iter().for_each(|slot| self.pool.release(slot));
             return false;
         }
@@ -298,7 +308,7 @@ impl GpuCanvas {
         });
         let new = new.collect();
         self.put_tiles(id, new, &mut replaced);
-        self.history.amend(replaced, &mut self.pool);
+        self.history.amend(step, replaced, &mut self.pool);
         self.revision += 1;
         true
     }

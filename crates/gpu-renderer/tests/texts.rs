@@ -359,6 +359,33 @@ fn it_follows_the_canvas() {
 }
 
 #[test]
+fn letters_get_sharp_while_painting_goes_on() {
+    let mut r = renderer(300);
+    let id = write(&mut r, None, &text(vec2(50.0, 20.0)));
+    r.canvas.resize(&r.gpu, CanvasSize::new(900, 450)).unwrap();
+    let texts = r.canvas.take_blurred_texts();
+    let (_, block) = &texts[0];
+    let tiles = letters(block, r.canvas.size());
+    let paint = r.canvas.add_layer(&r.gpu).unwrap();
+    let everything = Selection::all(r.canvas.size());
+    r.canvas.fill(&r.gpu, &RED, everything).unwrap();
+    let painted = box_of(&mut r, paint);
+    assert!(r.canvas.redraw_text(&r.gpu, id, block, &tiles));
+    expect_together(&mut r, id);
+    let sharp = box_of(&mut r, id);
+    // It is part of the resizing, whatever is undone after that.
+    for undone in 0..2 {
+        assert!(r.canvas.undo(&r.gpu));
+        assert_eq!(box_of(&mut r, id), sharp, "{undone}");
+    }
+    assert!(r.canvas.undo(&r.gpu));
+    expect_together(&mut r, id);
+    while r.canvas.redo(&r.gpu) {}
+    assert_eq!(box_of(&mut r, id), sharp);
+    assert_eq!(box_of(&mut r, paint), painted);
+}
+
+#[test]
 fn nothing_is_drawn_anew_after_something_else() {
     let mut r = renderer(300);
     let id = write(&mut r, None, &text(vec2(50.0, 20.0)));
@@ -366,7 +393,7 @@ fn nothing_is_drawn_anew_after_something_else() {
     let texts = r.canvas.take_blurred_texts();
     let (_, block) = &texts[0];
     let tiles = letters(block, r.canvas.size());
-    r.canvas.add_layer(&r.gpu).unwrap();
+    r.canvas.clear_layer(&r.gpu, id);
     assert!(!r.canvas.redraw_text(&r.gpu, id, block, &tiles));
     r.canvas.undo(&r.gpu);
     r.canvas.begin_stroke(&r.gpu, RED);

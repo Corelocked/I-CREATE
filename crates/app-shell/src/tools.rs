@@ -147,6 +147,23 @@ pub(crate) enum Grip {
     Point(usize),
 }
 
+/// Where handles can be seen and grabbed, in pixels of the screen.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Reachable {
+    /// On the screen at all.
+    pub screen: [Vec2; 2],
+    /// Where no tools are, either.
+    pub free: [Vec2; 2],
+    pub pixels_per_point: f32,
+}
+
+/// Which side of the frame the handle for turning is at, and whether it is inside of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TurnSpot {
+    side: Vec2,
+    inside: bool,
+}
+
 const HANDLES: [Vec2; 8] = [
     vec2(-1.0, -1.0),
     vec2(1.0, -1.0),
@@ -257,20 +274,58 @@ impl Placement {
         self.offset += middle - self.point(Vec2::ZERO);
     }
 
-    fn turn_handle(&self, view: &ViewTransform, pixels_per_point: f32) -> Vec2 {
-        let top = view.to_screen(self.point(vec2(0.0, -1.0)));
-        let way = (top - view.to_screen(self.point(Vec2::ZERO))).normalize_or(vec2(0.0, -1.0));
-        view.to_canvas(top + way * TURN_DISTANCE * pixels_per_point)
+    /// On the canvas.
+    fn turn_handle(&self, view: &ViewTransform, spot: TurnSpot, pixels_per_point: f32) -> Vec2 {
+        let side = view.to_screen(self.point(spot.side));
+        let way = (side - view.to_screen(self.point(Vec2::ZERO))).normalize_or(spot.side);
+        let way = if spot.inside { -way } else { way };
+        view.to_canvas(side + way * TURN_DISTANCE * pixels_per_point)
+    }
+
+    /// Above the frame, or if that is off the screen, where it can be reached.
+    pub(crate) fn turn_spot(&self, view: &ViewTransform, reachable: &Reachable) -> TurnSpot {
+        let scale = reachable.pixels_per_point;
+        let spot = |side, inside| TurnSpot { side, inside };
+        let sides = [
+            vec2(0.0, -1.0),
+            vec2(1.0, 0.0),
+            vec2(-1.0, 0.0),
+            vec2(0.0, 1.0),
+        ];
+        let at = |spot| view.to_screen(self.turn_handle(view, spot, scale));
+        let within = |p: Vec2, [lo, hi]: [Vec2; 2]| {
+            // A finger needs all of the room around it.
+            let edge = Vec2::splat(REACH * scale);
+            p.cmpge(lo + edge).all() && p.cmple(hi - edge).all()
+        };
+        // Those for scaling must not be under it, nor the middle, which it turns around.
+        let clear = |p: Vec2| {
+            HANDLES.into_iter().chain([Vec2::ZERO]).all(|other| {
+                view.to_screen(self.point(other)).distance(p) > (TURN_DISTANCE - 1.0) * scale
+            })
+        };
+        let above = spot(sides[0], false);
+        if within(at(above), reachable.screen) {
+            return above;
+        }
+        let all = [false, true].map(|inside| sides.map(|side| spot(side, inside)));
+        [reachable.free, reachable.screen]
+            .into_iter()
+            .flat_map(|area| all.as_flattened().iter().map(move |spot| (*spot, area)))
+            .find(|(spot, area)| within(at(*spot), *area) && clear(at(*spot)))
+            .map_or(above, |(spot, _)| spot)
     }
 
     /// `pos` is on the screen.
-    pub(crate) fn grip(&self, view: &ViewTransform, pos: Vec2, pixels_per_point: f32) -> Grip {
+    pub(crate) fn grip(&self, view: &ViewTransform, pos: Vec2, reachable: &Reachable) -> Grip {
+        let pixels_per_point = reachable.pixels_per_point;
         if self.handles != Handles::Move {
             return self.shape_grip(view, pos, pixels_per_point);
         }
         let reach = REACH * pixels_per_point;
         let near = |p: Vec2| view.to_screen(p).distance(pos);
-        if near(self.turn_handle(view, pixels_per_point)) < reach {
+        let spot = self.turn_spot(view, reachable);
+        if near(self.turn_handle(view, spot, pixels_per_point)) < reach {
             return Grip::Turn;
         }
         let back = Vec2::from_angle(-self.angle).rotate(view.to_canvas(pos) - self.center());
@@ -347,7 +402,14 @@ impl Placement {
         })
     }
 
-    pub(crate) fn marks(&self, view: &ViewTransform, pixels_per_point: f32) -> Vec<Mark> {
+    /// `turning` is where the handle for that is held, if it is.
+    pub(crate) fn marks(
+        &self,
+        view: &ViewTransform,
+        reachable: &Reachable,
+        turning: Option<TurnSpot>,
+    ) -> Vec<Mark> {
+        let pixels_per_point = reachable.pixels_per_point;
         if self.handles != Handles::Move {
             return self.shape_marks(pixels_per_point);
         }
@@ -359,8 +421,9 @@ impl Placement {
         for i in 0..4 {
             line(self.point(HANDLES[i]), self.point(HANDLES[(i + 1) % 4]));
         }
-        let turn = self.turn_handle(view, pixels_per_point);
-        line(self.point(vec2(0.0, -1.0)), turn);
+        let spot = turning.unwrap_or_else(|| self.turn_spot(view, reachable));
+        let turn = self.turn_handle(view, spot, pixels_per_point);
+        line(self.point(spot.side), turn);
         for at in HANDLES.map(|at| self.point(at)).into_iter().chain([turn]) {
             for (width, color) in [(HANDLE + 3.0, DARK), (HANDLE, ACCENT)] {
                 // A line without a length is a square.
@@ -455,6 +518,13 @@ pub(crate) fn shape_dabs(
 mod tests {
     use super::*;
 
+    /// A screen on which nothing is off the edge.
+    pub(in crate::tools) const EVERYWHERE: Reachable = Reachable {
+        screen: [Vec2::splat(-1e6), Vec2::splat(1e6)],
+        free: [Vec2::splat(-1e6), Vec2::splat(1e6)],
+        pixels_per_point: 1.0,
+    };
+
     fn placement() -> Placement {
         Placement::new([vec2(100.0, 100.0), vec2(300.0, 200.0)])
     }
@@ -528,23 +598,83 @@ mod tests {
         }
     }
 
+    const IDENTITY: ViewTransform = ViewTransform {
+        pan: Vec2::ZERO,
+        zoom: 1.0,
+        rotation: 0.0,
+        mirrored: false,
+    };
+
     #[test]
     fn small_things_can_be_moved_and_large_ones_scaled() {
-        let view = ViewTransform {
-            pan: Vec2::ZERO,
-            zoom: 1.0,
-            rotation: 0.0,
-            mirrored: false,
-        };
+        let view = IDENTITY;
         let large = placement();
-        assert_eq!(large.grip(&view, vec2(200.0, 150.0), 1.0), Grip::Move);
+        assert_eq!(
+            large.grip(&view, vec2(200.0, 150.0), &EVERYWHERE),
+            Grip::Move
+        );
         let corner = Grip::Handle(vec2(1.0, 1.0));
-        assert_eq!(large.grip(&view, vec2(305.0, 206.0), 1.0), corner);
-        assert_eq!(large.grip(&view, vec2(200.0, 64.0), 1.0), Grip::Turn);
-        assert_eq!(large.grip(&view, vec2(600.0, 600.0), 1.0), Grip::Move);
+        assert_eq!(large.grip(&view, vec2(305.0, 206.0), &EVERYWHERE), corner);
+        assert_eq!(
+            large.grip(&view, vec2(200.0, 64.0), &EVERYWHERE),
+            Grip::Turn
+        );
+        assert_eq!(
+            large.grip(&view, vec2(600.0, 600.0), &EVERYWHERE),
+            Grip::Move
+        );
         let small = Placement::new([vec2(100.0, 100.0), vec2(116.0, 116.0)]);
-        assert_eq!(small.grip(&view, vec2(108.0, 108.0), 1.0), Grip::Move);
-        assert_eq!(small.grip(&view, vec2(120.0, 120.0), 1.0), corner);
+        assert_eq!(
+            small.grip(&view, vec2(108.0, 108.0), &EVERYWHERE),
+            Grip::Move
+        );
+        assert_eq!(small.grip(&view, vec2(120.0, 120.0), &EVERYWHERE), corner);
+    }
+
+    #[test]
+    fn the_handle_for_turning_is_never_on_another_one() {
+        let screen = [Vec2::ZERO, vec2(1280.0, 800.0)];
+        for scale in [1.0, 2.0] {
+            let reachable = Reachable {
+                screen: screen.map(|p| p * scale),
+                free: [vec2(96.0, 96.0) * scale, vec2(1184.0, 650.0) * scale],
+                pixels_per_point: scale,
+            };
+            // All of the screen, all of its height, its width, and next to its edges.
+            for [lo, hi] in [
+                [vec2(0.0, 0.0), vec2(1280.0, 800.0)],
+                [vec2(210.0, 32.0), vec2(1156.0, 768.0)],
+                [vec2(210.0, -20.0), vec2(1156.0, 820.0)],
+                [vec2(20.0, 30.0), vec2(1260.0, 700.0)],
+                [vec2(1200.0, 10.0), vec2(1270.0, 90.0)],
+                [vec2(500.0, 2.0), vec2(530.0, 12.0)],
+            ] {
+                for (zoom, mirrored) in [(1.0, false), (0.4, false), (3.0, true)] {
+                    let mut view = ViewTransform {
+                        pan: Vec2::ZERO,
+                        zoom: zoom * scale,
+                        rotation: 0.0,
+                        mirrored,
+                    };
+                    view.pan = -view.to_screen(Vec2::ZERO);
+                    let sides = [lo, hi].map(|p| view.to_canvas(p * scale));
+                    let p = Placement::new([sides[0].min(sides[1]), sides[0].max(sides[1])]);
+                    let spot = p.turn_spot(&view, &reachable);
+                    let at = view.to_screen(p.turn_handle(&view, spot, scale));
+                    let edge = Vec2::splat(REACH * scale);
+                    assert!(at.cmpge(edge).all(), "{lo} {at}");
+                    assert!(at.cmple(reachable.screen[1] - edge).all(), "{lo} {at}");
+                    assert_eq!(p.grip(&view, at, &reachable), Grip::Turn);
+                    for other in HANDLES {
+                        let pos = view.to_screen(p.point(other));
+                        assert_ne!(p.grip(&view, pos, &reachable), Grip::Turn, "{lo} {other}");
+                    }
+                }
+            }
+        }
+        // Where there is room, it is above.
+        let above = placement().turn_spot(&IDENTITY, &EVERYWHERE);
+        assert!(above.side == vec2(0.0, -1.0) && !above.inside);
     }
 
     #[test]

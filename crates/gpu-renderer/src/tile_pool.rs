@@ -64,6 +64,8 @@ pub struct TilePool {
     max_tiles: u32,
     /// Set when a tile could not be handed out.
     pub ran_out: bool,
+    /// Set when a stroke with colours could not cover more tiles, however many are free.
+    pub stroke_cut: bool,
     pub layout: BindGroupLayout,
     sampler: Sampler,
     mip_pipeline: RenderPipeline,
@@ -131,6 +133,7 @@ impl TilePool {
             owners: Vec::new(),
             max_tiles,
             ran_out: false,
+            stroke_cut: false,
             layout,
             sampler,
             mip_layout: mip_pipeline.get_bind_group_layout(0),

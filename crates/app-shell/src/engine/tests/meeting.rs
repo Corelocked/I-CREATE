@@ -216,7 +216,7 @@ impl Engine {
         if self.app.text_question().is_some() && random.below(3) == 0 {
             return self.answer(random);
         }
-        match random.below(54) {
+        match random.below(58) {
             0..=2 => {
                 self.drag(&[random.place(), random.place(), random.place()]);
                 "drag".into()
@@ -373,11 +373,66 @@ impl Engine {
                 format!("{:?}", self.app.symmetry.kind)
             }
             52 => "photoshop".into(),
-            _ => {
+            53 => {
                 self.ask(FileRequest::ShowOverview);
                 "overview".into()
             }
+            _ => self.interrupted_stroke(png, random),
         }
+    }
+
+    /// Something happens while the pen is on the canvas.
+    fn interrupted_stroke(&mut self, png: &[u8], random: &mut Random) -> String {
+        let tool = [Tool::Pen, Tool::Pen, Tool::Eraser, Tool::Mouse][random.below(4)];
+        let (from, to) = (random.place(), random.place());
+        self.hold_down(tool, Phase::Down, from);
+        self.hold_down(tool, Phase::Move, random.place());
+        let what = random.below(10);
+        match what {
+            0 => self.handle(Message::Pause).unwrap(),
+            1 => _ = self.destroy_surface(),
+            2 => self.handle(Message::ReleasePointers).unwrap(),
+            3 => {
+                self.file_command(FileCommand::Back);
+                self.finish_jobs();
+            }
+            4 => self.press_key([EditKey::Enter, EditKey::Escape][random.below(2)]),
+            5 | 6 => {
+                let tool = EVERY_TOOL[random.below(EVERY_TOOL.len())];
+                self.input(InputEvent::Action(Action::UseTool(tool)));
+            }
+            7 => {
+                let picture = Pasted::Png(Arc::new(png.to_vec()));
+                self.file_command(FileCommand::Pasted(Ok(picture)));
+            }
+            8 => {
+                let action = [Action::Undo, Action::Redo, Action::Paste][random.below(3)];
+                self.input(InputEvent::Action(action));
+            }
+            _ => self.hold_down(Tool::Finger, Phase::Down, to),
+        }
+        self.update_canvas(Duration::ZERO);
+        self.hold_down(tool, Phase::Move, to);
+        let ends = [Phase::Up, Phase::Up, Phase::Cancel][random.below(3)];
+        self.hold_down(tool, ends, to);
+        self.hold_down(Tool::Finger, Phase::Up, to);
+        self.wait_for_picture();
+        format!("{tool:?} interrupted by {what}")
+    }
+
+    fn hold_down(&mut self, tool: Tool, phase: Phase, (x, y): (f32, f32)) {
+        self.input(InputEvent::Pointer(InputSample {
+            pointer_id: 20 + tool as u64,
+            tool,
+            phase,
+            button: PointerButton::Primary,
+            pos: Vec2::new(x, y),
+            pressure: 0.7,
+            tilt: 0.0,
+            azimuth: 0.0,
+            timestamp: Duration::ZERO,
+        }));
+        self.update_canvas(Duration::ZERO);
     }
 }
 
@@ -398,6 +453,31 @@ fn whatever_happens_next_the_app_and_the_canvas_agree() {
         })
         .collect();
     assert!(failed.is_empty(), "seeds {failed:?}");
+}
+
+/// Undo may well end at another text, which nobody asked about.
+#[test]
+fn a_question_is_never_about_another_text() {
+    let folder = folder("another-text");
+    let mut e = engine(&folder, true);
+    e.new_canvas();
+    for (y, words) in [(50.0, "Fox"), (120.0, "Hare")] {
+        e.act(Action::UseTool(ToolMode::Text));
+        e.act(Action::Confirm);
+        e.drag(&[(100.0, y), (100.0, y)]);
+        e.app.texting_mut().unwrap().block.content = words.into();
+        e.update_canvas(Duration::ZERO);
+        e.wait_for_texts();
+        e.act(Action::Confirm);
+    }
+    assert_eq!(e.canvas().layers().layers().len(), 3);
+    e.act(Action::UseTool(ToolMode::Paint));
+    e.drag(&[(10.0, 10.0), (90.0, 90.0)]);
+    assert!(e.app.text_question().is_some());
+    // Now Hare is gone, and Fox is what would be painted on.
+    e.act(Action::Undo);
+    assert!(e.app.is_on_text());
+    assert!(e.app.text_question().is_none());
 }
 
 fn play(folder: &Folder, png: &[u8], seed: u64) {

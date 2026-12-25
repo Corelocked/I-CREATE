@@ -20,6 +20,8 @@ pub enum Acquired {
     Frame(SurfaceTexture),
     /// Nothing to draw to right now, try again later.
     Skip,
+    /// The screen did not give back any of the images in time, usually a second.
+    Late,
     /// The surface is gone and must be recreated by the platform.
     Lost,
 }
@@ -78,6 +80,21 @@ impl WindowSurface {
         }
     }
 
+    /// Set it up again as it is, with new images. Returns whether that worked. The GPU has to
+    /// be idle, or this waits for it.
+    pub fn reconfigure(&self, gpu: &GpuContext) -> bool {
+        // Without this, an error would end the program.
+        let errors = gpu.device.push_error_scope(ErrorFilter::Validation);
+        self.surface.configure(&gpu.device, &self.config);
+        match pollster::block_on(errors.pop()) {
+            None => true,
+            Some(e) => {
+                log::warn!("could not set up the surface again: {e}");
+                false
+            }
+        }
+    }
+
     /// Blocks until the swapchain has a free image.
     pub fn acquire(&self, gpu: &GpuContext) -> Acquired {
         match self.surface.get_current_texture() {
@@ -91,10 +108,12 @@ impl WindowSurface {
                     CurrentSurfaceTexture::Success(f) | CurrentSurfaceTexture::Suboptimal(f) => {
                         Acquired::Frame(f)
                     }
+                    CurrentSurfaceTexture::Timeout => Acquired::Late,
                     _ => Acquired::Skip,
                 }
             }
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => Acquired::Skip,
+            CurrentSurfaceTexture::Timeout => Acquired::Late,
+            CurrentSurfaceTexture::Occluded => Acquired::Skip,
             CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Validation => Acquired::Lost,
         }
     }

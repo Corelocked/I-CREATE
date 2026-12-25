@@ -319,6 +319,14 @@ impl ApplicationHandler<UserEvent> for Shell {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Request(ShellRequest::Quit) => event_loop.exit(),
+            UserEvent::Request(ShellRequest::RenewSurface) => {
+                if let Some(running) = &mut self.running {
+                    running.destroy_surface();
+                    if let Err(e) = running.sync_surface() {
+                        self.fail(event_loop, &e);
+                    }
+                }
+            }
             UserEvent::Request(request) => {
                 if let Some(running) = &self.running {
                     let proxy = self.proxy.clone();

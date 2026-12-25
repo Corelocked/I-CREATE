@@ -82,6 +82,7 @@ impl Java {
             ShellRequest::ChooseReference => ask(11, ""),
             ShellRequest::ChooseFonts => ask(13, ""),
             ShellRequest::KeyboardLines(lines) => ask(14, if lines { "several" } else { "" }),
+            ShellRequest::RenewSurface => ask(15, ""),
             ShellRequest::Keyboard(field) => {
                 let [left, top, right, bottom] = field.unwrap_or_default();
                 let mut values = vec![JValue::Bool(field.is_some() as jboolean)];

@@ -233,6 +233,13 @@ impl StrokePass {
         let mut dirty: BTreeSet<TileCoord> = now.union(&tail_now).copied().collect();
         dirty.extend(active.tail_shown.drain(..));
         active.tail_shown.extend(&tail_now);
+        let is_used = |coord: &TileCoord| now.contains(coord) || tail_now.contains(coord);
+        let closed = active.make_room(&mut dirty, is_used, pool, tiles);
+        if rich.is_wet {
+            pass.spare.extend(closed);
+        } else {
+            self.spare_masks.extend(closed);
+        }
         for &coord in &dirty {
             let (spare, format) = if rich.is_wet {
                 (&mut pass.spare, COLOR_FORMAT)

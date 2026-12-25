@@ -263,6 +263,8 @@ fn expect_shown(r: &mut Renderer, whole: &Whole, what: &str) {
 struct Random {
     seed: u64,
     waiting: Vec<(LayerId, Arc<TextBlock>)>,
+    /// The step that made this necessary.
+    blurred: usize,
     /// The steps that such texts became part of.
     redrawn: Vec<usize>,
 }
@@ -375,6 +377,7 @@ fn letters(text: &TextBlock, size: CanvasSize) -> Vec<(TileCoord, Vec<u8>)> {
 /// or in the middle of something else.
 fn redraw_texts(r: &mut Renderer, random: &mut Random) {
     random.waiting = r.canvas.take_blurred_texts();
+    random.blurred = r.canvas.memory_use().undo_steps;
     if random.below(2) == 0 {
         redraw_waiting(r, random);
     }
@@ -385,7 +388,9 @@ fn redraw_waiting(r: &mut Renderer, random: &mut Random) {
     for (id, text) in std::mem::take(&mut random.waiting) {
         let tiles = letters(&text, size);
         if r.canvas.redraw_text(&r.gpu, id, &text, &tiles) {
-            random.redrawn.push(r.canvas.memory_use().undo_steps);
+            // All since then show it as well.
+            let now = r.canvas.memory_use().undo_steps;
+            random.redrawn.extend(random.blurred.min(now)..=now);
         }
     }
 }

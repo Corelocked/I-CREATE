@@ -909,10 +909,16 @@ impl GpuCanvas {
             return Ok(false);
         }
         let before = self.layers.clone();
+        let index = self.layers.index_of(from).expect("it is active");
+        let has_clipped = self.layers.has_clipped(index);
         let Some(pairs) = self.layers.duplicate(from) else {
             return Ok(false);
         };
         let copy = self.layers.active().id;
+        if has_clipped && !cut {
+            // Otherwise they would only be seen on the copy, and no longer on the rest.
+            self.layers.get_mut(copy).expect("just made").clip = true;
+        }
         // Only a part of the letters, which is no text. The one it is from stays.
         self.layers.get_mut(copy).expect("just made").text = None;
         // Its mask is copied as a whole, so that the same can be seen of it.
@@ -1342,6 +1348,12 @@ impl GpuCanvas {
     /// Whether something could not be drawn for lack of tiles since the last call.
     pub fn take_ran_out(&mut self) -> bool {
         std::mem::take(&mut self.pool.ran_out)
+    }
+
+    /// Whether a stroke that mixes colours came to the most it can cover since the last call.
+    /// Room for more tiles would not help.
+    pub fn take_stroke_cut(&mut self) -> bool {
+        std::mem::take(&mut self.pool.stroke_cut)
     }
 
     /// Move old undo steps off the GPU. Never blocks; call regularly, and keep calling while

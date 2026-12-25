@@ -86,6 +86,7 @@ pub fn ask(
     let choose: Box<dyn FnOnce() -> Option<FileCommand> + Send> = match request {
         // Computers have a keyboard, and files can be written anywhere.
         ShellRequest::Quit
+        | ShellRequest::RenewSurface
         | ShellRequest::Keyboard(_)
         | ShellRequest::KeyboardLines(_)
         | ShellRequest::HandOver(_)

@@ -349,6 +349,9 @@ impl StrokePass {
         let mut dirty: BTreeSet<TileCoord> = dabs.keys().chain(tail.keys()).copied().collect();
         dirty.extend(active.tail_shown.drain(..));
         active.tail_shown.extend(tail.keys());
+        let is_used = |coord: &TileCoord| dabs.contains_key(coord) || tail.contains_key(coord);
+        let closed = active.make_room(&mut dirty, is_used, pool, tiles);
+        self.spare_masks.extend(closed);
 
         let needed = std::mem::size_of_val(instances.as_slice()) as u64;
         if self.instances.size() < needed {
@@ -551,6 +554,37 @@ impl Active {
         used.then_some(dab)
     }
 
+    /// If there are not enough tiles for this frame, give back those that only a tail was on that
+    /// is somewhere else now. Shapes leave many while they are pulled out. Returns their masks.
+    fn make_room(
+        &mut self,
+        dirty: &mut BTreeSet<TileCoord>,
+        is_used: impl Fn(&TileCoord) -> bool,
+        pool: &mut TilePool,
+        tiles: &mut LayerTiles,
+    ) -> Vec<TextureView> {
+        let new = |coord: &&TileCoord| is_used(coord) && !self.tiles.contains_key(coord);
+        let needed = dirty.iter().filter(new).count();
+        let room = self.most.saturating_sub(self.tiles.len());
+        if needed <= room.min(pool.available()) {
+            return Vec::new();
+        }
+        let left = |coord: &TileCoord, tile: &mut StrokeTile| !tile.marked && !is_used(coord);
+        let mut masks = Vec::new();
+        for (coord, tile) in self.tiles.extract_if(left) {
+            let id = TileId {
+                layer: self.layer,
+                coord,
+            };
+            tiles.set(id, tile.base);
+            pool.release(tile.live);
+            masks.push(tile.mask);
+            masks.extend(tile.tail_mask);
+            dirty.remove(&coord);
+        }
+        masks
+    }
+
     /// Have a tile ready to be painted on. Returns false if that is not possible.
     fn open(
         &mut self,
@@ -580,7 +614,7 @@ impl Active {
             return false;
         }
         if self.tiles.len() >= self.most {
-            pool.ran_out = true;
+            pool.stroke_cut = true;
             return false;
         }
         let Ok(live) = pool.alloc(&gpu.device) else {

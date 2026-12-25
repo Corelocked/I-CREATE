@@ -683,7 +683,8 @@ fn colours_are_not_mixed_on_too_many_tiles_at_once() {
         dabs
     };
     draw(&mut r, &brush, &all(&brush));
-    assert!(r.canvas.take_ran_out(), "nobody is told");
+    assert!(r.canvas.take_stroke_cut(), "nobody is told");
+    assert!(!r.canvas.take_ran_out(), "there is memory");
     assert_eq!(r.canvas.tile_count(), 256);
     assert!(r.canvas.undo(&r.gpu));
     assert_eq!(r.canvas.tile_count(), 0);
@@ -692,8 +693,42 @@ fn colours_are_not_mixed_on_too_many_tiles_at_once() {
         ..brush
     };
     draw(&mut r, &dry, &all(&dry));
-    assert!(!r.canvas.take_ran_out());
+    assert!(!r.canvas.take_ran_out() && !r.canvas.take_stroke_cut());
     assert_eq!(r.canvas.tile_count(), 289);
+}
+
+/// A shape is drawn again and again while it is pulled out, and only the last one counts.
+#[test]
+fn shapes_that_are_pulled_over_the_canvas_are_drawn_completely() {
+    // 289 tiles. A stroke with colours can cover 256 of them, and there is no room for more than
+    // 270 for the others.
+    let size = CanvasSize::new(17 * 256, 17 * 256);
+    for (mixing, gpu_tiles) in [(0.5, 900), (0.0, 270)] {
+        let mut r = renderer_of(size, gpu_tiles);
+        let brush = Brush {
+            size: 300.0,
+            mixing,
+            ..soft()
+        };
+        let end = |y: f32| line(&brush, vec2(100.0, 100.0), vec2(4250.0, y));
+        draw(&mut r, &brush, &end(4250.0));
+        let direct = flat(&mut r);
+        r.canvas.undo(&r.gpu);
+
+        r.canvas.begin_stroke(&r.gpu, brush.paint(BLUE, false));
+        for i in 0..9 {
+            let y = 100.0 + 500.0 * i as f32;
+            r.canvas
+                .set_tail(line(&brush, vec2(100.0, y), vec2(4250.0, y)));
+            r.canvas.flush_stroke(&r.gpu);
+        }
+        r.canvas.set_tail(Vec::new());
+        r.canvas.add_dabs(&end(4250.0));
+        r.canvas.end_stroke(&r.gpu);
+        let warned = r.canvas.take_ran_out() || r.canvas.take_stroke_cut();
+        assert!(!warned, "a false alarm with {mixing}");
+        assert!(flat(&mut r) == direct, "a part is missing with {mixing}");
+    }
 }
 
 /// Prints how long large strokes take: `cargo test -p gpu-renderer --test wet large -- --nocapture`

@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use text_engine::{Book, Bytes, Face, FaceInfo, Found, Layout, Sample, read_fonts, sample};
@@ -25,7 +25,7 @@ const MOST_HELPERS: usize = 4;
 /// Samples of fonts are no wider than this many times their height.
 const WIDEST_SAMPLE: usize = 12;
 /// To give up waiting for a text. Nothing takes this long unless something is wrong.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A font that can be chosen.
 #[derive(Clone, Debug, PartialEq)]
@@ -96,7 +96,8 @@ pub(crate) enum FontNews {
     Fonts(Vec<FontEntry>),
     /// The text that was asked for, or that it cannot be drawn or is not wanted any more.
     Drawn(Option<Drawn>),
-    Redrawn(LayerId, Drawn),
+    /// The text of a layer, unless it is better left as it is.
+    Redrawn(LayerId, Arc<TextBlock>, Option<Drawn>),
     /// The name of a font, written with it.
     Sample(FontKey, Sample),
     /// A font of the system that has characters the interface lacks.
@@ -200,9 +201,19 @@ impl Fonts {
 
     /// The same at once, or `None` if it cannot be drawn.
     pub fn draw_now(&self, text: Arc<TextBlock>, canvas: CanvasSize) -> Option<Drawn> {
+        self.draw_within(PATIENCE, text, canvas).ok().flatten()
+    }
+
+    /// The same, or an error if it takes longer than this.
+    pub fn draw_within(
+        &self,
+        time: Duration,
+        text: Arc<TextBlock>,
+        canvas: CanvasSize,
+    ) -> Result<Option<Drawn>, RecvTimeoutError> {
         let (reply, drawn) = sync_channel(1);
         self.ask(Task::Draw(text, canvas, Some(reply)));
-        drawn.recv_timeout(PATIENCE).ok().flatten()
+        drawn.recv_timeout(time)
     }
 
     /// Make a text sharp again that is on this layer.
@@ -489,10 +500,7 @@ impl Writer {
                 // With other letters, it is better left alone.
                 let drawn = self.draw(&text, canvas);
                 let drawn = drawn.filter(|d| !d.replaced && d.missing.is_empty());
-                if let Some(drawn) = drawn {
-                    let drawn = Drawn { text, ..drawn };
-                    (self.send)(FontNews::Redrawn(layer, drawn));
-                }
+                (self.send)(FontNews::Redrawn(layer, text, drawn));
             }
             Task::Sample(info, height) => {
                 let text = TextBlock {
@@ -781,10 +789,13 @@ pub(crate) mod tests {
                     sampled = true;
                 }
                 FontNews::Drawn(Some(drawn)) => last = drawn.text.content.clone(),
-                FontNews::Redrawn(layer, drawn) => {
-                    assert_eq!(layer, LayerId(2), "the other one has no font");
-                    assert_eq!(drawn.text, text("Here", "Bangers"));
-                    break;
+                FontNews::Redrawn(layer, words, drawn) => {
+                    let has_font = layer == LayerId(2);
+                    assert_eq!(drawn.is_some(), has_font, "the other one has no font");
+                    if has_font {
+                        assert_eq!(words, text("Here", "Bangers"));
+                        break;
+                    }
                 }
                 _ => {}
             }

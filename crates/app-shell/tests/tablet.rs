@@ -2248,6 +2248,21 @@ fn several_brushes_can_be_moved_on_the_page() {
 }
 
 #[test]
+fn a_new_folder_for_found_brushes_can_be_named_at_once() {
+    let folder = sample_gallery("found");
+    let mut s = Screen::with_gallery(&folder.0, (1280, 800), Hand::Right);
+    s.tap_gallery("Brushes");
+    s.tap_gallery("Round tip");
+    s.tap_gallery("Select");
+    s.tap_gallery("Ink");
+    s.tap_gallery("move several");
+    s.tap_gallery("new folder");
+    assert!(s.ui.find("folder name").is_some());
+    s.write("?");
+    assert_eq!(s.app.shelf.groups().folders[0].name, "?");
+}
+
+#[test]
 fn brushes_that_are_gone_are_not_selected_any_more() {
     let folder = sample_gallery("several-gone");
     let mut s = Screen::with_gallery(&folder.0, (1280, 800), Hand::Right);

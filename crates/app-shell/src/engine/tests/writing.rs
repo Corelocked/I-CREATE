@@ -916,3 +916,66 @@ fn a_text_that_was_scaled_is_sharp_whatever_comes_right_after() {
         std::fs::remove_file(folder.0.join("session.icreate")).unwrap();
     }
 }
+
+/// Letters can take seconds on a tablet, and the pen must not wait for them.
+#[test]
+fn painting_goes_on_while_letters_get_sharp() {
+    let folder = folder("no-wait");
+    let mut e = desktop(&folder);
+    e.input(tool());
+    e.settle();
+    // Some of it is outside.
+    e.tap_canvas(850.0, 300.0);
+    e.type_text("Foxes and hares");
+    e.click("text done");
+    let words = e.canvas().layers().active().id;
+    e.app.layer(LayerOp::Add);
+    e.app.set_mode(ToolMode::Paint);
+    e.app.resize(CanvasSize::new(1500, 1200));
+    e.update_canvas(Duration::ZERO);
+    let steps = e.undo_steps();
+    let (a, b) = (e.on_screen(300.0, 600.0), e.on_screen(500.0, 600.0));
+    e.send(Tool::Mouse, Phase::Down, a);
+    e.send(Tool::Mouse, Phase::Move, b);
+    e.update_canvas(Duration::ZERO);
+    assert!(e.app.is_drawing() && e.writing.is_waiting(), "it waited");
+    // They come in the middle of the stroke, and are shown after it.
+    e.until(|e| !e.writing.is_waiting());
+    e.send(Tool::Mouse, Phase::Up, b);
+    e.update_canvas(Duration::ZERO);
+    assert_eq!(e.undo_steps(), steps + 1);
+    e.expect_words_and_paint_together("after the stroke");
+    let sharp = e.pixels();
+    e.act(Action::Undo);
+    e.expect_words_and_paint_together("without the stroke");
+    e.act(Action::Undo);
+    e.expect_words_and_paint_together("before");
+    e.act(Action::Redo);
+    e.act(Action::Redo);
+    assert!(e.pixels() == sharp);
+    assert!(e.canvas().layers().get(words).unwrap().text.is_some());
+}
+
+/// Android may show the next field in a window that was made in the meantime.
+#[test]
+fn every_new_field_says_whether_it_has_lines() {
+    let folder = folder("new-window");
+    let mut e = desktop(&folder);
+    let (sender, asked) = channel();
+    e.config.on_request = Box::new(move |request| drop(sender.send(request)));
+    let (field, moved) = (Some([1.0, 2.0, 3.0, 4.0]), Some([1.0, 5.0, 3.0, 7.0]));
+    for _ in 0..2 {
+        e.tell_typing(field, true);
+        // The same one a bit further down.
+        e.tell_typing(moved, true);
+        e.tell_typing(None, false);
+        let asked: Vec<_> = asked.try_iter().collect();
+        let expected = [
+            ShellRequest::KeyboardLines(true),
+            ShellRequest::Keyboard(field),
+            ShellRequest::Keyboard(moved),
+            ShellRequest::Keyboard(None),
+        ];
+        assert_eq!(asked, expected);
+    }
+}

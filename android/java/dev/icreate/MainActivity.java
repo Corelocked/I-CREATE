@@ -179,6 +179,9 @@ public final class MainActivity extends Activity implements NativeEngine.Listene
             case NativeEngine.KEYBOARD_LINES:
                 canvas.setSeveralLines(!text.isEmpty());
                 break;
+            case NativeEngine.RENEW_SURFACE:
+                canvas.renewSurface();
+                break;
             case NativeEngine.COPY:
                 copy(new File(text));
                 break;

@@ -6,7 +6,7 @@ pub use texting::{TextAnswer, TextQuestion, Texting};
 use crate::adjust_view::Adjusting;
 use crate::crop::CropGrip;
 use crate::gradients::{self, GradientChoice, GradientGrip, Line};
-use crate::tools::{Grip, ring, shape_dabs, striped};
+use crate::tools::{Grip, Reachable, TurnSpot, ring, shape_dabs, striped};
 use crate::{
     Copying, Crop, FileRequest, GuideKind, Guides, Placement, SelectionOp, Shelf, Symmetry,
     ToolMode,
@@ -1045,6 +1045,28 @@ impl App {
         OUTLINE * self.pixels_per_point
     }
 
+    pub(crate) fn reachable(&self) -> Reachable {
+        let room = CROP_ROOM.map(|room| room * self.pixels_per_point);
+        Reachable {
+            screen: [Vec2::ZERO, self.viewport],
+            free: [
+                Vec2::new(room[0], room[1]),
+                self.viewport - Vec2::new(room[2], room[3]),
+            ],
+            pixels_per_point: self.pixels_per_point,
+        }
+    }
+
+    /// While something is turned, the handle for that stays where it was grabbed.
+    fn turning(&self) -> Option<TurnSpot> {
+        let start = match self.drawing.as_ref().map(|d| &d.work)? {
+            Work::Move { grip, start, .. } if *grip == Grip::Turn => *start,
+            Work::Text { grip, start, .. } if *grip == Grip::Turn => Placement::around(start),
+            _ => return None,
+        };
+        Some(start.turn_spot(&self.view, &self.reachable()))
+    }
+
     /// What the tools show on top of the canvas.
     pub fn marks(&self) -> Vec<Mark> {
         let width = self.outline_width();
@@ -1091,7 +1113,7 @@ impl App {
             }
             _ if let Some(texting) = &self.texting => self.text_marks(texting),
             _ => match (&self.moving, &self.crop) {
-                (Some(moving), _) => moving.marks(&self.view, self.pixels_per_point),
+                (Some(moving), _) => moving.marks(&self.view, &self.reachable(), self.turning()),
                 (_, Some(crop)) => crop.marks(&self.view, self.viewport, self.pixels_per_point),
                 _ => self.gradient_marks(),
             },
@@ -1145,9 +1167,9 @@ impl App {
         self.surface = layers.surface();
         self.mask_is_off = active.mask.is_some_and(|mask| !mask.on);
         let is_text = active.text.is_some() && self.surface == Surface::Paint;
-        self.on_text = is_text.then_some(active.id);
-        if !is_text {
-            // Undo, for example, does not wait for an answer.
+        let before = std::mem::replace(&mut self.on_text, is_text.then_some(active.id));
+        if !is_text || self.on_text != before {
+            // Undo, for example, does not wait for an answer, and may end at another text.
             self.text_question = None;
         }
         // A mask has to come along, which only happens when the paint is moved.
@@ -1766,7 +1788,7 @@ impl App {
                     let Some(start) = self.moving else {
                         return true;
                     };
-                    let grip = start.grip(&self.view, s.pos, self.pixels_per_point);
+                    let grip = start.grip(&self.view, s.pos, &self.reachable());
                     Work::Move { grip, from, start }
                 }
                 ToolMode::Adjust => {
@@ -2249,6 +2271,41 @@ mod tests {
 
     fn touch(id: u64, phase: Phase, x: f32, y: f32, ms: u64) -> InputEvent {
         sample(Tool::Finger, id, phase, x, y, ms)
+    }
+
+    #[test]
+    fn what_fills_the_height_of_the_screen_can_be_turned_by_hand() {
+        // As in both interfaces: with a margin around the canvas, and without.
+        for (inset, scale) in [([0.0; 4], 1.0), ([32.0; 4], 2.0)] {
+            for tool in [Tool::Mouse, Tool::Finger, Tool::Pen] {
+                let mut app = App::new(CanvasSize::new(1600, 1200));
+                let screen = Vec2::new(1280.0, 800.0) * scale;
+                app.set_viewport(screen, scale);
+                app.set_fit_inset(inset.map(|i| i * scale));
+                app.act(Action::UseTool(ToolMode::Move));
+                app.lifted(Ok([Vec2::ZERO, Vec2::new(1600.0, 1200.0)]));
+                let handle = |app: &App| {
+                    let mark = *app.marks().last().unwrap();
+                    app.view.to_screen(mark.from)
+                };
+                let at = handle(&app);
+                assert!(at.cmpge(Vec2::splat(24.0 * scale)).all(), "{at}");
+                assert!(at.cmple(screen - 24.0 * scale).all(), "{at}");
+
+                app.handle(sample(tool, 1, Phase::Down, at.x, at.y, 0));
+                let middle = app.view.to_screen(Vec2::new(800.0, 600.0));
+                for i in 1..=8 {
+                    // Not at an angle where it snaps.
+                    let turn = Vec2::from_angle(i as f32 * 0.05);
+                    let to = middle + turn.rotate(at - middle);
+                    app.handle(sample(tool, 1, Phase::Move, to.x, to.y, i * 8));
+                    // It stays under the pointer.
+                    assert!(handle(&app).distance(to) < 40.0 * scale, "{i} {tool:?}");
+                }
+                let axis = app.moving().unwrap().change().matrix2.x_axis;
+                assert!((axis.to_angle() - 0.4).abs() < 0.01, "{axis} {tool:?}");
+            }
+        }
     }
 
     fn app() -> App {

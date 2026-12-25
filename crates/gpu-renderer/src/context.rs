@@ -50,6 +50,11 @@ impl GpuContext {
         format!("{} / {:?}", info.name, info.backend)
     }
 
+    /// Whether something it was told to do is not done yet.
+    pub fn is_busy(&self) -> bool {
+        !matches!(self.device.poll(PollType::Poll), Ok(PollStatus::QueueEmpty))
+    }
+
     pub fn wait_idle(&self) {
         if let Err(e) = self.device.poll(PollType::wait_indefinitely()) {
             log::warn!("waiting for the GPU failed: {e}");

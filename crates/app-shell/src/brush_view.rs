@@ -350,10 +350,19 @@ impl BrushView {
             rects.insert("done with several", response.rect);
             done |= response.clicked();
         });
+        let mut folders = 0..app.shelf.groups().folders.len();
+        if self.is_searching() && folders.any(|i| is_renaming(ui, Group::Folder(i))) {
+            // The new one gets its name in its heading, and there are none while searching.
+            self.reveal();
+        }
         self.several = (!done).then_some(ids);
         for (name, rect) in rects {
             self.mark(name, rect);
         }
+    }
+
+    fn is_searching(&self) -> bool {
+        !self.search.trim().is_empty() || self.filter != Filter::All
     }
 
     fn includes(&self, brush: &Brush) -> bool {
@@ -374,7 +383,7 @@ impl BrushView {
 
     /// What to show, below headings if there is more than one group.
     fn sections(&self, app: &App) -> Vec<(Group, Vec<usize>)> {
-        if self.search.trim().is_empty() && self.filter == Filter::All {
+        if !self.is_searching() {
             return app.shelf.grouped();
         }
         let brushes = app.shelf.brushes().iter().enumerate();

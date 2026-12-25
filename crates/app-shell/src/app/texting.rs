@@ -340,7 +340,7 @@ impl App {
         let (grip, inside) = if start.has_room() {
             let grip = texting
                 .placement()
-                .grip(&self.view, on_screen, self.pixels_per_point);
+                .grip(&self.view, on_screen, &self.reachable());
             (grip, start.contains(at))
         } else {
             (Grip::Move, false)
@@ -411,7 +411,8 @@ impl App {
     pub(super) fn text_marks(&self, texting: &Texting) -> Vec<Mark> {
         let block = &texting.block;
         if block.has_room() {
-            return texting.placement().marks(&self.view, self.pixels_per_point);
+            let now = texting.placement();
+            return now.marks(&self.view, &self.reachable(), self.turning());
         }
         // Where the first letter will be.
         let place = block.place();

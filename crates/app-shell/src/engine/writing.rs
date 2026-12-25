@@ -3,14 +3,14 @@
 
 use super::{Engine, FileCommand, Message, TOO_MANY_LAYERS};
 use crate::app::same;
-use crate::fonts::{Drawn, FontFolder, FontNews, Fonts};
-use crate::{App, ToolMode};
+use crate::fonts::{Drawn, FontFolder, FontNews, Fonts, PATIENCE};
+use crate::{App, CanvasOp, LayerOp, ToolMode};
 use core_engine::{LayerId, TextBlock};
 use glam::Vec2;
 use gpu_renderer::{GpuCanvas, GpuContext, PictureError};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const TEXT_LOST: &str = "This text is paint now. Undo brings the text back";
 const NO_MEMORY: &str = "Not enough graphics memory for this text. Merge or delete layers first";
@@ -44,6 +44,13 @@ pub(super) struct Writing {
     fetching: bool,
     /// Texts that are about to become sharp again.
     redrawing: Vec<(LayerId, Arc<TextBlock>)>,
+    /// They took so long that nothing waits for them any more.
+    slow: bool,
+    /// The thread is at work on one of them.
+    asked_anew: bool,
+    /// One that is, but came in the middle of a stroke. Its pixels can take a lot of memory, so
+    /// the next one has to wait.
+    redrawn: Option<(LayerId, Arc<TextBlock>, Drawn)>,
 }
 
 /// What a layer is called that nobody gave a name.
@@ -55,6 +62,22 @@ fn title(content: &str) -> String {
         name = format!("{}...", name.trim_end());
     }
     name
+}
+
+/// Whether texts can still become sharp after this. Painting must not have to wait for that.
+pub(super) fn leaves_texts_alone(op: &CanvasOp) -> bool {
+    matches!(
+        op,
+        CanvasOp::Begin(_)
+            | CanvasOp::BeginSmear(_)
+            | CanvasOp::BeginWarp(_)
+            | CanvasOp::Dabs(_)
+            | CanvasOp::End
+            | CanvasOp::Cancel
+            | CanvasOp::Pick(_)
+            | CanvasOp::Select { .. }
+            | CanvasOp::Layer(LayerOp::Select(_) | LayerOp::SelectMask(_) | LayerOp::Add)
+    )
 }
 
 fn is_blank(text: &TextBlock) -> bool {
@@ -120,6 +143,55 @@ impl Writing {
     #[cfg(test)]
     pub(super) fn is_waiting(&self) -> bool {
         self.asked != Asked::Nothing || !self.redrawing.is_empty()
+    }
+
+    /// Show a text that is sharp again, unless something is going on, and have the next one
+    /// drawn. Returns whether there was one.
+    pub(super) fn show_redrawn(&mut self, gpu: &GpuContext, canvas: &mut GpuCanvas) -> bool {
+        if canvas.is_busy() {
+            return false;
+        }
+        let redrawn = self.redrawn.take();
+        let any = redrawn.is_some();
+        if let Some((layer, text, drawn)) = redrawn {
+            canvas.redraw_text(gpu, layer, &text, &drawn.tiles);
+        }
+        if !self.asked_anew
+            && let (Some(fonts), Some((layer, text))) = (&self.fonts, self.redrawing.first())
+        {
+            fonts.redraw(*layer, text.clone(), canvas.size());
+            self.asked_anew = true;
+        }
+        any
+    }
+
+    /// Wait for all of them, but no longer than this: after what comes next, or in a file, they
+    /// would stay blurred, or without the parts that were outside of the canvas.
+    pub(super) fn finish_redrawing(
+        &mut self,
+        gpu: &GpuContext,
+        canvas: &mut GpuCanvas,
+        time: Duration,
+    ) {
+        self.show_redrawn(gpu, canvas);
+        self.slow &= !self.redrawing.is_empty();
+        let (Some(fonts), false) = (&self.fonts, self.slow || canvas.is_busy()) else {
+            return;
+        };
+        let end = Instant::now() + time;
+        while let Some((layer, text)) = self.redrawing.first() {
+            let left = end.saturating_duration_since(Instant::now());
+            let Ok(drawn) = fonts.draw_within(left, text.clone(), canvas.size()) else {
+                // The rest is still on its way. Not even that helps if this was patient.
+                self.slow = time >= PATIENCE;
+                return;
+            };
+            // With other letters, it is better left alone.
+            if let Some(drawn) = drawn.filter(|d| !d.replaced && d.missing.is_empty()) {
+                canvas.redraw_text(gpu, *layer, text, &drawn.tiles);
+            }
+            self.redrawing.remove(0);
+        }
     }
 
     /// Have the text drawn that is being written, if it is not what can be seen.
@@ -235,33 +307,25 @@ impl Engine {
             return;
         }
         self.start_fonts();
-        let size = self.app.canvas;
-        for (layer, text) in texts {
-            if let Some(fonts) = &self.writing.fonts {
-                fonts.redraw(layer, text.clone(), size);
-                self.writing.redrawing.push((layer, text));
-            }
+        if let (Some(_), Some(renderer)) = (&self.writing.fonts, &mut self.renderer) {
+            self.writing.redrawing.extend(texts);
+            let canvas = &mut renderer.canvas;
+            self.writing.show_redrawn(&renderer.gpu, canvas);
         }
     }
 
-    /// Do not wait for those any longer: after the next step, or in a file, they would stay
-    /// blurred, or without the parts that were outside of the canvas.
-    pub(super) fn finish_redrawing(&mut self) {
-        for (layer, text) in std::mem::take(&mut self.writing.redrawing) {
-            let fonts = self.writing.fonts.as_ref();
-            let drawn = fonts.and_then(|f| f.draw_now(text.clone(), self.app.canvas));
-            // With other letters, it is better left alone.
-            let drawn = drawn.filter(|d| !d.replaced && d.missing.is_empty());
-            if let (Some(drawn), Some(renderer)) = (drawn, &mut self.renderer) {
-                let canvas = &mut renderer.canvas;
-                canvas.redraw_text(&renderer.gpu, layer, &text, &drawn.tiles);
-            }
+    /// Before something is done with all of the canvas.
+    pub(super) fn finish_redrawing(&mut self, time: Duration) {
+        if let Some(renderer) = &mut self.renderer {
+            let canvas = &mut renderer.canvas;
+            self.writing.finish_redrawing(&renderer.gpu, canvas, time);
         }
     }
 
     /// They belong to a canvas that is gone.
     pub(super) fn forget_redrawing(&mut self) {
         self.writing.redrawing.clear();
+        self.writing.redrawn = None;
     }
 
     pub(super) fn choose_fonts(&mut self) {
@@ -320,14 +384,17 @@ impl Engine {
                 self.ui.text.set_fonts(fonts);
             }
             FontNews::Drawn(drawn) => self.text_drawn(drawn),
-            FontNews::Redrawn(layer, drawn) => {
+            FontNews::Redrawn(layer, text, drawn) => {
+                self.writing.asked_anew = false;
                 let waiting = &mut self.writing.redrawing;
                 let count = waiting.len();
-                waiting.retain(|(id, text)| (*id, text) != (layer, &drawn.text));
-                let is_wanted = waiting.len() < count;
-                if let Some(renderer) = self.renderer.as_mut().filter(|_| is_wanted) {
+                waiting.retain(|(id, waits)| (*id, waits) != (layer, &text));
+                if waiting.len() < count {
+                    self.writing.redrawn = drawn.map(|drawn| (layer, text, drawn));
+                }
+                if let Some(renderer) = &mut self.renderer {
                     let canvas = &mut renderer.canvas;
-                    canvas.redraw_text(&renderer.gpu, layer, &drawn.text, &drawn.tiles);
+                    self.writing.show_redrawn(&renderer.gpu, canvas);
                 }
             }
             FontNews::Sample(key, sample) => self.ui.show_font(key, &sample),
