@@ -736,6 +736,11 @@ fn shapes_that_are_pulled_over_the_canvas_are_drawn_completely() {
 fn large_strokes_are_fast_enough() {
     let size = CanvasSize::new(3000, 3000);
     let mut r = renderer_of(size, 700);
+    // A processor that stands in for a GPU, as on hosted runners, says nothing about speed.
+    if r.gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        println!("skipped: there is no GPU to measure");
+        return;
+    }
     put(&mut r, motley);
     let plain = Brush {
         size: 600.0,
