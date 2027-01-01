@@ -1,8 +1,13 @@
 //! Desktop shell: a winit window that forwards events to the shared engine.
+// Otherwise Windows opens a console next to the window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod clipboard;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "clipboard_linux.rs"]
+mod clipboard;
+#[cfg(not(any(windows, target_os = "linux")))]
 #[path = "no_clipboard.rs"]
 mod clipboard;
 #[cfg(windows)]
@@ -11,7 +16,15 @@ mod files;
 mod options;
 #[cfg(windows)]
 mod pen;
+#[cfg(target_os = "linux")]
+#[path = "pen_linux/mod.rs"]
+mod pen;
+#[cfg(any(windows, target_os = "linux"))]
+mod tilt;
 #[cfg(windows)]
+mod video;
+#[cfg(target_os = "linux")]
+#[path = "video_linux.rs"]
 mod video;
 
 use app_shell::{
@@ -22,6 +35,7 @@ use core_engine::{CanvasSize, InputSample, Phase, PointerButton, Tool};
 use glam::Vec2;
 use gpu_renderer::{TileBudget, wgpu};
 use options::Options;
+use std::io::Cursor;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +44,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Fullscreen, Icon, Window, WindowId};
 
 /// Touch ids come from the OS, so the mouse uses values they will not reach.
 const MOUSE_ID: u64 = u64::MAX - 8;
@@ -42,7 +56,27 @@ enum UserEvent {
     Chosen(FileCommand),
 }
 
+/// Without a console of its own, the program has to ask for the one it was started from.
+#[cfg(all(windows, not(debug_assertions)))]
+fn use_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: there are no conditions. It fails if there is none, which is fine.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// What windows and taskbars show.
+fn icon() -> Option<Icon> {
+    let mut reader = png::Decoder::new(Cursor::new(include_bytes!("../../../packaging/icon.png")))
+        .read_info()
+        .ok()?;
+    let mut rgba = vec![0; reader.output_buffer_size()?];
+    let size = reader.next_frame(&mut rgba).ok()?;
+    Icon::from_rgba(rgba, size.width, size.height).ok()
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(windows, not(debug_assertions)))]
+    use_console();
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,app_shell=info,gpu_renderer=info"),
     )
@@ -75,7 +109,10 @@ fn main() -> ExitCode {
         reported: false,
         session: None,
     };
-    if let Err(e) = event_loop.run_app(&mut shell) {
+    let ended = event_loop.run_app(&mut shell);
+    #[cfg(target_os = "linux")]
+    clipboard::finish();
+    if let Err(e) = ended {
         eprintln!("event loop failed: {e}");
         return ExitCode::FAILURE;
     }
@@ -94,6 +131,9 @@ struct Running {
     /// Declared first so that it is unhooked while the window still exists.
     #[cfg(windows)]
     _pen: Option<pen::PenHook>,
+    /// The same goes for these.
+    #[cfg(target_os = "linux")]
+    pens: Option<pen::Pens>,
     engine: EngineHandle,
     instance: wgpu::Instance,
     window: Arc<Window>,
@@ -175,17 +215,22 @@ impl Running {
 
 impl Shell {
     fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<Running, String> {
+        let attributes = Window::default_attributes()
+            .with_title("iCreate")
+            .with_window_icon(icon())
+            .with_inner_size(LogicalSize::new(1280, 800))
+            .with_fullscreen(
+                self.options
+                    .fullscreen
+                    .then_some(Fullscreen::Borderless(None)),
+            );
+        // Desktops look for the icon in `icreate.desktop`. This is for both X11 and Wayland.
+        #[cfg(target_os = "linux")]
+        let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+            attributes, "icreate", "icreate",
+        );
         let window = event_loop
-            .create_window(
-                Window::default_attributes()
-                    .with_title("iCreate")
-                    .with_inner_size(LogicalSize::new(1280, 800))
-                    .with_fullscreen(
-                        self.options
-                            .fullscreen
-                            .then_some(Fullscreen::Borderless(None)),
-                    ),
-            )
+            .create_window(attributes)
             .map_err(|e| format!("could not open a window: {e}"))?;
         let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
             event_loop.owned_display_handle(),
@@ -223,9 +268,9 @@ impl Shell {
                 gallery: files::gallery_folder().filter(|_| self.session.is_some()),
                 brushes: files::brush_folder().filter(|_| self.options.bench.is_none()),
                 outbox: None,
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 video: Some(Arc::new(video::create)),
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 video: None,
                 on_request: Box::new(move |request| {
                     let _ = requests.send_event(UserEvent::Request(request));
@@ -242,9 +287,13 @@ impl Shell {
         );
         #[cfg(windows)]
         let _pen = pen::PenHook::install(&window, engine.input_sender(), self.started);
+        #[cfg(target_os = "linux")]
+        let pens = pen::Pens::install(&window, engine.input_sender(), self.started);
         let mut running = Running {
             #[cfg(windows)]
             _pen,
+            #[cfg(target_os = "linux")]
+            pens,
             engine,
             instance,
             window: Arc::new(window),
@@ -362,6 +411,12 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        #[cfg(target_os = "linux")]
+        if let Some(running) = &mut self.running
+            && let Some(pens) = &mut running.pens
+        {
+            pens.update(running.window.scale_factor());
+        }
         if let Some(running) = &self.running
             && !self.dropped.is_empty()
         {
@@ -441,6 +496,10 @@ impl ApplicationHandler<UserEvent> for Shell {
             WindowEvent::CursorLeft { .. } => running.engine.input(InputEvent::PointerLeft),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = to_vec2(position);
+                #[cfg(target_os = "linux")]
+                if running.pens.as_mut().is_some_and(|p| p.moved(self.cursor)) {
+                    return;
+                }
                 // Unknown pointers are ignored, so this is harmless while nothing is held.
                 for (id, button) in [
                     (MOUSE_ID, PointerButton::Primary),
@@ -452,6 +511,18 @@ impl ApplicationHandler<UserEvent> for Shell {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                #[cfg(target_os = "linux")]
+                if let Some(pens) = &mut running.pens
+                    && let Some(button) = match button {
+                        MouseButton::Left => Some(PointerButton::Primary),
+                        MouseButton::Right => Some(PointerButton::Secondary),
+                        MouseButton::Middle => Some(PointerButton::Middle),
+                        _ => None,
+                    }
+                    && pens.pressed(button, pressed)
+                {
+                    return;
+                }
                 let (id, button) = match button {
                     MouseButton::Left => {
                         // The space bar may be let go before the button.
@@ -493,8 +564,7 @@ impl ApplicationHandler<UserEvent> for Shell {
                     TouchPhase::Ended => Phase::Up,
                     TouchPhase::Cancelled => Phase::Cancel,
                 };
-                // On Windows `pen` takes pens out before winit sees them. Elsewhere winit does
-                // not say whether this is one.
+                // Pens never get here: `pen` takes care of them.
                 self.pointer(
                     touch.id,
                     Tool::Finger,

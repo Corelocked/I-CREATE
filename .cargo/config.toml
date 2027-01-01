@@ -1,0 +1,3 @@
+# New PCs do not have the Visual C++ runtime, so it goes into the executable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
