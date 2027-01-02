@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=iCreate
+GenericName=Painting App
+Comment=Draw and paint with a mouse, touch, or a pen
+Exec=icreate %f
+Icon=icreate
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+Keywords=draw;paint;sketch;brush;art;
+MimeType=application/x-icreate;image/vnd.adobe.photoshop;
+StartupWMClass=icreate
+StartupNotify=false

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="18 18 72 72">
+  <!-- The same as android/res/drawable/icon_front.xml. packaging/icons.py makes the others. -->
+  <rect x="18" y="18" width="72" height="72" rx="15" fill="#151519"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M30,71 C38,60 44,78 54,68 C62,60 56,50 60,44" stroke="#F0965F" stroke-width="9"/>
+    <path d="M60,44 C64,58 60,74 76,70" stroke="#E2E0DC" stroke-width="6"/>
+  </g>
+  <circle cx="63" cy="31" r="5.5" fill="#E2E0DC"/>
+</svg>

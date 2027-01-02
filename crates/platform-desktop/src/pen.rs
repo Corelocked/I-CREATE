@@ -3,6 +3,7 @@
 //! winit merges pens with touch, drops tilt, and hands on only the newest of the samples that
 //! Windows batches into one message. This takes pen messages before winit sees them.
 
+use crate::tilt::tilt_and_azimuth;
 use app_shell::{InputEvent, InputSender};
 use core_engine::{InputSample, Phase, PointerButton, Tool};
 use glam::Vec2;
@@ -247,31 +248,9 @@ fn client_position(hwnd: HWND, info: &POINTER_PEN_INFO) -> Vec2 {
     screen + Vec2::new(origin.x as f32, origin.y as f32)
 }
 
-/// From the pen's lean along each screen axis, in degrees, to how far and which way it leans.
-fn tilt_and_azimuth(x: f32, y: f32) -> (f32, f32) {
-    // tan(90 deg) is infinite; no real pen gets there.
-    let slope = |degrees: f32| degrees.clamp(-89.0, 89.0).to_radians().tan();
-    let lean = Vec2::new(slope(x), slope(y));
-    (lean.length().atan(), lean.y.atan2(lean.x))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tilt_conversion() {
-        let check = |(x, y), (tilt, azimuth): (f32, f32)| {
-            let got = tilt_and_azimuth(x, y);
-            assert!((got.0.to_degrees() - tilt).abs() < 0.01, "{got:?}");
-            assert!((got.1.to_degrees() - azimuth).abs() < 0.01, "{got:?}");
-        };
-        check((0.0, 0.0), (0.0, 0.0));
-        check((40.0, 0.0), (40.0, 0.0));
-        check((0.0, -40.0), (40.0, -90.0));
-        check((45.0, 45.0), (54.7356, 45.0));
-        assert!(tilt_and_azimuth(90.0, -90.0).0.is_finite());
-    }
 
     #[test]
     fn clock_matches_the_apps_time() {

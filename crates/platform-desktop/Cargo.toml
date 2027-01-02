@@ -18,14 +18,19 @@ env_logger = "0.11"
 glam.workspace = true
 gpu-renderer.workspace = true
 log.workspace = true
+png.workspace = true
 rfd = "0.18"
 winit = "0.30"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -44,3 +49,15 @@ features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
 ]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Copying and pasting pictures, with the same choices of display server as `winit`.
+arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+# Linux has no encoder that is always there. This one is compiled in.
+openh264 = "0.9"
+rustix = { version = "1", features = ["event"] }
+# Pens, which `winit` reports as if they were mice.
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+x11rb = { version = "0.13", features = ["xinput"] }

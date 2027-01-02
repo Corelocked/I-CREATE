@@ -25,7 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets --locked
+      - run: cargo clippy --workspace --all-targets --locked
+      # The others need a GPU or are the same on Windows.
+      - run: cargo test -p platform-desktop --locked
 
   android:
     runs-on: ubuntu-latest
